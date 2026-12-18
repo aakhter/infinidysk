@@ -510,14 +510,48 @@ async fn discover_plan(
             let mut recovery = RecoveryDiscovery::default();
             let mut captures = Vec::new();
             let mut pending = Vec::new();
-            for post in posts {
+            let (hinted, other): (Vec<_>, Vec<_>) =
+                posts.into_iter().partition(|post| post.recovery_hint);
+            let mut recovery_bytes = 0u64;
+            let mut hinted_probes = Vec::with_capacity(hinted.len());
+            for post in hinted {
+                let mut probe = Probe::new(&post);
+                probe = reads.scan(&post, 0..1, probe).await?;
+                recovery_bytes = recovery_bytes
+                    .checked_add(probe.length.unwrap_or(0))
+                    .filter(|n| *n <= MAX_RECOVERY as u64)
+                    .ok_or(Error::Budget)?;
+                hinted_probes.push((post, probe));
+            }
+            for (post, mut probe) in hinted_probes {
+                let next = post.ids.len();
+                if next > 1 {
+                    probe = reads.scan(&post, 1..next, probe).await?;
+                }
+                if probe.reader.is_some() {
+                    captures.push(
+                        recovery
+                            .record(
+                                post,
+                                probe,
+                                anchors.clone(),
+                                !source_spans.is_empty(),
+                                &token,
+                            )
+                            .await?,
+                    );
+                } else {
+                    pending.push((post, probe, next));
+                }
+            }
+            for post in other {
                 let mut probe = Probe::new(&post);
                 let mut next = 0;
                 while next < post.ids.len() && probe.reader.is_none() && probe.needs_prefix() {
                     probe = reads.scan(&post, next..next + 1, probe).await?;
                     next += 1;
                 }
-                if post.recovery_hint || probe.reader.is_some() {
+                if probe.reader.is_some() {
                     probe = reads.scan(&post, next..post.ids.len(), probe).await?;
                     next = post.ids.len();
                 }

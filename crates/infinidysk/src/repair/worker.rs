@@ -29,6 +29,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 const SECOND: i64 = 1000;
 const MAX_PAYLOAD: usize = 1 << 20;
+const MAX_TIMEOUT_ATTEMPTS: u32 = 3;
+fn timeouts_exhausted(timeouts: u32) -> bool {
+    timeouts >= MAX_TIMEOUT_ATTEMPTS
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 #[schema(as=Par2Settings)]
@@ -95,6 +99,8 @@ struct Payload {
     phase: String,
     reason: Option<String>,
     manifest: Vec<Receipt>,
+    #[serde(default)]
+    timeouts: u32,
 }
 impl Payload {
     fn load(row: &Attempt) -> anyhow::Result<Self> {
@@ -264,6 +270,7 @@ impl Worker {
                 phase: "queued".into(),
                 reason: None,
                 manifest: vec![],
+                timeouts: 0,
             }
             .encode()?;
             self.db
@@ -280,6 +287,7 @@ impl Worker {
             phase: "queued".into(),
             reason: None,
             manifest: vec![],
+            timeouts: 0,
         }
         .encode()?;
         self.db
@@ -321,6 +329,17 @@ impl Worker {
         reason: &str,
         next: i64,
     ) -> anyhow::Result<bool> {
+        self.disposition_with_timeouts(row, state, reason, next, None)
+            .await
+    }
+    async fn disposition_with_timeouts(
+        &self,
+        row: &Attempt,
+        state: &str,
+        reason: &str,
+        next: i64,
+        timeouts: Option<u32>,
+    ) -> anyhow::Result<bool> {
         let _writing = self.db.write_permit().await;
         let Some(current) = self
             .db
@@ -340,6 +359,9 @@ impl Worker {
             return Ok(false);
         }
         data.reason = Some(reason.into());
+        if let Some(timeouts) = timeouts {
+            data.timeouts = timeouts;
+        }
         self.update(&current, state, &data, next).await?;
         Ok(true)
     }
@@ -452,6 +474,7 @@ impl Worker {
             }
         }
         let mut data = Payload::load(&row)?;
+        data.faults = scope.faults;
         data.run = Uuid::new_v4();
         data.phase = "running".into();
         data.reason = None;
@@ -698,6 +721,12 @@ impl Worker {
                 .await
             }
             Err(error) => {
+                let timeout = matches!(
+                    &error,
+                    par2::Error::DiscoveryTimeout
+                        | par2::Error::GeometryTimeout
+                        | par2::Error::AttemptTimeout
+                );
                 let reason = match error {
                     par2::Error::DiscoveryTimeout => {
                         "PAR2 metadata and prefix binding timed out; retry retained"
@@ -712,18 +741,31 @@ impl Worker {
 
                     _ => "provider or execution unavailable; urgency retained",
                 };
-                self.disposition(
-                    &row,
-                    "deferred",
-                    reason,
-                    now_ms()
-                        + if row.priority == 0 {
-                            300 * SECOND
-                        } else {
-                            900 * SECOND
-                        },
-                )
-                .await
+                let next = now_ms()
+                    + if row.priority == 0 {
+                        300 * SECOND
+                    } else {
+                        900 * SECOND
+                    };
+                if timeout {
+                    let timeouts = data.timeouts.saturating_add(1);
+                    if timeouts_exhausted(timeouts) {
+                        return self
+                            .disposition_with_timeouts(
+                                &row,
+                                "unsupported",
+                                "PAR2 repair timed out repeatedly; replacement may proceed",
+                                now_ms() + settings.cooldown(),
+                                Some(timeouts),
+                            )
+                            .await;
+                    }
+                    return self
+                        .disposition_with_timeouts(&row, "deferred", reason, next, Some(timeouts))
+                        .await;
+                }
+                self.disposition_with_timeouts(&row, "deferred", reason, next, Some(0))
+                    .await
             }
         }
     }
@@ -871,5 +913,16 @@ impl Worker {
                 .await?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timeouts_exhausted;
+    #[test]
+    fn repeated_par2_timeouts_are_bounded() {
+        assert!(!timeouts_exhausted(0));
+        assert!(!timeouts_exhausted(2));
+        assert!(timeouts_exhausted(3));
     }
 }

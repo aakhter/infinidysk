@@ -1076,3 +1076,45 @@ async fn buffered_repair_reads_each_posted_article_once_and_recovers_the_origina
     );
     assert_eq!(downloads.available_permits(), 8);
 }
+
+#[tokio::test]
+async fn oversized_recovery_set_fails_before_scanning_the_whole_volume() {
+    use infinidysk_health::par2::{DiscoveryBudget, Posted, discover};
+    let mut discovery = discovery_fixture(&[1]);
+    let oversized = fixture("set.vol0+3.par2");
+    let mut recovery = post("oversized-recovery", "oversized.par2", &oversized, 113);
+    assert!(!recovery.is_empty());
+    let header = format!("size={}", oversized.len()).into_bytes();
+    let wire = &mut recovery[0].wire;
+    let at = wire
+        .windows(header.len())
+        .position(|window| window == header)
+        .expect("yEnc size header");
+    wire.splice(at..at + header.len(), b"size=600000000".iter().copied());
+    let ids: Vec<_> = recovery
+        .iter()
+        .map(|article| article.message_id.clone())
+        .collect();
+    discovery.posts.push(Posted {
+        ids,
+        recovery_hint: true,
+    });
+    discovery.articles.extend(recovery);
+    let server = LoopbackServer::start(discovery.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    assert!(matches!(
+        discover(
+            client,
+            discovery.posts,
+            discovery.anchors,
+            DiscoveryBudget::default(),
+            CancellationToken::new(),
+        )
+        .await,
+        Err(Error::Budget)
+    ));
+    assert_eq!(server.body_commands(), 1);
+    assert_eq!(downloads.available_permits(), 8);
+}

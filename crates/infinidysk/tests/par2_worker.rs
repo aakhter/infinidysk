@@ -845,3 +845,68 @@ async fn foreground_import_demand_prevents_new_repair_io_and_preserves_urgent_in
     );
     fixture.cleanup();
 }
+
+#[tokio::test]
+async fn starting_a_run_refreshes_the_stored_faults_after_damage_changes() {
+    let fixture = setup(
+        Settings {
+            enabled: true,
+            ..Settings::default()
+        },
+        true,
+        None,
+    )
+    .await;
+    fixture
+        .health
+        .report(fixture.item.id, &[1], &[])
+        .await
+        .expect("fault");
+    let before: serde_json::Value = serde_json::from_str(
+        &fixture
+            .db
+            .repair_attempts(1)
+            .await
+            .expect("attempt")
+            .remove(0)
+            .payload,
+    )
+    .expect("payload");
+    let mut meta = fixture.meta.clone();
+    let FileMeta::Nzb(file) = &mut meta else {
+        panic!("NZB fixture");
+    };
+    file.segments.missing = vec![2];
+    fixture
+        .db
+        .update_blob(
+            fixture.item.meta_blob.expect("metadata"),
+            &blob::encode_meta(&meta).expect("encode"),
+        )
+        .await
+        .expect("metadata updated");
+    fixture.client.replace([]);
+    assert!(
+        fixture
+            .worker
+            .tick(fixture.settings, CancellationToken::new())
+            .await
+            .expect("deferred run")
+    );
+    let after: serde_json::Value = serde_json::from_str(
+        &fixture
+            .db
+            .repair_attempts(1)
+            .await
+            .expect("attempt")
+            .remove(0)
+            .payload,
+    )
+    .expect("payload");
+    assert_ne!(before["faults"], after["faults"]);
+    assert_eq!(
+        fixture.worker.status().await.expect("status")[0].state,
+        "deferred"
+    );
+    fixture.cleanup();
+}

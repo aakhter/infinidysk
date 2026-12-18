@@ -1,6 +1,27 @@
 import { test, expect } from "@playwright/test";
 const fixture = (screen: string) =>
   `/tests/fork-ui-parity.html?screen=${screen}`;
+
+test("imported repair evidence is grouped by status and collapsed", async ({ page }) => {
+  await page.goto(`${fixture("legacy-repairs")}&entry=/health`);
+  await expect(page.getByText("Showing the latest 128 records")).toBeVisible();
+  const groups = page.locator("section summary");
+  await expect(groups).toHaveCount(2);
+  await expect(groups.nth(0)).toContainText("Awaiting replacement proof");
+  await expect(groups.nth(0).getByText("1 record", { exact: true })).toBeVisible();
+  await expect(groups.nth(1)).toContainText("Replacement observed · No source linked");
+  await expect(groups.nth(1).getByText("127 records", { exact: true })).toBeVisible();
+  const table = page.getByRole("table");
+  await expect(table).toHaveCount(0);
+  await groups.nth(1).focus();
+  await page.keyboard.press("Enter");
+  await expect(table.getByRole("row")).toHaveCount(128);
+  await expect(table.getByText("aaaaaaaaaaaaaaa0")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(table).toHaveCount(0);
+});
+
 test("fork feature navigation is visible", async ({ page }) => {
   await page.goto(fixture("nav"));
   for (const label of ["Native Cache", "Library", "Smart Prefetch"])

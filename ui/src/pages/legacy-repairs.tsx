@@ -1,20 +1,99 @@
 import { useQuery } from "@tanstack/react-query";
-import { api, body } from "../api/client";
-import { ago } from "../format";
+import { ChevronRight } from "lucide-react";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { api, body, type Schemas } from "../api/client";
+import { ago, stamp } from "../format";
 import { Failure, Loading, Panel } from "../ui";
 
+type Repair = Schemas["LegacyRepairStatus"];
+
+const statusLabels = {
+  pending: "Awaiting replacement proof",
+  held: "Replacement observed · Retirement held",
+  unbound: "Replacement observed · No source linked",
+  absent: "Replacement observed · Source absent",
+  retired: "Old source retired",
+};
+
+function repairStatus(row: Repair): keyof typeof statusLabels {
+  if (row.retired_at != null) return "retired";
+  if (row.resolved_at == null) return "pending";
+  if (row.source_present) return "held";
+  return row.item_id == null ? "unbound" : "absent";
+}
+
+function RepairRecords({ rows }: { rows: Repair[] }) {
+  const groups: Record<keyof typeof statusLabels, Repair[]> = {
+    pending: [],
+    held: [],
+    unbound: [],
+    absent: [],
+    retired: [],
+  };
+  for (const row of rows) groups[repairStatus(row)].push(row);
+
+  return (
+    <Panel className="divide-y">
+      {(Object.keys(groups) as (keyof typeof statusLabels)[]).map((status) => {
+        const records = groups[status];
+        if (records.length === 0) return null;
+        return (
+          <details key={status} className="group">
+            <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-sm focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground group-open:rotate-90" />
+              <span className="flex-1 font-medium">{statusLabels[status]}</span>
+              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                {records.length} {records.length === 1 ? "record" : "records"}
+              </span>
+            </summary>
+            <Table className="border-t">
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="pl-4">Evidence</TableHead>
+                  <TableHead className="hidden sm:table-cell">Original source</TableHead>
+                  <TableHead className="w-32 pr-4 text-right">Checked</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {records.map((row) => (
+                  <TableRow key={row.evidence_id}>
+                    <TableCell className="whitespace-normal pl-4">
+                      <span className="block break-all font-mono text-xs" title={row.evidence_id}>{row.evidence_id.slice(0, 16)}</span>
+                      <span className="block text-xs text-muted-foreground">{row.kind}</span>
+                      {row.item_id && (
+                        <span className="block break-all font-mono text-xs text-muted-foreground sm:hidden">{row.item_id}</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="hidden font-mono text-xs sm:table-cell">{row.item_id ?? "–"}</TableCell>
+                    <TableCell className="whitespace-normal pr-4 text-right text-xs text-muted-foreground" title={row.observed_at > 0 ? stamp(row.observed_at) : undefined}>
+                      {row.observed_at > 0 ? ago(row.observed_at) : "–"}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </details>
+        );
+      })}
+    </Panel>
+  );
+}
+
 export function LegacyRepairs() {
-  const query = useQuery({ queryKey: ["legacy-repairs"], queryFn: () => body(api.GET("/api/v1/health/legacy-repairs")), refetchInterval: 15000 });
-  return <section className="mb-6 space-y-3">
-    <h2 className="font-medium">Repairs carried over from 1.x</h2>
-    <p className="text-sm text-muted-foreground">Up to 128 records. Uncertain requests stay held. Retirement needs a fresh replacement check, the original source generation, no readers and safe storage. No Arr action is replayed.</p>
-    {query.isPending ? <Loading /> : query.isError ? <Failure error={query.error} /> : query.data.length === 0 ? <p className="text-sm text-muted-foreground">No legacy repair records.</p> : query.data.map(row => <Panel key={row.evidence_id} className="space-y-2 p-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-sm font-medium">{row.retired_at !== null ? "Old source retired" : row.resolved_at === null ? "Awaiting replacement proof" : row.source_present ? "Replacement observed · Retirement held" : "Replacement observed · Source absent"}</span>
-        {row.observed_at > 0 && <span className="text-xs text-muted-foreground">Checked {ago(row.observed_at)}</span>}
+  const query = useQuery({
+    queryKey: ["legacy-repairs"],
+    queryFn: () => body(api.GET("/api/v1/health/legacy-repairs")),
+    refetchInterval: 15_000,
+  });
+  if (query.isSuccess && query.data.length === 0) return null;
+
+  return (
+    <section className="mb-6 space-y-3" aria-labelledby="legacy-repairs-heading">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h2 id="legacy-repairs-heading" className="font-medium">Repairs carried over from 1.x</h2>
+        {query.data?.length === 128 && <p className="text-xs text-muted-foreground">Showing the latest 128 records</p>}
       </div>
-      <p className="break-all font-mono text-xs">{row.item_id ? `Original source ${row.item_id}` : "Unbound record · Holds replacement until reconciled"}</p>
-      <p className="text-xs text-muted-foreground">{row.kind} · Evidence {row.evidence_id.slice(0, 16)}</p>
-    </Panel>)}
-  </section>;
+      {query.isPending ? <Loading /> : query.isError ? <Failure error={query.error} /> : <RepairRecords rows={query.data} />}
+    </section>
+  );
 }

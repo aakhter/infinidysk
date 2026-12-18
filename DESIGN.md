@@ -1108,6 +1108,12 @@ ceiling of 128 articles when capacity is free, retaining a target quarter of pro
 capacity for other transfers. Playback waits still interrupt source reads. The
 source window is bounded separately from each cache block's verification and commit.
 
+### Health repair evidence
+
+Group repairs carried over from 1.x by status, with unresolved records first. Show
+record counts in collapsed rows and reveal evidence IDs, source IDs and check
+times on expansion. Label the latest 128 records when the API limit is reached.
+
 ### Shared file details
 
 File names on Overview, Smart Prefetch activity, history and predictions, and

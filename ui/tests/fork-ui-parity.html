@@ -804,6 +804,23 @@
       if (path === "/api/v1/prefetch/pause") return respond(null);
       if (path === "/api/v1/queue" || path === "/api/v1/health/summary")
         return respond([]);
+      if (path === "/api/v1/health/legacy-repairs") {
+        const record = {
+          item_id: null,
+          kind: "link-removal",
+          observed_at: 1700000000000,
+          resolved_at: 1700000000000,
+          retired_at: null,
+          source_present: false,
+        };
+        return respond([
+          ...Array.from({ length: 127 }, (_, i) => ({
+            ...record,
+            evidence_id: i.toString(16).padStart(16, "a"),
+          })),
+          { ...record, evidence_id: "b".repeat(16), resolved_at: null },
+        ]);
+      }
       if (path === "/api/v1/arr/status")
         return respond({ instances: [], categories: [] });
       throw Error(`Unexpected fixture request ${method} ${path}`);
@@ -814,12 +831,14 @@
       { LibraryPage, LegacyPlexLibraryRedirect },
       { Nav },
       { NativeCachePanel },
+      { LegacyRepairs },
     ] = await Promise.all([
       import("/src/pages/smart-prefetch.tsx"),
       import("/src/pages/cache-page.tsx"),
       import("/src/pages/plex-library.tsx"),
       import("/src/layout.tsx"),
       import("/src/pages/native-cache.tsx"),
+      import("/src/pages/legacy-repairs.tsx"),
     ]);
     const screen =
       new URL(location.href).searchParams.get("screen") ?? "settings";
@@ -876,6 +895,7 @@
           element: React.createElement(LegacyPlexLibraryRedirect),
         },
         { path: "/library", element: React.createElement(LibraryPage) },
+        { path: "/health", element: React.createElement(LegacyRepairs) },
         { path: "*", element: React.createElement(FileDetailsProvider, null, React.createElement(component)) },
       ],
       {

@@ -307,233 +307,283 @@ where
     if progress.stage == RegrabStage::Submitted {
         return Ok(());
     }
-    if observed == Target::Same
-        && matches!(
-            progress.stage,
-            RegrabStage::Deleted | RegrabStage::SearchPending
-        )
-    {
+    if observed == Target::Same && matches!(progress.stage, RegrabStage::SearchPending) {
         return Err(Error::Unexpected(
             "deleted target reappeared; review before further mutation",
         ));
     }
-    if progress.stage == RegrabStage::Prepared {
-        library_authority(&s, &progress.owner).await?;
-    }
-    if replacing(&s, progress.owner.download_id(), &progress.owner).await? {
-        let mut next = progress.clone();
-        next.stage = RegrabStage::Submitted;
-        save(progress, next, &checkpoint).await?;
-        return Ok(());
-    }
-    if progress.stage == RegrabStage::BlocklistPending {
-        let Some(job) = progress.owner.download_id() else {
-            return Err(Error::Unexpected("blocklist journal lacks provenance"));
-        };
-        let failed: Page = fetch(s.call(Method::GET, "history").query(&[
-            ("downloadId", job),
-            ("eventType", "4"),
-            ("pageSize", "1"),
-        ]))
-        .await?;
-        if !failed.records.iter().any(|r| {
-            r.download_id
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case(job))
-        }) {
-            return Err(Error::Uncertain(
-                "blocklist outcome is unknown; awaiting observation",
-            ));
-        }
-        let mut next = progress.clone();
-        next.stage = RegrabStage::Blocklisted;
-        save(progress, next, &checkpoint).await?;
-    }
-    if progress.stage == RegrabStage::Prepared {
-        if let Some(job) = progress.owner.download_id() {
-            let grabbed: Page = fetch(s.call(Method::GET, "history").query(&[
-                ("downloadId", job),
-                ("eventType", GRABBED),
-                ("pageSize", "1"),
-            ]))
-            .await?;
-            if let Some(grab) = grabbed.records.first() {
-                if grab
-                    .download_id
-                    .as_deref()
-                    .is_some_and(|id| !id.eq_ignore_ascii_case(job))
-                {
-                    return Err(Error::Unexpected(
-                        "grab history returned a different download",
+    loop {
+        match progress.stage {
+            RegrabStage::Replaced | RegrabStage::Submitted => return Ok(()),
+            RegrabStage::Prepared => {
+                library_authority(&s, &progress.owner).await?;
+                let observed = target(&s, &progress.owner).await?;
+                let mut next = progress.clone();
+                match observed {
+                    Target::Replaced => {
+                        next.stage = RegrabStage::Replaced;
+                        save(progress, next, &checkpoint).await?;
+                        return Ok(());
+                    }
+                    Target::Gone => {
+                        next.stage = RegrabStage::Deleted;
+                        save(progress, next, &checkpoint).await?;
+                    }
+                    Target::Same => {
+                        // Delete the broken file before any blocklist or search can
+                        // trigger an import that the Arr would reject against it.
+                        next.stage = RegrabStage::DeletePending;
+                        save(progress, next, &checkpoint).await?;
+                        delete_owner_file(&s, &progress.owner).await?;
+                    }
+                }
+            }
+            RegrabStage::DeletePending => match target(&s, &progress.owner).await? {
+                Target::Same => {
+                    return Err(Error::Uncertain(
+                        "deletion outcome is unknown; original target still visible",
                     ));
                 }
-                let mut next = progress.clone();
-                next.stage = RegrabStage::BlocklistPending;
-                next.search_since = Some(
-                    super::newest_grabs(&s, &progress.owner)
-                        .await?
-                        .iter()
-                        .map(|r| r.id)
-                        .max()
-                        .unwrap_or(0),
-                );
-                next.wait_until =
-                    now().saturating_add(wait.as_millis().try_into().unwrap_or(i64::MAX));
-                library_authority(&s, &progress.owner).await?;
-                save(progress, next, &checkpoint).await?;
-                send(
-                    s.call(Method::POST, &format!("history/failed/{}", grab.id))
-                        .json(&json!({})),
-                )
+                Target::Replaced => {
+                    let mut next = progress.clone();
+                    next.stage = RegrabStage::Replaced;
+                    save(progress, next, &checkpoint).await?;
+                    return Ok(());
+                }
+                Target::Gone => {
+                    let mut next = progress.clone();
+                    next.stage = RegrabStage::Deleted;
+                    save(progress, next, &checkpoint).await?;
+                }
+            },
+            RegrabStage::Deleted => {
+                match target(&s, &progress.owner).await? {
+                    Target::Replaced => {
+                        let mut next = progress.clone();
+                        next.stage = RegrabStage::Replaced;
+                        save(progress, next, &checkpoint).await?;
+                        return Ok(());
+                    }
+                    Target::Same => {
+                        return Err(Error::Unexpected(
+                            "deleted target reappeared; review before further mutation",
+                        ));
+                    }
+                    Target::Gone => {}
+                }
+                if replacing(&s, progress.owner.download_id(), &progress.owner).await? {
+                    let mut next = progress.clone();
+                    next.stage = RegrabStage::Submitted;
+                    save(progress, next, &checkpoint).await?;
+                    return Ok(());
+                }
+                if progress.search_since.is_none() {
+                    if let Some(job) = progress.owner.download_id() {
+                        let grabbed: Page = fetch(s.call(Method::GET, "history").query(&[
+                            ("downloadId", job),
+                            ("eventType", GRABBED),
+                            ("pageSize", "1"),
+                        ]))
+                        .await?;
+                        if let Some(grab) = grabbed.records.first() {
+                            if grab
+                                .download_id
+                                .as_deref()
+                                .is_some_and(|id| !id.eq_ignore_ascii_case(job))
+                            {
+                                return Err(Error::Unexpected(
+                                    "grab history returned a different download",
+                                ));
+                            }
+                            let mut next = progress.clone();
+                            next.stage = RegrabStage::BlocklistPending;
+                            next.search_since = Some(
+                                super::newest_grabs(&s, &progress.owner)
+                                    .await?
+                                    .iter()
+                                    .map(|r| r.id)
+                                    .max()
+                                    .unwrap_or(0),
+                            );
+                            next.wait_until = now()
+                                .saturating_add(wait.as_millis().try_into().unwrap_or(i64::MAX));
+                            library_authority(&s, &progress.owner).await?;
+                            save(progress, next, &checkpoint).await?;
+                            send(
+                                s.call(Method::POST, &format!("history/failed/{}", grab.id))
+                                    .json(&json!({})),
+                            )
+                            .await?;
+                            let mut next = progress.clone();
+                            next.stage = RegrabStage::Blocklisted;
+                            save(progress, next, &checkpoint).await?;
+                        } else {
+                            tracing::warn!(
+                                arr = %arr.name,
+                                reason = "no grab in its history",
+                                "could not blocklist the broken release; searching now"
+                            );
+                            let mut next = progress.clone();
+                            next.stage = RegrabStage::Blocklisted;
+                            save(progress, next, &checkpoint).await?;
+                        }
+                    } else {
+                        let mut next = progress.clone();
+                        next.stage = RegrabStage::Blocklisted;
+                        save(progress, next, &checkpoint).await?;
+                    }
+                } else {
+                    let mut next = progress.clone();
+                    next.stage = RegrabStage::Blocklisted;
+                    save(progress, next, &checkpoint).await?;
+                }
+            }
+            RegrabStage::BlocklistPending => {
+                let Some(job) = progress.owner.download_id() else {
+                    return Err(Error::Unexpected("blocklist journal lacks provenance"));
+                };
+                let failed: Page = fetch(s.call(Method::GET, "history").query(&[
+                    ("downloadId", job),
+                    ("eventType", "4"),
+                    ("pageSize", "1"),
+                ]))
                 .await?;
+                if !failed.records.iter().any(|r| {
+                    r.download_id
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(job))
+                }) {
+                    return Err(Error::Uncertain(
+                        "blocklist outcome is unknown; awaiting observation",
+                    ));
+                }
                 let mut next = progress.clone();
                 next.stage = RegrabStage::Blocklisted;
                 save(progress, next, &checkpoint).await?;
             }
-        }
-        if progress.stage == RegrabStage::Prepared {
-            let mut next = progress.clone();
-            next.stage = RegrabStage::Blocklisted;
-            save(progress, next, &checkpoint).await?;
-        }
-    }
-    if progress.stage == RegrabStage::Blocklisted {
-        if let Some(job) = progress.owner.download_id() {
-            // Existing journals lack a baseline. Observe conservatively: ongoing own
-            // searches still hold deletion, but old history cannot prove a new grab.
-            let since = progress.search_since.unwrap_or(i64::MAX);
-            if super::own_search(&s, Some(job), &progress.owner, since, wait).await? {
+            RegrabStage::Blocklisted => {
+                match target(&s, &progress.owner).await? {
+                    Target::Replaced => {
+                        let mut next = progress.clone();
+                        next.stage = RegrabStage::Replaced;
+                        save(progress, next, &checkpoint).await?;
+                        return Ok(());
+                    }
+                    Target::Same => {
+                        // Older journals could reach this stage before deleting. Keep
+                        // deletion before any search observation.
+                        let mut next = progress.clone();
+                        next.stage = RegrabStage::DeletePending;
+                        if next.search_since.is_none() {
+                            next.search_since = Some(i64::MAX);
+                        }
+                        save(progress, next, &checkpoint).await?;
+                        delete_owner_file(&s, &progress.owner).await?;
+                        continue;
+                    }
+                    Target::Gone => {}
+                }
+                if let Some(job) = progress.owner.download_id() {
+                    // Existing journals lack a baseline. Observe conservatively: ongoing own
+                    // searches still hold deletion, but old history cannot prove a new grab.
+                    let since = progress.search_since.unwrap_or(i64::MAX);
+                    if super::own_search(&s, Some(job), &progress.owner, since, wait).await? {
+                        let mut next = progress.clone();
+                        next.stage = RegrabStage::Submitted;
+                        save(progress, next, &checkpoint).await?;
+                        return Ok(());
+                    }
+                } else if super::own_search(&s, None, &progress.owner, i64::MAX, wait).await? {
+                    let mut next = progress.clone();
+                    next.stage = RegrabStage::Submitted;
+                    save(progress, next, &checkpoint).await?;
+                    return Ok(());
+                }
+                if progress.search_since.is_none() && now() < progress.wait_until {
+                    return Err(Error::Uncertain(
+                        "blocklist accepted; automatic search observation pending",
+                    ));
+                }
+                if replacing(&s, progress.owner.download_id(), &progress.owner).await? {
+                    let mut next = progress.clone();
+                    next.stage = RegrabStage::Submitted;
+                    save(progress, next, &checkpoint).await?;
+                    return Ok(());
+                }
+                if target(&s, &progress.owner).await? == Target::Replaced {
+                    let mut next = progress.clone();
+                    next.stage = RegrabStage::Replaced;
+                    save(progress, next, &checkpoint).await?;
+                    return Ok(());
+                }
+                let expected = search(&progress.owner);
+                let before = commands(&s)
+                    .await?
+                    .iter()
+                    .filter_map(|v| v.get("id").and_then(Value::as_i64))
+                    .max()
+                    .unwrap_or(0);
+                let mut next = progress.clone();
+                next.stage = RegrabStage::SearchPending;
+                next.before_command = before;
+                library_authority(&s, &progress.owner).await?;
+                save(progress, next, &checkpoint).await?;
+                // A 2xx body may be malformed after the command was accepted. Keep SearchPending
+                // in that case and reconcile by command id/arguments on the next pass.
+                let command: Value = fetch(s.call(Method::POST, "command").json(&expected)).await?;
+                let id = command
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or(Error::Uncertain(
+                        "search accepted without a verifiable command id",
+                    ))?;
+                if id <= before {
+                    return Err(Error::Uncertain("search returned an old command id"));
+                }
                 let mut next = progress.clone();
                 next.stage = RegrabStage::Submitted;
+                next.command = Some(id);
                 save(progress, next, &checkpoint).await?;
                 return Ok(());
             }
-        }
-        if progress.owner.download_id().is_none()
-            && super::own_search(&s, None, &progress.owner, i64::MAX, wait).await?
-        {
-            let mut next = progress.clone();
-            next.stage = RegrabStage::Submitted;
-            save(progress, next, &checkpoint).await?;
-            return Ok(());
-        }
-        if progress.search_since.is_none() && now() < progress.wait_until {
-            return Err(Error::Uncertain(
-                "blocklist accepted; automatic search observation pending",
-            ));
-        }
-        if replacing(&s, progress.owner.download_id(), &progress.owner).await? {
-            let mut next = progress.clone();
-            next.stage = RegrabStage::Submitted;
-            save(progress, next, &checkpoint).await?;
-            return Ok(());
-        }
-        let observed = target(&s, &progress.owner).await?;
-        if observed == Target::Replaced {
-            let mut next = progress.clone();
-            next.stage = RegrabStage::Replaced;
-            save(progress, next, &checkpoint).await?;
-            return Ok(());
-        }
-        let mut next = progress.clone();
-        next.stage = if observed == Target::Gone {
-            RegrabStage::Deleted
-        } else {
-            RegrabStage::DeletePending
-        };
-        if next.stage == RegrabStage::DeletePending {
-            library_authority(&s, &progress.owner).await?;
-        }
-        save(progress, next, &checkpoint).await?;
-        if progress.stage == RegrabStage::DeletePending {
-            let file = progress
-                .owner
-                .current
-                .as_ref()
-                .map(|f| f.id)
-                .or(progress.owner.recorded_file)
-                .ok_or(Error::Unexpected(
-                    "deletion needs an exact original file id",
-                ))?;
-            let kind = match progress.owner.media {
-                Media::Movie(_) => "moviefile",
-                Media::Episodes { .. } => "episodefile",
-                Media::Album { .. } => "trackfile",
-                Media::Book { .. } => "bookfile",
-            };
-            let result = send(s.call(Method::DELETE, &format!("{kind}/{file}"))).await;
-            // Even a successful response must be verified before progressing. Any failure
-            // is uncertain until the next read-only observation of the same target.
-            result?;
-        }
-    }
-    if progress.stage == RegrabStage::DeletePending {
-        match target(&s, &progress.owner).await? {
-            Target::Same => {
+            RegrabStage::SearchPending => {
+                let expected = search(&progress.owner);
+                if let Some(command) = commands(&s).await?.iter().find(|v| {
+                    v.get("id")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|id| id > progress.before_command)
+                        && matches_command(v, &expected)
+                }) {
+                    let mut next = progress.clone();
+                    next.stage = RegrabStage::Submitted;
+                    next.command = command.get("id").and_then(Value::as_i64);
+                    save(progress, next, &checkpoint).await?;
+                    return Ok(());
+                }
                 return Err(Error::Uncertain(
-                    "deletion outcome is unknown; original target still visible",
+                    "search submission outcome is unknown; awaiting Arr observation",
                 ));
             }
-            Target::Gone => {
-                let mut next = progress.clone();
-                next.stage = RegrabStage::Deleted;
-                save(progress, next, &checkpoint).await?;
-            }
-            Target::Replaced => {
-                let mut next = progress.clone();
-                next.stage = RegrabStage::Replaced;
-                save(progress, next, &checkpoint).await?;
-                return Ok(());
-            }
         }
     }
-    let expected = search(&progress.owner);
-    if progress.stage == RegrabStage::SearchPending {
-        if let Some(command) = commands(&s).await?.iter().find(|v| {
-            v.get("id")
-                .and_then(Value::as_i64)
-                .is_some_and(|id| id > progress.before_command)
-                && matches_command(v, &expected)
-        }) {
-            let mut next = progress.clone();
-            next.stage = RegrabStage::Submitted;
-            next.command = command.get("id").and_then(Value::as_i64);
-            save(progress, next, &checkpoint).await?;
-            return Ok(());
-        }
-        return Err(Error::Uncertain(
-            "search submission outcome is unknown; awaiting Arr observation",
-        ));
-    }
-    if progress.stage == RegrabStage::Deleted {
-        let before = commands(&s)
-            .await?
-            .iter()
-            .filter_map(|v| v.get("id").and_then(Value::as_i64))
-            .max()
-            .unwrap_or(0);
-        let mut next = progress.clone();
-        next.stage = RegrabStage::SearchPending;
-        next.before_command = before;
-        library_authority(&s, &progress.owner).await?;
-        save(progress, next, &checkpoint).await?;
-        // A 2xx body may be malformed after the command was accepted. Keep SearchPending
-        // in that case and reconcile by command id/arguments on the next pass.
-        let command: Value = fetch(s.call(Method::POST, "command").json(&expected)).await?;
-        let id = command
-            .get("id")
-            .and_then(Value::as_i64)
-            .ok_or(Error::Uncertain(
-                "search accepted without a verifiable command id",
-            ))?;
-        if id <= before {
-            return Err(Error::Uncertain("search returned an old command id"));
-        }
-        let mut next = progress.clone();
-        next.stage = RegrabStage::Submitted;
-        next.command = Some(id);
-        save(progress, next, &checkpoint).await?;
-    }
+}
+
+async fn delete_owner_file(s: &Session<'_>, owner: &Owner) -> Result<(), Error> {
+    let file = owner
+        .current
+        .as_ref()
+        .map(|f| f.id)
+        .or(owner.recorded_file)
+        .ok_or(Error::Unexpected(
+            "deletion needs an exact original file id",
+        ))?;
+    let kind = match owner.media {
+        Media::Movie(_) => "moviefile",
+        Media::Episodes { .. } => "episodefile",
+        Media::Album { .. } => "trackfile",
+        Media::Book { .. } => "bookfile",
+    };
+    send(s.call(Method::DELETE, &format!("{kind}/{file}"))).await?;
     Ok(())
 }
 

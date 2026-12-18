@@ -88,6 +88,15 @@ pub(super) fn search_again_pending(row: &RegrabIntent) -> bool {
             )
     })
 }
+/// A submitted search still names the exact owner after the broken file was deleted.
+pub(super) fn saved_owner(row: &RegrabIntent) -> bool {
+    search_again_pending(row)
+        || serde_json::from_str::<Saved>(&row.payload).is_ok_and(|saved| {
+            !saved.abandoned
+                && saved.progress.version == 1
+                && saved.progress.stage == RegrabStage::Submitted
+        })
+}
 impl Health {
     pub async fn run_regrab_observer(&self) {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));

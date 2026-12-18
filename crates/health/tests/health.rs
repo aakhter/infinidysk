@@ -339,10 +339,7 @@ async fn missing_article_is_replaced_through_sonarr() {
             .filter(|call| !call.starts_with("GET "))
             .cloned()
             .collect::<Vec<_>>(),
-        [
-            "POST /api/v3/history/failed/11",
-            "DELETE /api/v3/episodefile/7"
-        ]
+        ["DELETE /api/v3/episodefile/7"]
     );
 
     // Hourly reconciliation sees the replacement and drops the broken file.
@@ -852,8 +849,8 @@ async fn a_broken_track_gets_its_album_searched_through_lidarr() {
             .filter(|call| !call.starts_with("GET "))
             .collect::<Vec<_>>(),
         [
-            "POST /api/v1/history/failed/12 {}",
             "DELETE /api/v1/trackfile/41",
+            "POST /api/v1/history/failed/12 {}",
             r#"POST /api/v1/command {"albumIds":[9],"name":"AlbumSearch"}"#
         ]
     );
@@ -870,8 +867,8 @@ async fn a_broken_book_file_gets_its_book_searched_through_chaptarr() {
     assert_eq!(
         mutations,
         [
-            "POST /api/v1/history/failed/12 {}",
             "DELETE /api/v1/bookfile/51",
+            "POST /api/v1/history/failed/12 {}",
             r#"POST /api/v1/command {"bookIds":[5],"name":"BookSearch"}"#,
         ]
     );
@@ -887,8 +884,8 @@ async fn whisparr_v3_repairs_like_radarr() {
             .filter(|call| !call.starts_with("GET "))
             .collect::<Vec<_>>(),
         [
-            "POST /api/v3/history/failed/12 {}",
             "DELETE /api/v3/moviefile/7",
+            "POST /api/v3/history/failed/12 {}",
             r#"POST /api/v3/command {"movieIds":[3],"name":"MoviesSearch"}"#
         ]
     );
@@ -1107,7 +1104,7 @@ async fn resumed_repair(grabbed: bool) {
     assert_eq!(count(blocklist), 1, "{calls:?}");
     assert_eq!(
         count(|call| call == "DELETE /api/v3/episodefile/7"),
-        usize::from(!grabbed),
+        1,
         "{calls:?}"
     );
     assert_eq!(
@@ -1144,16 +1141,12 @@ async fn a_hidden_file_observes_a_lost_search_response_without_searching_twice()
     failed_replacement(false, 2).await;
 }
 
+type FailedReplacementState = (Log, Arc<AtomicU8>, bool, String, u8, Arc<AtomicBool>);
+
 async fn failed_replacement(queued: bool, lost_ack: u8) {
-    // 0: original, 1: replacement grabbed, 2: failed, 3: deleted, 4: search accepted.
+    // 0: original, 1: replacement grabbed, 2: failed, 4: search accepted.
     async fn arr(
-        State((log, phase, queued, grabbed_at, lost_ack)): State<(
-            Log,
-            Arc<AtomicU8>,
-            bool,
-            String,
-            u8,
-        )>,
+        State((log, phase, queued, grabbed_at, lost_ack, deleted)): State<FailedReplacementState>,
         req: Request,
     ) -> axum::response::Response {
         let call = format!("{} {}", req.method(), req.uri());
@@ -1170,7 +1163,7 @@ async fn failed_replacement(queued: bool, lost_ack: u8) {
             return Json(json!({"id":99})).into_response();
         }
         if call == "DELETE /api/v3/episodefile/7" {
-            phase.store(3, Ordering::Relaxed);
+            deleted.store(true, Ordering::Relaxed);
             log.0.lock().unwrap().push(call);
             if lost_ack == 1 {
                 return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1187,8 +1180,10 @@ async fn failed_replacement(queued: bool, lost_ack: u8) {
                 "body":{"name":"EpisodeSearch","episodeIds":[5]}
             }]),
             "GET /api/v3/command" => json!([]),
-            "GET /api/v3/episode/5" if phase >= 3 => json!({"episodeFileId":0}),
-            "GET /api/v3/episodefile/7" if phase >= 3 => {
+            "GET /api/v3/episode/5" if deleted.load(Ordering::Relaxed) => {
+                json!({"episodeFileId":0})
+            }
+            "GET /api/v3/episodefile/7" if deleted.load(Ordering::Relaxed) => {
                 return axum::http::StatusCode::NOT_FOUND.into_response();
             }
             c if c.ends_with("&episodeId=5") && phase > 0 => json!({ "records": [{
@@ -1221,6 +1216,7 @@ async fn failed_replacement(queued: bool, lost_ack: u8) {
     .unwrap();
     let log: Log = Arc::default();
     let phase: Arc<AtomicU8> = Arc::default();
+    let deleted = Arc::new(AtomicBool::new(false));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let grabbed_at = jiff::Timestamp::now().to_string();
@@ -1230,6 +1226,7 @@ async fn failed_replacement(queued: bool, lost_ack: u8) {
         queued,
         grabbed_at,
         lost_ack,
+        Arc::clone(&deleted),
     ));
     tokio::spawn(async move { axum::serve(listener, app).await });
     let (_arr_tx, arr) = watch::channel(vec![Arr {
@@ -1258,8 +1255,17 @@ async fn failed_replacement(queued: bool, lost_ack: u8) {
         db.health(item.id).await.unwrap().unwrap().1
     };
 
-    // The Arr's own search grabs a replacement, so nothing is deleted.
+    // The broken file is deleted before the Arr searches, so the Arr's grab can import.
     assert!(health.request_repair(item.id).await.unwrap());
+    if lost_ack == 1 {
+        assert!(health.step().await.unwrap());
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(status.state, HealthState::Repairing);
+        status.next_check = Some(0);
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+    }
     assert!(health.step().await.unwrap());
     let hidden = db.health(item.id).await.unwrap().unwrap().1;
     assert_eq!(
@@ -1268,31 +1274,21 @@ async fn failed_replacement(queued: bool, lost_ack: u8) {
     );
     assert_eq!(
         (count(&blocklist), count(&delete), count(&search)),
-        (1, 0, 0)
+        (1, 1, 0)
     );
 
     // While the grab downloads, the file stays hidden.
     let status = reconcile().await;
     assert_eq!(status.hidden_until, hidden.hidden_until);
-    assert_eq!((count(&delete), count(&search)), (0, 0));
+    assert_eq!((count(&delete), count(&search)), (1, 0));
 
     phase.store(2, Ordering::Relaxed);
     let status = reconcile().await;
-    let status = if lost_ack > 0 {
+    let status = if lost_ack == 2 {
         let row = db.regrab_intent(item.id).await.unwrap().unwrap();
         let journal: Value = serde_json::from_str(&row.payload).unwrap();
-        let expected = if lost_ack == 1 {
-            "delete_pending"
-        } else {
-            "search_pending"
-        };
-        assert_eq!(journal["progress"]["stage"], expected);
+        assert_eq!(journal["progress"]["stage"], "search_pending");
         assert_eq!(status.hidden_until, hidden.hidden_until);
-        // The old file is already gone. Continue from the checkpointed owner,
-        // including after the read-only observer advanced a deletion checkpoint.
-        if lost_ack == 1 {
-            health.observe_regrabs(i64::MAX, 10).await.unwrap();
-        }
         reconcile().await
     } else {
         status
@@ -1305,7 +1301,7 @@ async fn failed_replacement(queued: bool, lost_ack: u8) {
         "the same attempt"
     );
     if queued {
-        assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
+        assert_eq!((count(&delete), count(&search)), (1, 0), "{calls:?}");
         assert_eq!(status.hidden_until, hidden.hidden_until);
         return;
     }

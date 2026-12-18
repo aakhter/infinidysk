@@ -283,6 +283,6 @@ async fn tracked_repair_uses_sonarr_v5_before_any_mutation_is_admitted() {
     assert!(
         calls
             .iter()
-            .any(|call| call == "GET /sonarr/api/v5/queue/details?episodeIds=5")
+            .any(|call| call == "GET /sonarr/api/v5/episode/5")
     );
 }

@@ -1500,7 +1500,7 @@ impl Health {
         // pending journal is the authority; fresh discovery may now find nothing.
         if settings.auto_repair
             && let Some(row) = self.db.regrab_intent(item.id).await?
-            && regrab::search_again_pending(&row)
+            && regrab::saved_owner(&row)
         {
             let saved: regrab::Saved = serde_json::from_str(&row.payload)?;
             let arr = self

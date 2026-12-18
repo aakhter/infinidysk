@@ -211,7 +211,7 @@ async fn current_library_authority_is_required_before_any_mutation() {
 }
 
 #[tokio::test]
-async fn durable_blocklist_resume_waits_for_own_search_without_deleting_or_reblocking() {
+async fn durable_blocklist_resume_deletes_first_then_waits_without_reblocking() {
     let f = Fixture::new().await;
     let original = progress(&f).await;
     let mut value = serde_json::to_value(original).unwrap();
@@ -227,7 +227,7 @@ async fn durable_blocklist_resume_waits_for_own_search_without_deleting_or_reblo
         Err(Error::Searching)
     ));
     assert_eq!(resumed.stage, RegrabStage::Blocklisted);
-    assert_eq!(f.count("DELETE"), 0);
+    assert_eq!(f.count("DELETE"), 1);
     assert_eq!(f.count("POST"), 0);
     let mut restored: Regrab =
         serde_json::from_str(&serde_json::to_string(&resumed).unwrap()).unwrap();
@@ -239,7 +239,7 @@ async fn durable_blocklist_resume_waits_for_own_search_without_deleting_or_reblo
 }
 
 #[tokio::test]
-async fn a_file_only_durable_repair_also_waits_for_an_active_own_search() {
+async fn a_file_only_durable_repair_deletes_then_waits_for_an_active_own_search() {
     let f = Fixture::new().await;
     let mut p = progress(&f).await;
     assert!(p.owner.download_id().is_none());
@@ -249,6 +249,6 @@ async fn a_file_only_durable_repair_also_waits_for_an_active_own_search() {
         Err(Error::Searching)
     ));
     assert_eq!(p.stage, RegrabStage::Blocklisted);
-    assert_eq!(f.count("DELETE"), 0);
+    assert_eq!(f.count("DELETE"), 1);
     assert_eq!(f.count("POST"), 0);
 }

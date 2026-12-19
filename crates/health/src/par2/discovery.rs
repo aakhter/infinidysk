@@ -20,6 +20,8 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+const MAX_POSTS: usize = 512;
+
 /// One original posted file. A hint can prioritize scanning but never bind a source.
 pub struct Posted {
     pub ids: Vec<String>,
@@ -66,6 +68,7 @@ struct Captured {
 }
 struct Probe {
     spans: Vec<Option<Span>>,
+    missing: Vec<bool>,
     length: Option<u64>,
     whole: Md5,
     complete: bool,
@@ -78,6 +81,7 @@ impl Probe {
     fn new(post: &Posted) -> Self {
         Self {
             spans: vec![None; post.ids.len()],
+            missing: vec![false; post.ids.len()],
             length: None,
             whole: Md5::new(),
             complete: true,
@@ -299,7 +303,7 @@ fn preflight(
     buffered: bool,
 ) -> Result<usize, Error> {
     if posts.is_empty()
-        || posts.len() > 512
+        || posts.len() > MAX_POSTS
         || !(1..=64).contains(&(anchors.len() + source_spans.len()))
         || trusted.len() > 64
         || budget.requests == 0
@@ -311,6 +315,10 @@ fn preflight(
     }
     let mut ids = BTreeSet::new();
     let mut heap = 3 * MAX_ARTICLE + (16 << 20);
+    // Allow up to one length bucket and one bound-source entry per post.
+    if buffered {
+        heap += posts.len() * 128;
+    }
     let mut scratch_memory = 0usize;
     for post in posts {
         if post.ids.is_empty() {
@@ -320,9 +328,13 @@ fn preflight(
             if id.is_empty() || id.len() > 4096 || !ids.insert(id.as_str()) {
                 return Err(Error::Binding);
             }
-            // Input, captured spans, final source/volume copies and lookup nodes.
+            // Input, captured spans, missing flags, final copies and lookup nodes.
             heap = heap
-                .checked_add(3 * (id.capacity() + std::mem::size_of::<String>()) + 128)
+                .checked_add(
+                    3 * (id.capacity() + std::mem::size_of::<String>())
+                        + 128
+                        + std::mem::size_of::<bool>(),
+                )
                 .ok_or(Error::Budget)?;
             if buffered {
                 scratch_memory = scratch_memory
@@ -517,7 +529,7 @@ async fn discover_plan(
             let mut hinted_probes = Vec::with_capacity(hinted.len());
             for post in hinted {
                 let mut probe = Probe::new(&post);
-                probe = reads.scan(&post, 0..1, probe).await?;
+                probe = reads.scan(&post, 0..1, probe, None).await?;
                 recovery_bytes = recovery_bytes
                     .checked_add(probe.length.unwrap_or(0))
                     .filter(|n| *n <= MAX_RECOVERY as u64)
@@ -527,7 +539,7 @@ async fn discover_plan(
             for (post, mut probe) in hinted_probes {
                 let next = post.ids.len();
                 if next > 1 {
-                    probe = reads.scan(&post, 1..next, probe).await?;
+                    probe = reads.scan(&post, 1..next, probe, None).await?;
                 }
                 if probe.reader.is_some() {
                     captures.push(
@@ -549,11 +561,11 @@ async fn discover_plan(
                 let mut probe = Probe::new(&post);
                 let mut next = 0;
                 while next < post.ids.len() && probe.reader.is_none() && probe.needs_prefix() {
-                    probe = reads.scan(&post, next..next + 1, probe).await?;
+                    probe = reads.scan(&post, next..next + 1, probe, None).await?;
                     next += 1;
                 }
                 if probe.reader.is_some() {
-                    probe = reads.scan(&post, next..post.ids.len(), probe).await?;
+                    probe = reads.scan(&post, next..post.ids.len(), probe, None).await?;
                     next = post.ids.len();
                 }
                 if probe.reader.is_some() {
@@ -588,6 +600,20 @@ async fn discover_plan(
 
     tokio::time::timeout(Duration::from_mins(28), async {
         let mut source_bytes = 0u64;
+        let maximum = reads.budget.execution.reconstruction.missing;
+        let early = reads.scratch.is_some();
+        if early && let Some(set) = &recovery.set {
+            check_candidates(
+                set,
+                captures.len() + pending.len(),
+                captures
+                    .iter()
+                    .map(|capture| capture.length)
+                    .chain(pending.iter().map(|(_, probe, _)| probe.length)),
+            )?;
+        }
+        let mut counted = BTreeSet::new();
+        let mut missing = 0usize;
         for (post, mut probe, next) in pending {
             let exact = trusted.iter().find(|segments| {
                 segments
@@ -603,10 +629,26 @@ async fn discover_plan(
                     })
                     && contains_verified_geometry(&probe, geometry, &source_spans, &post.ids)
             });
+            let mut damage = recovery.set.as_ref().filter(|_| early).and_then(|set| {
+                let file = required_source(set, &post, &probe, &anchors, &source_spans)?;
+                counted.insert(file.id).then(|| Damage {
+                    length: file.length,
+                    slice: set.slice_size() as u64,
+                    maximum,
+                    missing,
+                    trusted: geometry.is_some(),
+                    ..Damage::default()
+                })
+            });
             // When staging bodies, fetch unprobed articles in geometry's bounded
             // batch instead of leaving serial cache misses for slice inspection.
             if reads.scratch.is_some() || geometry.is_none() {
-                probe = reads.scan(&post, next..post.ids.len(), probe).await?;
+                probe = reads
+                    .scan(&post, next..post.ids.len(), probe, damage.as_mut())
+                    .await?;
+                if let Some(damage) = damage {
+                    missing = damage.missing;
+                }
             }
             if probe.reader.is_none()
                 && let Some(geometry) = geometry
@@ -713,8 +755,12 @@ impl DiscoveryReads {
         post: &Posted,
         indices: std::ops::Range<usize>,
         mut probe: Probe,
+        mut damage: Option<&mut Damage>,
     ) -> Result<Probe, Error> {
         let mut next = indices.start;
+        if let Some(damage) = &mut damage {
+            damage.advance(&probe, next, &self.cancel)?;
+        }
         while next < indices.end {
             let width = usize::try_from((self.budget.read_bytes / MAX_ARTICLE as u64).min(2))
                 .map_err(|_| Error::Budget)?
@@ -761,6 +807,7 @@ impl DiscoveryReads {
                         | infinidysk_nntp::Error::Yenc(_)),
                     ) => {
                         if matches!(error, infinidysk_nntp::Error::NotFound) {
+                            probe.missing[index] = true;
                             self.budget.read_bytes += MAX_ARTICLE as u64;
                         }
                         if let Some(scratch) = &mut self.scratch {
@@ -772,8 +819,161 @@ impl DiscoveryReads {
                 }
             }
             next += width;
+            if let Some(damage) = &mut damage {
+                damage.advance(&probe, next, &self.cancel)?;
+            }
         }
         Ok(probe)
+    }
+}
+
+/// A valid binding uses a separate posting for each nonempty source. An
+/// unknown length can still cover any of the remaining length deficits.
+fn check_candidates(
+    set: &RecoverySet,
+    posts: usize,
+    lengths: impl Iterator<Item = Option<u64>>,
+) -> Result<(), Error> {
+    let mut required = BTreeMap::new();
+    let mut deficit = 0usize;
+    for file in set.files().iter().filter(|file| file.length != 0) {
+        deficit += 1;
+        if deficit > posts {
+            return Err(Error::Binding);
+        }
+        *required.entry(file.length).or_insert(0usize) += 1;
+    }
+    let mut unknown = 0;
+    for length in lengths {
+        match length {
+            None => unknown += 1,
+            Some(length) => {
+                if let Some(count) = required.get_mut(&length)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    deficit -= 1;
+                }
+            }
+        }
+    }
+    if unknown < deficit {
+        return Err(Error::Binding);
+    }
+    Ok(())
+}
+
+/// Every successful binding for this file must use this posting. Even when a
+/// prefix binding takes precedence, bind still requires all imported ID spans.
+fn required_source<'a>(
+    set: &'a RecoverySet,
+    post: &Posted,
+    probe: &Probe,
+    anchors: &[Anchor],
+    source_spans: &[Vec<String>],
+) -> Option<&'a File> {
+    if let Some(anchor) = anchors
+        .iter()
+        .find(|anchor| contains(&post.ids, &anchor.ids))
+    {
+        return set.files().iter().find(|file| {
+            file.id == anchor.proof.file_id
+                && file.length != 0
+                && probe.length.is_none_or(|length| length == file.length)
+        });
+    }
+    if source_spans.iter().any(|span| contains(&post.ids, span)) {
+        return match_prefix(set, probe.length, probe.prefix_hash()).ok();
+    }
+    None
+}
+
+/// Walk checked spans once, closing gaps with the next observed offset or the
+/// bound file length. Trusted geometry can split adjacent gaps, but until all
+/// received BODYs agree with it, only count the bytes bounded by observations.
+#[derive(Default)]
+struct Damage {
+    length: u64,
+    slice: u64,
+    maximum: usize,
+    missing: usize,
+    trusted: bool,
+    next: usize,
+    end: u64,
+    gap: usize,
+    confirmed: bool,
+    last_slice: Option<u64>,
+    stopped: bool,
+}
+
+impl Damage {
+    fn advance(
+        &mut self,
+        probe: &Probe,
+        upto: usize,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if self.stopped || probe.length.is_some_and(|length| length != self.length) {
+            return Ok(());
+        }
+        for index in self.next..upto {
+            if let Some(span) = probe.spans[index] {
+                self.close_gap(span.offset);
+                self.end = span.offset + u64::from(span.length);
+                self.stopped |= self.end > self.length;
+                if self.stopped {
+                    break;
+                }
+            } else {
+                self.confirmed = probe.missing[index] && (self.gap == 0 || self.confirmed);
+                self.gap += 1;
+                if !self.trusted && self.gap > 1 {
+                    if self.confirmed {
+                        return Err(Error::Binding);
+                    }
+                    self.stopped = true;
+                    break;
+                }
+            }
+        }
+        self.next = upto;
+        if !self.stopped && upto == probe.spans.len() {
+            self.close_gap(self.length);
+        }
+        if self.missing > self.maximum {
+            return Err(Error::MissingLimit {
+                observed: self.missing,
+                maximum: self.maximum,
+            });
+        }
+        Ok(())
+    }
+
+    fn close_gap(&mut self, offset: u64) {
+        let Some(bytes) = offset.checked_sub(self.end) else {
+            self.stopped = true;
+            return;
+        };
+        if offset > self.length
+            || bytes < self.gap as u64
+            || bytes > self.gap as u64 * MAX_ARTICLE as u64
+        {
+            self.stopped = true;
+            return;
+        }
+        if self.gap != 0 && self.confirmed {
+            let first = (self.end / self.slice).max(self.last_slice.map_or(0, |last| last + 1));
+            let last = (offset - 1) / self.slice;
+            if first <= last {
+                self.missing += usize::try_from(last - first + 1)
+                    .expect("a gap within the bound file fits its PAR2 slice count");
+                self.last_slice = Some(last);
+            }
+        }
+        self.gap = 0;
     }
 }
 

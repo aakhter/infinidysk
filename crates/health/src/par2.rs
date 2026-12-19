@@ -259,7 +259,7 @@ impl Plan {
         // A missing-slice policy is a ceiling, not an up-front reservation for
         // eight damaged slices. Preflight the minimum workable plan here; the
         // census later checks the actual missing count before recovery reads.
-        Reconstructor::new(set.clone(), &[0], budget.reconstruction)?;
+        Reconstructor::workspace(&set, 1, budget.reconstruction)?;
         Ok(Self {
             set,
             sources: bound,
@@ -329,7 +329,7 @@ impl Plan {
         if missing.is_empty() {
             return Ok((Outcome::Healthy, reads));
         }
-        let mut recon = Reconstructor::new(self.set.clone(), &missing, self.budget.reconstruction)?;
+        let mut recon = Reconstructor::new(&self.set, &missing, self.budget.reconstruction)?;
         reads.last = None;
         for volume in &self.volumes {
             let mut reader =
@@ -344,7 +344,7 @@ impl Plan {
                         &bytes,
                         || token.is_cancelled(),
                         |row| {
-                            recon.offer(row)?;
+                            recon.offer_cancellable(row, || token.is_cancelled())?;
                             Ok(!recon.ready())
                         },
                     )?;
@@ -363,7 +363,7 @@ impl Plan {
                 reader.finish(
                     || token.is_cancelled(),
                     |row| {
-                        recon.offer(row)?;
+                        recon.offer_cancellable(row, || token.is_cancelled())?;
                         Ok(!recon.ready())
                     },
                 )?;

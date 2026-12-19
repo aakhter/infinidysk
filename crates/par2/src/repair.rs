@@ -1,5 +1,7 @@
 //! Incremental repair over verified slices. All I/O belongs to the caller.
 
+use std::borrow::Cow;
+
 use md5::{Digest, Md5};
 
 use crate::field::FIELD;
@@ -184,8 +186,8 @@ pub struct Recovered {
 /// matrix workspace, but excludes shared field tables and allocator overhead.
 pub struct Repair<'a> {
     size: usize,
-    inputs: &'a [Input],
-    missing: &'a [usize],
+    inputs: Cow<'a, [Input]>,
+    missing: Cow<'a, [usize]>,
     exponents: Vec<u32>,
     rows: Vec<Vec<u8>>,
     inverse: Vec<u16>,
@@ -238,8 +240,8 @@ impl<'a> Repair<'a> {
         check_cancel(&cancelled)?;
         Ok(Self {
             size: slice_size,
-            inputs,
-            missing,
+            inputs: inputs.into(),
+            missing: missing.into(),
             exponents,
             rows,
             inverse,
@@ -261,8 +263,26 @@ impl<'a> Repair<'a> {
         workspace_bytes: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, Error> {
+        Self::from_rows(
+            slice_size,
+            inputs.into(),
+            missing.into(),
+            recovery,
+            workspace_bytes,
+            cancelled,
+        )
+    }
+
+    pub(crate) fn from_rows(
+        slice_size: usize,
+        inputs: Cow<'a, [Input]>,
+        missing: Cow<'a, [usize]>,
+        recovery: Vec<OwnedRecovery>,
+        workspace_bytes: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, Error> {
         check_cancel(&cancelled)?;
-        let required = validate_inputs(slice_size, inputs, missing, workspace_bytes)?;
+        let required = validate_inputs(slice_size, &inputs, &missing, workspace_bytes)?;
         if recovery
             .iter()
             .any(|r| r.data.len() != slice_size || r.set != recovery[0].set)
@@ -273,9 +293,9 @@ impl<'a> Repair<'a> {
         if recovery.len() < count {
             return Err(Error::InsufficientRecovery);
         }
-        let selected = select_exponents(missing, recovery.iter().map(|r| r.exponent), &cancelled)?;
+        let selected = select_exponents(&missing, recovery.iter().map(|r| r.exponent), &cancelled)?;
         let inverse = invert_exponents(
-            missing,
+            &missing,
             selected.iter().map(|&index| recovery[index].exponent),
             &cancelled,
         )?;
@@ -293,6 +313,7 @@ impl<'a> Repair<'a> {
         drop(slots);
         let seen = filled(inputs.len(), false)?;
         check_cancel(&cancelled)?;
+        let remaining = inputs.len() - count;
         Ok(Self {
             size: slice_size,
             inputs,
@@ -301,7 +322,7 @@ impl<'a> Repair<'a> {
             rows,
             inverse,
             seen,
-            remaining: inputs.len() - count,
+            remaining,
             cancelled: false,
             workspace_bytes: required,
         })
@@ -425,7 +446,7 @@ impl<'a> Repair<'a> {
         }
         drop(scratch);
         let mut output = reserved(count)?;
-        for (mut data, &index) in self.rows.into_iter().zip(self.missing) {
+        for (mut data, &index) in self.rows.into_iter().zip(self.missing.iter()) {
             check_cancel(&cancelled)?;
             let length = self.inputs[index].length;
             // PAR2 zero-pads a short final slice; anything else there is not this input.
@@ -557,7 +578,7 @@ fn select_exponents(
 
 /// The independent recovery rows seen so far, over the `missing` inputs.
 pub struct Rank<'a> {
-    missing: &'a [usize],
+    missing: Cow<'a, [usize]>,
     basis: Vec<u16>,
     scratch: Vec<u16>,
     pivots: Vec<usize>,
@@ -566,6 +587,10 @@ pub struct Rank<'a> {
 impl<'a> Rank<'a> {
     /// `missing` must be sorted, unique input indices.
     pub fn new(missing: &'a [usize]) -> Result<Self, Error> {
+        Self::from_indices(missing.into())
+    }
+
+    pub(crate) fn from_indices(missing: Cow<'a, [usize]>) -> Result<Self, Error> {
         let count = missing.len();
         if missing.windows(2).any(|w| w[0] >= w[1])
             || missing.last().is_some_and(|&i| i >= FIELD.constants.len())
@@ -687,7 +712,7 @@ impl<'a> Rank<'a> {
         exponent: u32,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(), Error> {
-        for (entry, &input) in self.scratch.iter_mut().zip(self.missing) {
+        for (entry, &input) in self.scratch.iter_mut().zip(self.missing.iter()) {
             *entry = FIELD.pow(FIELD.constants[input], exponent);
         }
         eliminate(&mut self.scratch, &self.basis, &self.pivots, cancelled)

@@ -86,7 +86,11 @@ impl Verification {
             Err(_) => source.ok_or(Error::Source)?,
         };
         if bytes.len() != at.length
-            || !self.set.files[at.file].slices[at.local].matches(self.set.slice_size as u64, bytes)
+            || !self.set.files[at.file].slices[at.local].matches_cancellable(
+                self.set.slice_size as u64,
+                bytes,
+                &cancelled,
+            )?
         {
             return Err(Error::Source);
         }

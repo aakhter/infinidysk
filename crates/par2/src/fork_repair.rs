@@ -8,15 +8,17 @@ mod verify;
 pub use reader::{MetadataReader, RecoveryReader};
 pub use verify::{Verification, VerifiedRepair};
 
-use super::{FILE_DESC, File, HEADER, IFSC, Id, Index, MAGIC, MAIN, Packet, RECOVERY, build};
+use super::{
+    FILE_DESC, File, HEADER, IFSC, Id, Index, MAGIC, MAIN, Packet, RECOVERY, RescanBudget,
+    SMALL_PACKET, build,
+};
+use crate::repair::{self, Input, OwnedRecovery, Rank, Repair};
 use md5::{Digest as _, Md5};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 const MAX_INPUT: usize = 32768;
 const MAX_SLICE: usize = 32 << 20;
 const MAX_METADATA: usize = 16 << 20;
 const MAX_SCAN: usize = 512 << 20;
-const ORDER: usize = 65535;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -109,14 +111,18 @@ impl RecoverySet {
         let selected: Vec<_> = packets.into_iter().filter(|p| p.set == id).collect();
         let mut index = Index::default();
         build(&mut index, &selected);
+        let mut indexed: BTreeMap<_, _> = index
+            .files
+            .into_iter()
+            .map(|file| (file.id, file))
+            .collect();
         let mut files = Vec::new();
         let mut locations = Vec::new();
         let mut heap = 0usize;
+        let mut padding = repair::MAX_PADDING_BYTES;
         for wanted in &ids[..count] {
-            let file = index
-                .files
-                .iter()
-                .find(|f| f.id == *wanted)
+            let file = indexed
+                .remove(wanted)
                 .ok_or(Error::Invalid("file description unavailable"))?;
             let slices = usize::try_from(file.length.div_ceil(size)).map_err(|_| Error::Budget)?;
             if slices != file.slices.len() {
@@ -124,6 +130,12 @@ impl RecoverySet {
             }
             if slices > MAX_INPUT - locations.len() {
                 return Err(Error::Budget);
+            }
+            // At most the final slice of each source is padded. Admit this
+            // checksum work before the census or the final verification pass.
+            let tail = file.length % size;
+            if tail != 0 {
+                padding = padding.checked_sub(size - tail).ok_or(Error::Budget)?;
             }
             for local in 0..slices {
                 let remaining =
@@ -139,7 +151,7 @@ impl RecoverySet {
                     file.name.len() + file.slices.len() * std::mem::size_of::<super::Slice>(),
                 )
                 .ok_or(Error::Budget)?;
-            files.push(file.clone());
+            files.push(file);
         }
         if locations.is_empty() {
             return Err(Error::Invalid("empty recovery set"));
@@ -239,7 +251,7 @@ pub fn recovery_packets(
 }
 fn packets(buf: &[u8], max_frame: usize) -> impl Iterator<Item = Result<Packet<'_>, Error>> {
     let mut at = 0;
-    let mut hashed = 0usize;
+    let mut rescan = RescanBudget::default();
     let mut accepted = 0;
     std::iter::from_fn(move || {
         loop {
@@ -257,15 +269,14 @@ fn packets(buf: &[u8], max_frame: usize) -> impl Iterator<Item = Result<Packet<'
             let Some(frame) = start.checked_add(len).and_then(|end| buf.get(start..end)) else {
                 continue;
             };
-            let Some(work) = hashed
-                .checked_add(len)
-                .filter(|bytes| *bytes <= buf.len().saturating_mul(2))
-            else {
-                at = buf.len();
-                return Some(Err(Error::Budget));
-            };
-            hashed = work;
+            let large = len > SMALL_PACKET;
+            if large && !rescan.admit(start + len, len) {
+                continue;
+            }
             if <Id>::from(Md5::digest(&frame[32..])) != header[16..32] {
+                if large {
+                    rescan.record_failure(len);
+                }
                 continue;
             }
             if accepted >= 131_072 {
@@ -283,48 +294,6 @@ fn packets(buf: &[u8], max_frame: usize) -> impl Iterator<Item = Result<Packet<'
     })
 }
 
-struct Field {
-    log: Vec<usize>,
-    exp: Vec<u16>,
-    input: Vec<usize>,
-}
-impl Field {
-    fn shared() -> &'static Self {
-        static FIELD: OnceLock<Field> = OnceLock::new();
-        FIELD.get_or_init(|| {
-            let mut log = vec![0; 65536];
-            let mut exp = vec![0; ORDER * 2];
-            let mut value = 1u32;
-            for i in 0..ORDER {
-                exp[i] = u16::try_from(value).expect("GF16");
-                exp[i + ORDER] = exp[i];
-                log[value as usize] = i;
-                value <<= 1;
-                if value & 0x10000 != 0 {
-                    value ^= 0x1100B;
-                }
-            }
-            let input = (1..ORDER)
-                .filter(|v| [3, 5, 17, 257].iter().all(|factor| v % factor != 0))
-                .collect();
-            Self { log, exp, input }
-        })
-    }
-    fn mul(&self, a: u16, b: u16) -> u16 {
-        if a == 0 || b == 0 {
-            0
-        } else {
-            self.exp[self.log[usize::from(a)] + self.log[usize::from(b)]]
-        }
-    }
-    fn inv(&self, value: u16) -> u16 {
-        self.exp[ORDER - self.log[usize::from(value)]]
-    }
-    fn coefficient(&self, index: usize, exponent: u32) -> u16 {
-        let power = self.input[index] as u64 * u64::from(exponent) % ORDER as u64;
-        self.exp[usize::try_from(power).expect("GF16 exponent is below 65535")]
-    }
-}
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub missing: usize,
@@ -338,257 +307,210 @@ impl Default for Limits {
         }
     }
 }
-pub struct Recovered {
-    pub index: usize,
-    pub data: Vec<u8>,
-}
-/// Retains only independent recovery rows and one residual per missing slice.
-/// Callers must run CPU work outside async runtime threads. Any failed reduction
-/// poisons this attempt; partial arithmetic can never be published.
+pub use repair::Recovered;
+
+/// The fork keeps its streamed row admission and ordered source readback while
+/// delegating rank selection, slice verification and reconstruction to the PAR2 solver.
 pub struct Reconstructor {
-    set: RecoverySet,
+    set_id: Id,
+    size: usize,
+    input_count: usize,
     missing: Vec<usize>,
-    matrix: Vec<Vec<u16>>,
-    basis: Vec<(usize, Vec<u16>)>,
-    exponents: Vec<u32>,
-    residuals: Vec<Vec<u8>>,
+    inputs: Vec<Input>,
+    workspace: usize,
+    state: Option<Reconstruction>,
     next: usize,
-    started: bool,
-    poisoned: bool,
 }
+
+enum Reconstruction {
+    Collecting {
+        rank: Rank<'static>,
+        rows: Vec<OwnedRecovery>,
+    },
+    Solving(Repair<'static>),
+}
+
 impl Reconstructor {
-    pub fn new(set: RecoverySet, missing: &[usize], limits: Limits) -> Result<Self, Error> {
+    pub fn new(set: &RecoverySet, missing: &[usize], limits: Limits) -> Result<Self, Error> {
         if missing.is_empty()
             || missing.windows(2).any(|p| p[0] >= p[1])
-            || missing.iter().any(|i| *i >= set.locations.len())
+            || missing.last().is_some_and(|&i| i >= set.locations.len())
         {
             return Err(Error::Invalid("missing slice order"));
         }
-        let k = missing.len();
-        let need = (k + 2)
-            .checked_mul(set.slice_size)
-            .and_then(|n| n.checked_add(set.heap))
-            .and_then(|n| n.checked_add((2 << 20) + k * k * 8))
-            .ok_or(Error::Budget)?;
-        if k > limits.missing || k > 64 || need > limits.memory {
-            return Err(Error::Budget);
-        }
+        let count = missing.len();
+        let workspace = Self::workspace(set, count, limits)?;
+        let mut inputs = repair::reserved(set.locations.len())?;
+        inputs.extend(set.locations.iter().map(|at| Input {
+            length: at.length,
+            checksum: set.files[at.file].slices[at.local],
+        }));
+        let rank = Rank::from_indices(missing.to_vec().into())?;
         Ok(Self {
-            set,
+            set_id: set.id,
+            size: set.slice_size,
+            input_count: inputs.len(),
             missing: missing.to_vec(),
-            matrix: Vec::new(),
-            basis: Vec::new(),
-            exponents: Vec::new(),
-            residuals: Vec::new(),
+            inputs,
+            workspace,
+            state: Some(Reconstruction::Collecting {
+                rank,
+                rows: repair::reserved(count)?,
+            }),
             next: 0,
-            started: false,
-            poisoned: false,
         })
     }
+
+    /// Admit the metadata and solver workspace before requesting recovery bodies.
+    pub fn workspace(set: &RecoverySet, count: usize, limits: Limits) -> Result<usize, Error> {
+        if count == 0 || count > limits.missing || count > 64 {
+            return Err(Error::Budget);
+        }
+        // The source descriptor, input table and recovery framing stay live beside
+        // the solver. Rank collection ends before the solver allocates its matrix.
+        let workspace = limits
+            .memory
+            .checked_sub(set.heap + (2 << 20))
+            .and_then(|bytes| bytes.checked_sub(2 * set.slice_size))
+            .and_then(|bytes| bytes.checked_sub(set.locations.len() * size_of::<Input>()))
+            .and_then(|bytes| bytes.checked_sub(count * 2 * size_of::<usize>()))
+            .ok_or(Error::Budget)?;
+        let required = Repair::workspace_for(set.slice_size, set.locations.len(), count)
+            .ok_or(Error::Budget)?;
+        if required > workspace {
+            return Err(Error::Budget);
+        }
+        Ok(workspace)
+    }
+
     #[must_use]
     pub fn ready(&self) -> bool {
-        self.matrix.len() == self.missing.len()
-    }
-    pub fn offer(&mut self, recovery: Recovery) -> Result<bool, Error> {
-        if self.started || self.poisoned {
-            return Err(Error::Invalid("recovery arrived after reduction"));
+        match &self.state {
+            Some(Reconstruction::Collecting { rank, .. }) => rank.full(),
+            Some(Reconstruction::Solving(_)) => true,
+            None => false,
         }
-        if recovery.set != self.set.id || recovery.data.len() != self.set.slice_size {
+    }
+
+    pub fn offer(&mut self, recovery: Recovery) -> Result<bool, Error> {
+        self.offer_cancellable(recovery, || false)
+    }
+
+    pub fn offer_cancellable(
+        &mut self,
+        recovery: Recovery,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool, Error> {
+        let Some(Reconstruction::Collecting { rank, rows }) = self.state.as_mut() else {
+            return Err(Error::Invalid("recovery arrived after reduction"));
+        };
+        if recovery.set != self.set_id || recovery.data.len() != self.size {
             return Err(Error::Invalid("recovery geometry"));
         }
-        if self.ready() {
-            return Ok(false);
-        }
-        let field = Field::shared();
-        let coefficients: Vec<_> = self
-            .missing
+        if let Some(previous) = rows
             .iter()
-            .map(|i| field.coefficient(*i, recovery.exponent))
-            .collect();
-        let mut reduced = coefficients.clone();
-        for (pivot, row) in &self.basis {
-            let factor = reduced[*pivot];
-            for (v, known) in reduced.iter_mut().zip(row) {
-                *v ^= field.mul(factor, *known);
+            .find(|row| row.exponent() % 65_535 == recovery.exponent % 65_535)
+        {
+            for (left, right) in previous.data().chunks(8192).zip(recovery.data.chunks(8192)) {
+                let failure = if cancelled() {
+                    Some(Error::Cancelled)
+                } else if left != right {
+                    Some(Error::Invalid("conflicting recovery slices"))
+                } else {
+                    None
+                };
+                if let Some(error) = failure {
+                    self.state = None;
+                    return Err(error);
+                }
             }
-        }
-        let Some(pivot) = reduced.iter().position(|v| *v != 0) else {
             return Ok(false);
-        };
-        let inverse = field.inv(reduced[pivot]);
-        for value in &mut reduced {
-            *value = field.mul(*value, inverse);
         }
-        let position = self.basis.partition_point(|(p, _)| *p < pivot);
-        self.basis.insert(position, (pivot, reduced));
-        self.matrix.push(coefficients);
-        self.exponents.push(recovery.exponent);
-        self.residuals.push(recovery.data);
+        if !rank.add_exponent(recovery.exponent, &cancelled)? {
+            return Ok(false);
+        }
+        rows.push(OwnedRecovery {
+            set: recovery.set,
+            exponent: recovery.exponent,
+            data: recovery.data,
+        });
         Ok(true)
     }
+
+    fn solver(&mut self, cancelled: &impl Fn() -> bool) -> Result<Repair<'static>, Error> {
+        match self.state.take().ok_or(Error::Invalid("failed attempt"))? {
+            Reconstruction::Solving(solver) => Ok(solver),
+            Reconstruction::Collecting { rank, rows } if rank.full() => {
+                drop(rank);
+                Repair::from_rows(
+                    self.size,
+                    std::mem::take(&mut self.inputs).into(),
+                    self.missing.clone().into(),
+                    rows,
+                    self.workspace,
+                    cancelled,
+                )
+                .map_err(Error::from)
+            }
+            Reconstruction::Collecting { .. } => Err(Error::Recovery),
+        }
+    }
+
     pub fn present(
         &mut self,
         index: usize,
         data: &[u8],
         cancelled: impl Fn() -> bool,
     ) -> Result<(), Error> {
-        if self.poisoned {
-            return Err(Error::Invalid("failed attempt"));
-        }
-        self.poisoned = true;
-        if !self.ready() {
-            return Err(Error::Recovery);
-        }
+        let mut solver = self.solver(&cancelled)?;
         self.skip_missing();
         if index != self.next {
             return Err(Error::Invalid("source slice order"));
         }
-        let location = self
-            .set
-            .locations
-            .get(index)
-            .ok_or(Error::Invalid("source slice index"))?;
-        if data.len() != location.length
-            || !self.set.files[location.file].slices[location.local]
-                .matches(self.set.slice_size as u64, data)
-        {
-            return Err(Error::Source);
-        }
-        self.started = true;
-        for (exponent, residual) in self.exponents.iter().zip(&mut self.residuals) {
-            xor_scaled(
-                residual,
-                data,
-                Field::shared().coefficient(index, *exponent),
-                &cancelled,
-            )?;
-        }
+        // State stays empty on failure or panic, including a failed checksum.
+        solver
+            .feed(index, data, cancelled)
+            .map_err(|err| match err {
+                repair::Error::Slice { .. } => Error::Source,
+                other => other.into(),
+            })?;
         self.next += 1;
-        self.poisoned = false;
+        self.state = Some(Reconstruction::Solving(solver));
         Ok(())
     }
+
     fn skip_missing(&mut self) {
         while self.missing.binary_search(&self.next).is_ok() {
             self.next += 1;
         }
     }
+
     pub fn finish(mut self, cancelled: impl Fn() -> bool) -> Result<Vec<Recovered>, Error> {
-        if self.poisoned {
+        if self.state.is_none() {
             return Err(Error::Invalid("failed attempt"));
         }
         self.skip_missing();
-        if self.next != self.set.locations.len() {
+        if self.next != self.input_count {
             return Err(Error::Incomplete);
         }
-        if !self.ready() {
-            return Err(Error::Recovery);
-        }
-        let field = Field::shared();
-        let k = self.missing.len();
-        for column in 0..k {
-            if cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let pivot = (column..k)
-                .find(|r| self.matrix[*r][column] != 0)
-                .ok_or(Error::Recovery)?;
-            self.matrix.swap(column, pivot);
-            self.residuals.swap(column, pivot);
-            let inverse = field.inv(self.matrix[column][column]);
-            for value in &mut self.matrix[column] {
-                *value = field.mul(*value, inverse);
-            }
-            scale(&mut self.residuals[column], inverse, &cancelled)?;
-            let coefficients = self.matrix[column].clone();
-            for row in 0..k {
-                if row == column {
-                    continue;
-                }
-                let factor = self.matrix[row][column];
-                for (value, pivot) in self.matrix[row].iter_mut().zip(&coefficients) {
-                    *value ^= field.mul(factor, *pivot);
-                }
-                let (dest, source) = if row < column {
-                    let (left, right) = self.residuals.split_at_mut(column);
-                    (&mut left[row], &right[0])
-                } else {
-                    let (left, right) = self.residuals.split_at_mut(row);
-                    (&mut right[0], &left[column])
-                };
-                xor_scaled(dest, source, factor, &cancelled)?;
-            }
-        }
-        let mut out = Vec::with_capacity(k);
-        for (index, mut data) in self.missing.into_iter().zip(self.residuals) {
-            let location = self.set.locations[index];
-            if !self.set.files[location.file].slices[location.local]
-                .matches(self.set.slice_size as u64, &data)
-            {
-                return Err(Error::Verification);
-            }
-            data.truncate(location.length);
-            out.push(Recovered { index, data });
-        }
-        Ok(out)
+        self.solver(&cancelled)?
+            .finish(cancelled)
+            .map_err(|err| match err {
+                repair::Error::Slice { .. } => Error::Verification,
+                other => other.into(),
+            })
     }
-}
-fn xor_scaled(
-    dest: &mut [u8],
-    source: &[u8],
-    factor: u16,
-    cancelled: &impl Fn() -> bool,
-) -> Result<(), Error> {
-    if factor == 0 {
-        return Ok(());
-    }
-    let field = Field::shared();
-    for (block, chunk) in source.chunks(8192).enumerate() {
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let at = block * 8192;
-        if factor == 1 {
-            for (d, s) in dest[at..].iter_mut().zip(chunk) {
-                *d ^= *s;
-            }
-            continue;
-        }
-        for (word, pair) in chunk.chunks(2).enumerate() {
-            let value = field
-                .mul(
-                    u16::from_le_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]),
-                    factor,
-                )
-                .to_le_bytes();
-            dest[at + word * 2] ^= value[0];
-            dest[at + word * 2 + 1] ^= value[1];
-        }
-    }
-    Ok(())
-}
-fn scale(bytes: &mut [u8], factor: u16, cancelled: &impl Fn() -> bool) -> Result<(), Error> {
-    let field = Field::shared();
-    for chunk in bytes.chunks_mut(8192) {
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        for word in chunk.as_chunks_mut::<2>().0 {
-            *word = field.mul(u16::from_le_bytes(*word), factor).to_le_bytes();
-        }
-    }
-    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn gf16_inverse_and_input_constants_cover_the_field() {
-        let f = Field::shared();
-        assert_eq!(f.input.len(), MAX_INPUT);
-        assert_eq!(&f.input[..8], &[1, 2, 4, 7, 8, 11, 13, 14]);
-        for value in 1..=u16::MAX {
-            assert_eq!(f.mul(value, f.inv(value)), 1);
+impl From<repair::Error> for Error {
+    fn from(error: repair::Error) -> Self {
+        match error {
+            repair::Error::Memory { .. } | repair::Error::Allocation => Self::Budget,
+            repair::Error::Cancelled => Self::Cancelled,
+            repair::Error::InsufficientRecovery => Self::Recovery,
+            repair::Error::Incomplete { .. } => Self::Incomplete,
+            repair::Error::Invalid(reason) => Self::Invalid(reason),
+            _ => Self::Invalid("unexpected reconstruction result"),
         }
     }
 }

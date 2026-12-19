@@ -496,6 +496,21 @@ impl Worker {
         let input = match source::input(&self.db, &scope).await {
             Ok(input) => input,
             Err(error)
+                if matches!(
+                    error.downcast_ref::<infinidysk_queue::repair::Error>(),
+                    Some(infinidysk_queue::repair::Error::Limit(_))
+                ) =>
+            {
+                return self
+                    .disposition(
+                        &row,
+                        "limit",
+                        "original NZB exceeds the PAR2 release size allowance",
+                        now_ms() + settings.cooldown(),
+                    )
+                    .await;
+            }
+            Err(error)
                 if error
                     .downcast_ref::<infinidysk_core::blob::Error>()
                     .is_some()

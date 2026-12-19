@@ -56,11 +56,14 @@ impl Inspection {
         if cancelled() {
             return Err(Error::Cancelled);
         }
-        if let Some(bytes) = bytes.filter(|data| {
-            data.len() == at.length
-                && self.set.files[at.file].slices[at.local]
-                    .matches(self.set.slice_size as u64, data)
-        }) {
+        let present = if let Some(data) = bytes.filter(|data| data.len() == at.length) {
+            self.set.files[at.file].slices[at.local]
+                .matches_cancellable(self.set.slice_size as u64, data, &cancelled)?
+                .then_some(data)
+        } else {
+            None
+        };
+        if let Some(bytes) = present {
             for piece in bytes.chunks(8192) {
                 if cancelled() {
                     return Err(Error::Cancelled);

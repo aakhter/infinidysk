@@ -1010,6 +1010,19 @@ async fn discovery_preserves_nonuniform_article_ranges_instead_of_assuming_a_chu
     assert!(restored_missing);
 }
 
+fn discovery_scratch() -> std::fs::File {
+    let path = std::env::temp_dir().join(format!("par2-buffer-test-{}", uuid::Uuid::new_v4()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("temporary file");
+    std::fs::remove_file(&path).expect("unlink temporary file");
+
+    file
+}
+
 #[tokio::test]
 async fn buffered_repair_reads_each_posted_article_once_and_recovers_the_original_bytes() {
     use infinidysk_health::par2::{
@@ -1027,15 +1040,6 @@ async fn buffered_repair_reads_each_posted_article_once_and_recovers_the_origina
         .await
         .expect("server");
     let (client, downloads) = provider_client(&server);
-    let path = std::env::temp_dir().join(format!("par2-buffer-test-{}", uuid::Uuid::new_v4()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .expect("temporary file");
-    std::fs::remove_file(&path).expect("unlink temporary file");
-
     let plan = discover_buffered(
         client.clone(),
         DiscoveryInput {
@@ -1049,7 +1053,7 @@ async fn buffered_repair_reads_each_posted_article_once_and_recovers_the_origina
             ..DiscoveryBudget::default()
         },
         CancellationToken::new(),
-        file,
+        discovery_scratch(),
         2_000_000,
     )
     .await
@@ -1079,6 +1083,153 @@ async fn buffered_repair_reads_each_posted_article_once_and_recovers_the_origina
         "verification used the snapshot"
     );
     assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn buffered_discovery_stops_when_post_lengths_cannot_cover_the_set() {
+    use infinidysk_health::par2::{DiscoveryBudget, DiscoveryInput, Posted, discover_buffered};
+
+    let mut fixture = discovery_fixture(&[]);
+    fixture.posts.remove(1);
+    let extra = post("unrelated", "fixture.bin", &data(60_000), 3000);
+    fixture.posts.push(Posted {
+        ids: extra.iter().map(|part| part.message_id.clone()).collect(),
+        recovery_hint: false,
+    });
+    fixture.articles.extend(extra);
+    let recovery_requests = fixture.posts[1].ids.len();
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, _) = provider_client(&server);
+
+    assert!(matches!(
+        discover_buffered(
+            client,
+            DiscoveryInput {
+                posts: fixture.posts,
+                anchors: fixture.anchors,
+                source_spans: vec![],
+                trusted: vec![],
+            },
+            DiscoveryBudget::default(),
+            CancellationToken::new(),
+            discovery_scratch(),
+            2_000_000,
+        )
+        .await,
+        Err(Error::Binding)
+    ));
+    let prefix_requests = (16 * 1024usize).div_ceil(3000);
+    assert_eq!(
+        server.body_commands(),
+        recovery_requests + 2 * prefix_requests
+    );
+}
+
+#[tokio::test]
+async fn buffered_discovery_keeps_alternative_postings_for_unbound_sources() {
+    use infinidysk_health::par2::{DiscoveryBudget, DiscoveryInput, Posted, discover_buffered};
+
+    let mut fixture = discovery_fixture(&[]);
+    let damaged = post("damaged-copy", "fixture.bin", &data(8192), 1500);
+    fixture.posts.insert(
+        0,
+        Posted {
+            ids: damaged.iter().map(|part| part.message_id.clone()).collect(),
+            recovery_hint: false,
+        },
+    );
+    fixture.articles.extend(
+        damaged
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, part)| (index != 1 && index != 2).then_some(part)),
+    );
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, _) = provider_client(&server);
+
+    let plan = discover_buffered(
+        client.clone(),
+        DiscoveryInput {
+            posts: fixture.posts,
+            anchors: fixture.anchors,
+            source_spans: vec![],
+            trusted: vec![],
+        },
+        DiscoveryBudget::default(),
+        CancellationToken::new(),
+        discovery_scratch(),
+        2_000_000,
+    )
+    .await
+    .expect("the intact posting can bind the unanchored source");
+    assert!(matches!(
+        plan.execute_articles(client, CancellationToken::new())
+            .await,
+        Ok(infinidysk_health::par2::ArticleOutcome::Healthy)
+    ));
+}
+
+#[tokio::test]
+async fn buffered_discovery_allows_adjacent_misses_with_trusted_geometry() {
+    use infinidysk_health::par2::{
+        ArticleOutcome, DiscoveryBudget, DiscoveryInput, discover_buffered,
+    };
+
+    let fixture = discovery_fixture(&[6, 7]);
+    let ids = &fixture.posts[0].ids;
+    let source_spans = vec![ids.clone()];
+    let geometry = Segments {
+        items: ids
+            .iter()
+            .zip(data(100_000).chunks(3000))
+            .map(|(id, bytes)| Segment {
+                id: id.clone(),
+                size: u32::try_from(bytes.len()).expect("article size"),
+                fallbacks: vec![],
+            })
+            .collect(),
+        sizes_trusted: true,
+        ..Segments::default()
+    };
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, _) = provider_client(&server);
+    let mut budget = DiscoveryBudget::default();
+    budget.execution.reconstruction.missing = 2;
+    let plan = discover_buffered(
+        client.clone(),
+        DiscoveryInput {
+            posts: fixture.posts,
+            anchors: vec![],
+            source_spans,
+            trusted: vec![geometry],
+        },
+        budget,
+        CancellationToken::new(),
+        discovery_scratch(),
+        2_000_000,
+    )
+    .await
+    .expect("trusted geometry places both missing articles");
+
+    let ArticleOutcome::Repaired(articles) = plan
+        .execute_articles(client, CancellationToken::new())
+        .await
+        .expect("repair adjacent missing articles")
+    else {
+        panic!("repair expected");
+    };
+    let mut offsets: Vec<_> = articles
+        .into_iter()
+        .map(|article| article.into_parts().1.offset)
+        .collect();
+    offsets.sort_unstable();
+    assert_eq!(offsets, [15_000, 18_000, 21_000, 24_000]);
 }
 
 #[tokio::test]

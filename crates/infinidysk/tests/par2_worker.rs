@@ -785,6 +785,10 @@ async fn reconstruction_limit_is_terminal_for_the_same_damage_and_policy_without
     assert_eq!(rows[0].attempts, 1);
     assert_eq!(fixture.store.epoch(), 0);
     let before = fixture.server.body_commands();
+    let recovery_requests = file("set.vol0+3.par2").len().div_ceil(113);
+    // Recovery metadata, all three parts of the short source and four parts
+    // of the damaged source, ending with the batch that bounds its missing part.
+    assert_eq!(before, recovery_requests + 3 + 4);
     assert!(
         !fixture
             .worker
@@ -802,6 +806,59 @@ async fn reconstruction_limit_is_terminal_for_the_same_damage_and_policy_without
     assert_eq!(fixture.server.body_commands(), before);
     fixture.cleanup();
 }
+#[tokio::test]
+async fn oversized_nzb_is_rejected_before_repair_reads() {
+    let fixture = setup(
+        Settings {
+            enabled: true,
+            ..Settings::default()
+        },
+        true,
+        None,
+    )
+    .await;
+    let mut xml =
+        String::from("<nzb><file poster=\"fixture\" date=\"0\" subject=\"fixture.bin\"><segments>");
+    // Each part is valid on its own. The release sums to 17.6 GB.
+    for index in 1..=2_200 {
+        write!(
+            xml,
+            "<segment bytes=\"8000000\" number=\"{index}\">part{index}@fixture</segment>"
+        )
+        .expect("XML");
+    }
+    xml.push_str("</segments></file></nzb>");
+    fixture
+        .db
+        .update_blob(
+            fixture.item.nzb_blob.expect("NZB"),
+            &blob::encode_nzb(xml.as_bytes()).expect("encoded NZB"),
+        )
+        .await
+        .expect("replace NZB");
+    fixture
+        .health
+        .report(fixture.item.id, &[1], &[])
+        .await
+        .expect("fault");
+    assert!(
+        fixture
+            .worker
+            .tick(fixture.settings, CancellationToken::new())
+            .await
+            .expect("attempt settled")
+    );
+    let rows = fixture.worker.status().await.expect("status");
+    assert_eq!(rows[0].state, "limit");
+    assert_eq!(
+        rows[0].reason.as_deref(),
+        Some("original NZB exceeds the PAR2 release size allowance")
+    );
+    assert_eq!(fixture.server.body_commands(), 0);
+    assert_eq!(fixture.store.epoch(), 0);
+    fixture.cleanup();
+}
+
 #[tokio::test]
 async fn foreground_import_demand_prevents_new_repair_io_and_preserves_urgent_intent() {
     let fixture = setup(

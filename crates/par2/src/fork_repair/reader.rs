@@ -1,7 +1,9 @@
 //! Streamed packet framing. The retained window is bounded by one packet, never
 //! by the recovery volume's size. A damaged packet cannot hide later valid magic.
 use super::{Error, Id, MAX_METADATA, MAX_SCAN, MAX_SLICE, Recovery, RecoverySet};
-use crate::{FILE_DESC, HEADER, IFSC, MAGIC, MAIN, RECOVERY, UNICODE_NAME};
+use crate::{
+    FILE_DESC, HEADER, IFSC, MAGIC, MAIN, RECOVERY, RescanBudget, SMALL_PACKET, UNICODE_NAME,
+};
 use md5::{Digest as _, Md5};
 const PIECE: usize = 8192;
 
@@ -10,7 +12,8 @@ struct Framer {
     max_frame: usize,
     scan_limit: usize,
     scanned: usize,
-    hashed: usize,
+    base: usize,
+    rescan: RescanBudget,
     frames: usize,
     stopped: bool,
     failed: bool,
@@ -25,7 +28,8 @@ impl Framer {
             max_frame,
             scan_limit,
             scanned: 0,
-            hashed: 0,
+            base: 0,
+            rescan: RescanBudget::default(),
             frames: 0,
             stopped: false,
             failed: false,
@@ -58,8 +62,9 @@ impl Framer {
                 return Err(Error::Budget);
             }
             if need > self.window.capacity() {
+                let capacity = need.next_power_of_two().min(self.max_frame + PIECE);
                 self.window
-                    .try_reserve_exact(need - self.window.len())
+                    .try_reserve_exact(capacity - self.window.len())
                     .map_err(|_| Error::Budget)?;
             }
             self.window.extend_from_slice(piece);
@@ -121,11 +126,11 @@ impl Framer {
                 }
                 break;
             };
-            self.hashed = self
-                .hashed
-                .checked_add(length)
-                .filter(|n| *n <= self.scan_limit.saturating_mul(2))
-                .ok_or(Error::Budget)?;
+            let large = length > SMALL_PACKET;
+            if large && !self.rescan.admit(self.base + at + length, length) {
+                at += 1;
+                continue;
+            }
             let mut hash = Md5::new();
             for piece in frame[32..].chunks(PIECE) {
                 if cancelled() {
@@ -134,6 +139,9 @@ impl Framer {
                 hash.update(piece);
             }
             if <Id>::from(hash.finalize()) != frame[16..32] {
+                if large {
+                    self.rescan.record_failure(length);
+                }
                 at += 1;
                 continue;
             }
@@ -155,6 +163,7 @@ impl Framer {
             at.max(self.window.len().saturating_sub(MAGIC.len() - 1))
         };
         self.window.drain(..keep);
+        self.base += keep;
         Ok(true)
     }
 }
@@ -199,8 +208,11 @@ fn collect(core: &mut Vec<u8>, wanted: Option<Id>, frame: &[u8]) -> Result<bool,
         .checked_add(frame.len())
         .filter(|n| *n <= MAX_METADATA)
         .ok_or(Error::Budget)?;
-    core.try_reserve_exact(length - core.len())
-        .map_err(|_| Error::Budget)?;
+    if length > core.capacity() {
+        let capacity = length.next_power_of_two().min(MAX_METADATA);
+        core.try_reserve_exact(capacity - core.len())
+            .map_err(|_| Error::Budget)?;
+    }
     core.extend_from_slice(frame);
     Ok(true)
 }

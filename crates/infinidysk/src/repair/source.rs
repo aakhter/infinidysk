@@ -116,6 +116,7 @@ pub(super) async fn input(db: &Db, scope: &Scope) -> anyhow::Result<Option<Input
             usize::try_from(MAX_METADATA).context("NZB metadata allowance")?,
         )?;
         let nzb = infinidysk_queue::nzb::parse(&xml).context("original repair NZB is invalid")?;
+        infinidysk_queue::repair::check_release_size(&nzb)?;
         let posts = nzb
             .files
             .into_iter()

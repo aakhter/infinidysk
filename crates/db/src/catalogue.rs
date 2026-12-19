@@ -1,6 +1,6 @@
 //! Complete library pointer snapshots. An incomplete scan may record uncertainty,
 //! but cannot delete the last complete link index.
-use super::{Db, Error, Pool};
+use super::{Db, Error, Pool, on};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]

@@ -83,7 +83,7 @@ async fn fixture() -> Fixture {
         files.push(file);
     }
     let client = Arc::new(Client::new([]));
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     let vfs = Vfs::new(db, client, Budget::new(1 << 20), 0, "/unused-fixture-mount")
         .with_native_cache(Some(cache.clone()));
     Fixture {
@@ -269,7 +269,7 @@ async fn persisted_repair_keys_survive_ledger_restart_and_valid_native_data_outl
         "persisted repairs are visible before another publication"
     );
     let client = Arc::new(Client::new([]));
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     let vfs = Vfs::new(db, client, Budget::new(1 << 20), 0, "/unused-fixture-mount")
         .with_native_cache(Some(cache.clone()));
     assert_eq!(vfs.cache_key(&files[0]).await.expect("stable key"), key);

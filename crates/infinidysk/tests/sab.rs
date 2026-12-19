@@ -40,6 +40,10 @@ async fn setup() -> (Router, Db) {
         .await
         .unwrap();
     let env = [
+        (
+            "INFINIDYSK__SAB__UNREAD_API_KEY".to_owned(),
+            "cleanup".to_owned(),
+        ),
         ("INFINIDYSK__SAB__API_KEY".to_owned(), "key".to_owned()),
         ("INFINIDYSK__MOUNT__DIR".to_owned(), "/mnt/x/".to_owned()),
     ];
@@ -64,6 +68,22 @@ async fn setup() -> (Router, Db) {
     let queue = Arc::new(Queue::new(db.clone(), Arc::new(client)));
     let sab = Sab::new(queue, Arc::new(RwLock::new(config))).unwrap();
     (router(Arc::new(sab)), db)
+}
+
+#[tokio::test]
+async fn the_sabnzbd_url_base_answers_like_the_root() {
+    let (app, _db) = setup().await;
+    let root = send(&app, get("mode=version")).await;
+    let based = Request::get("/sabnzbd/api?mode=version&output=json")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, based).await, root);
+    let req = Request::post("/sabnzbd/api?mode=queue&apikey=key")
+        .body(Body::empty())
+        .unwrap();
+    let (code, body) = send(&app, req).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(body["queue"].is_object());
 }
 
 #[tokio::test]
@@ -208,6 +228,93 @@ async fn add_list_report_storage_and_delete() {
 }
 
 #[tokio::test]
+async fn addurl_names_the_job_from_the_best_usable_source() {
+    use axum::response::Redirect;
+    use axum::routing::get as route;
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+    let both = [
+        ("x-dnzb-name", "dnzb-name"),
+        (
+            "content-disposition",
+            r#"attachment; filename="disposition.nzb""#,
+        ),
+    ];
+    let long = "x".repeat(300);
+    let indexer = Router::new()
+        .route("/both", route(move || async move { (both, NZB) }))
+        .route(
+            "/unsafe/job.nzb",
+            route(move || async move {
+                let headers = [
+                    ("x-dnzb-name", long),
+                    (
+                        "content-disposition",
+                        "attachment; filename*=UTF-8''..%2Fescape.nzb".to_owned(),
+                    ),
+                ];
+                (headers, NZB)
+            }),
+        )
+        .route(
+            "/fetch",
+            route(|| async { Redirect::to("/files/redirected.nzb") }),
+        )
+        .route("/files/redirected.nzb", route(|| async { NZB }))
+        .route("/dl/packed.NZB.gz", route(|| async { NZB }))
+        .route(
+            "/latin1",
+            route(|| async {
+                let name = axum::http::HeaderValue::from_bytes(b"caf\xe9")
+                    .expect("obs-text is a valid header byte");
+                ([("x-dnzb-name", name)], NZB)
+            }),
+        )
+        .route(
+            "/twice",
+            route(|| async {
+                let disposition = r#"attachment; filename="twice.gz.gz""#;
+                ([("content-disposition", disposition)], NZB)
+            }),
+        )
+        .route("/api", route(|| async { NZB }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, indexer).await });
+
+    for (path, extra, expected) in [
+        ("/both", "", "dnzb-name.nzb"),
+        ("/both", "&nzbname=given", "given.nzb"),
+        ("/unsafe/job.nzb", "", "job.nzb"),
+        ("/fetch?t=get&id=1", "", "redirected.nzb"),
+        ("/dl/packed.NZB.gz", "", "packed.NZB"),
+        // Latin-1 header bytes are kept, as SABnzbd keeps them.
+        ("/latin1", "", "caf\u{e9}.nzb"),
+        // One compression suffix is dropped, as for an upload of the same name.
+        ("/twice", "", "twice.gz.nzb"),
+        ("/api?t=get&id=abc&apikey=secret", "", "Unnamed NZB "),
+    ] {
+        let (app, db) = setup().await;
+        let url = utf8_percent_encode(&format!("{base}{path}"), NON_ALPHANUMERIC).to_string();
+        let query = format!("mode=addurl&name={url}{extra}&apikey=key");
+        let (code, body) = send(&app, get(&query)).await;
+        assert_eq!(code, StatusCode::OK, "{path}: {body}");
+        let queued = db.queue().await.unwrap();
+        let name = queued[0].file_name.as_str();
+        if expected == "Unnamed NZB " {
+            // Named by time only: nothing from the query string.
+            let stamp = name
+                .strip_prefix(expected)
+                .and_then(|n| n.strip_suffix(".nzb"))
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+            assert!(stamp.is_some(), "{path}: {name}");
+        } else {
+            assert_eq!(name, expected, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn addurl_follows_redirects_and_records_failures() {
     use axum::response::Redirect;
     use axum::routing::get as route;
@@ -269,5 +376,258 @@ async fn addurl_follows_redirects_and_records_failures() {
             (failed.status, failed.fail_message.as_deref()),
             (JobStatus::Failed, Some(reason))
         );
+    }
+}
+
+#[tokio::test]
+async fn a_bzip2_upload_is_queued_and_stored_like_a_plain_one() {
+    use std::io::Write as _;
+
+    let (app, db) = setup().await;
+    let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    bz.write_all(NZB.as_bytes()).unwrap();
+    let multipart = [
+        &b"--b\r\nContent-Disposition: form-data; name=\"nzbfile\"; filename=\"job.nzb.BZ2\"\r\n\r\n"[..],
+        &bz.finish().unwrap(),
+        b"\r\n--b--\r\n",
+    ]
+    .concat();
+    let req = Request::post("/api?mode=addfile&cat=tv&apikey=key")
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+        .body(Body::from(multipart))
+        .unwrap();
+    let (code, body) = send(&app, req).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    let (_, body) = send(&app, get("mode=queue&cat=tv&apikey=key")).await;
+    assert_eq!(body["queue"]["slots"][0]["filename"], "job");
+    let job = db.queue().await.unwrap().remove(0);
+    assert_eq!(job.file_name, "job.nzb");
+    let stored = db.blob(job.nzb_blob).await.unwrap().unwrap();
+    assert_eq!(
+        infinidysk_core::blob::decode_nzb(&stored).unwrap(),
+        NZB.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn shared_category_consent_follows_all_submitters_after_history_pruning() {
+    let indexer = Router::new().route("/job", axum::routing::get(|| async { NZB }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/job", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, indexer).await });
+
+    for (keys, consent) in [
+        (vec!["cleanup"], true),
+        (vec!["key", "cleanup"], false),
+        (vec!["cleanup", "key"], false),
+    ] {
+        let (app, db) = setup().await;
+        for key in keys {
+            let (_, body) = send(
+                &app,
+                get(&format!("mode=addurl&cat=Movies&name={url}&apikey={key}")),
+            )
+            .await;
+            assert_eq!(body["status"], true, "{body}");
+        }
+        let (_, listing) = send(&app, get("mode=queue&apikey=cleanup")).await;
+        assert!(listing["queue"]["slots"].is_array());
+        let (_, denied) = send(&app, get("mode=queue&name=delete&apikey=cleanup")).await;
+        assert_eq!(denied["error"], "API Key Incorrect");
+        let jobs = db.queue().await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let category = Item::child(&content, "Movies", ItemKind::Directory).unwrap();
+        let dir = Item::child(&category, "job", ItemKind::Directory).unwrap();
+        let history = HistoryEntry {
+            id: job.id,
+            category: job.category.clone(),
+            created_at: 1,
+            file_name: job.file_name.clone(),
+            job_name: job.job_name.clone(),
+            status: JobStatus::Completed,
+            total_bytes: 1,
+            download_seconds: 1,
+            fail_message: None,
+            download_dir: Some(dir.id),
+            nzb_blob: Some(job.nzb_blob),
+            storage: None,
+        };
+        assert!(
+            db.finish_job(&history, &[category, dir], &[], &[], &[])
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.prune_history(2).await.unwrap(), 1);
+        let roots = db.unread_roots(i64::MAX).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].unread_consent, consent);
+    }
+}
+
+#[tokio::test]
+async fn legacy_external_nzo_id_works_for_queue_and_history_lookup_and_responses() {
+    let (app, db) = setup().await;
+    let multipart = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"nzbfile\"; filename=\"job.nzb\"\r\n\r\n{NZB}\r\n--b--\r\n"
+    );
+    let req = Request::post("/api?mode=addfile&cat=tv&apikey=key")
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+        .body(Body::from(multipart))
+        .unwrap();
+    let (_, body) = send(&app, req).await;
+    assert_eq!(body["status"], true, "{body}");
+    let job = db.queue().await.unwrap().remove(0);
+    let ext_id = "custom-arr-nzo-42";
+    db.import_legacy_job_ids(&[(ext_id.to_owned(), job.id)])
+        .await
+        .unwrap();
+
+    // Queue listing reports the preserved external nzo_id verbatim.
+    let (_, body) = send(&app, get("mode=queue&apikey=key")).await;
+    assert_eq!(body["queue"]["slots"][0]["nzo_id"], ext_id);
+
+    // Pausing by the external nzo_id succeeds and echoes it back.
+    let (_, body) = send(
+        &app,
+        get(&format!("mode=queue&name=pause&value={ext_id}&apikey=key")),
+    )
+    .await;
+    assert_eq!(body["status"], true, "{body}");
+    assert_eq!(body["nzo_ids"], serde_json::json!([ext_id]));
+    assert!(db.queue().await.unwrap()[0].paused);
+
+    // Move the job to history and verify nzo_ids filter, response, and delete all work.
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let category = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let dir = Item::child(&category, "job", ItemKind::Directory).unwrap();
+    let history = HistoryEntry {
+        id: job.id,
+        category: job.category.clone(),
+        created_at: 1,
+        file_name: job.file_name.clone(),
+        job_name: job.job_name.clone(),
+        status: JobStatus::Completed,
+        total_bytes: 1,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(dir.id),
+        nzb_blob: Some(job.nzb_blob),
+        storage: None,
+    };
+    assert!(
+        db.finish_job(&history, &[category, dir], &[], &[], &[])
+            .await
+            .unwrap()
+    );
+
+    let (code, body) = send(
+        &app,
+        get(&format!("mode=history&nzo_ids={ext_id}&apikey=key")),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["history"]["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(body["history"]["slots"][0]["nzo_id"], ext_id);
+
+    let (_, body) = send(
+        &app,
+        get(&format!(
+            "mode=history&name=delete&value={ext_id}&apikey=key"
+        )),
+    )
+    .await;
+    assert_eq!(body["status"], true, "{body}");
+    assert_eq!(db.history().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn warnings_and_server_stats_modes_enforce_auth_and_contract() {
+    let (app, _db) = setup().await;
+
+    // Both modes require the regular SAB key; missing, wrong and unread cleanup keys get 401.
+    for query in [
+        "mode=server_stats",
+        "mode=warnings",
+        "mode=warnings&name=show",
+        "mode=warnings&name=clear",
+    ] {
+        let (code, body) = send(&app, get(query)).await;
+        assert_eq!(
+            (code, body["error"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("API Key Required"))
+        );
+        let (code, body) = send(&app, get(&format!("{query}&apikey=wrong"))).await;
+        assert_eq!(
+            (code, body["error"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("API Key Incorrect"))
+        );
+        let (code, body) = send(&app, get(&format!("{query}&apikey=cleanup"))).await;
+        assert_eq!(
+            (code, body["error"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("API Key Incorrect"))
+        );
+    }
+
+    // warnings: omitted name, show, and clear all return an empty warnings array on both paths and GET/POST.
+    for path in ["/api", "/sabnzbd/api"] {
+        for suffix in [
+            "mode=warnings",
+            "mode=warnings&name=show",
+            "mode=warnings&name=clear",
+        ] {
+            let get_req = Request::get(format!("{path}?{suffix}&apikey=key"))
+                .body(Body::empty())
+                .unwrap();
+            let (code, body) = send(&app, get_req).await;
+            assert_eq!(
+                (code, body),
+                (StatusCode::OK, serde_json::json!({ "warnings": [] }))
+            );
+
+            let post_req = Request::post(format!("{path}?{suffix}&apikey=key"))
+                .body(Body::empty())
+                .unwrap();
+            let (code, body) = send(&app, post_req).await;
+            assert_eq!(
+                (code, body),
+                (StatusCode::OK, serde_json::json!({ "warnings": [] }))
+            );
+        }
+    }
+
+    // Invalid name parameter returns 400.
+    let (code, body) = send(&app, get("mode=warnings&name=bogus&apikey=key")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(body["status"], false);
+
+    // server_stats without a metrics store degrades cleanly to zeros on both paths and GET/POST.
+    let expected = serde_json::json!({
+        "total": 0,
+        "month": 0,
+        "week": 0,
+        "day": 0,
+        "servers": {},
+    });
+    for path in ["/api", "/sabnzbd/api"] {
+        let (code, body) = send(
+            &app,
+            Request::get(format!("{path}?mode=server_stats&apikey=key"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((code, body), (StatusCode::OK, expected.clone()));
+
+        let (code, body) = send(
+            &app,
+            Request::post(format!("{path}?mode=server_stats&apikey=key"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((code, body), (StatusCode::OK, expected.clone()));
     }
 }

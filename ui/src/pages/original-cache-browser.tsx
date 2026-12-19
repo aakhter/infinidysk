@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
@@ -169,18 +170,14 @@ export function OriginalCacheBrowser() {
     setRangePage(0);
   };
   return (
-    <section aria-label="Cached files" className="space-y-4">
+    <section aria-label={i18n.t("original_cache_browser.cached_files")} className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-lg font-medium">Cached files</h2>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Inspect catalogue coverage, gaps and retention. Browsing does not
-            download media.
-          </p>
+          <h2 className="text-lg font-medium">{i18n.t("original_cache_browser.cached_files")}</h2>
+          <p className="mt-1 text-xs text-muted-foreground">{i18n.t("original_cache_browser.inspect_catalogue_coverage_gaps_and_retention_browsing")}{" "}</p>
         </div>
         <p className="text-xs text-muted-foreground">
-          {page.data?.matched_files?.toLocaleString() ?? "…"} matching
-        </p>
+          {page.data?.matched_files?.toLocaleString() ?? "…"}{" "}{i18n.t("original_cache_browser.matching")}{" "}</p>
       </div>
       <form
         className="flex flex-wrap gap-2 rounded-lg border bg-card p-3"
@@ -192,14 +189,14 @@ export function OriginalCacheBrowser() {
       >
         <Input
           type="search"
-          aria-label="Search cached files"
-          placeholder="Search file name or ID…"
+          aria-label={i18n.t("original_cache_browser.search_cached_files")}
+          placeholder={i18n.t("original_cache_browser.search_file_name_or_id")}
           className="min-w-40 flex-1"
           value={text}
           onChange={(e) => setText(e.target.value)}
         />
         <CacheSelect
-          label="Filter folder"
+          label={i18n.t("original_cache_browser.filter_folder")}
           value={folder}
           options={[
             ["all", "All folders"],
@@ -211,7 +208,7 @@ export function OriginalCacheBrowser() {
           }}
         />
         <CacheSelect
-          label="Filter coverage"
+          label={i18n.t("original_cache_browser.filter_coverage")}
           value={coverage}
           options={[
             ["cached", "Any cached"],
@@ -227,7 +224,7 @@ export function OriginalCacheBrowser() {
           }}
         />
         <CacheSelect
-          label="Sort cached files"
+          label={i18n.t("original_cache_browser.sort_cached_files")}
           value={sort}
           options={[
             ["recent", "Recently accessed"],
@@ -239,9 +236,7 @@ export function OriginalCacheBrowser() {
             reset();
           }}
         />
-        <Button type="submit" size="sm" variant="outline">
-          Search
-        </Button>
+        <Button type="submit" size="sm" variant="outline">{i18n.t("original_cache_browser.search")}{" "}</Button>
         <Button
           type="button"
           size="sm"
@@ -254,9 +249,7 @@ export function OriginalCacheBrowser() {
             setSort("recent");
             reset();
           }}
-        >
-          Clear filters
-        </Button>
+        >{i18n.t("original_cache_browser.clear_filters")}{" "}</Button>
       </form>
       {page.error && <Failure error={page.error} />}{" "}
       {page.isPending ? (
@@ -264,17 +257,17 @@ export function OriginalCacheBrowser() {
       ) : (
         <div
           role="table"
-          aria-label="Cached files"
+          aria-label={i18n.t("original_cache_browser.cached_files")}
           className="overflow-hidden rounded-lg border bg-card"
         >
           <div
             role="row"
             className={`${grid} hidden gap-4 border-b px-4 py-2 text-xs font-medium text-muted-foreground md:grid`}
           >
-            <span role="columnheader">File / retention</span>
-            <span role="columnheader">Verified coverage</span>
-            <span role="columnheader">Last access / allocated</span>
-            <span role="columnheader">Actions</span>
+            <span role="columnheader">{i18n.t("original_cache_browser.file_retention")}</span>
+            <span role="columnheader">{i18n.t("original_cache_browser.verified_coverage")}</span>
+            <span role="columnheader">{i18n.t("original_cache_browser.last_access_allocated")}</span>
+            <span role="columnheader">{i18n.t("original_cache_browser.actions")}</span>
           </div>
           {page.data?.entries.map((e) => {
             const folder = folders.find((f) => f.id === e.folder);
@@ -310,9 +303,7 @@ export function OriginalCacheBrowser() {
                     </Badge>
                   </div>
                   {!e.source_present && (
-                    <p className="mt-2 text-xs text-muted-foreground">
-                      No current imported source
-                    </p>
+                    <p className="mt-2 text-xs text-muted-foreground">{i18n.t("original_cache_browser.no_current_imported_source")}{" "}</p>
                   )}
                 </div>
                 <div role="cell" className="space-y-2 text-xs tabular-nums">
@@ -330,8 +321,7 @@ export function OriginalCacheBrowser() {
                   />
                   {unsettled && (
                     <p className="text-warning-text">
-                      {bytes(e.pending_bytes)} pending · publication held
-                    </p>
+                      {bytes(e.pending_bytes)}{" "}{i18n.t("original_cache_browser.pending_publication_held")}{" "}</p>
                   )}
                 </div>
                 <div
@@ -339,7 +329,7 @@ export function OriginalCacheBrowser() {
                   className="space-y-1 text-xs text-muted-foreground"
                 >
                   <p>{ago(e.last_used_ms)}</p>
-                  <p>{bytes(e.allocated_bytes)} allocated</p>
+                  <p>{bytes(e.allocated_bytes)}{" "}{i18n.t("original_cache_browser.allocated")}</p>
                 </div>
                 <div role="cell" className="flex flex-wrap items-start gap-1">
                   <Button
@@ -347,9 +337,7 @@ export function OriginalCacheBrowser() {
                     size="sm"
                     variant="ghost"
                     onClick={() => open(e)}
-                  >
-                    Ranges
-                  </Button>
+                  >{i18n.t("original_cache_browser.ranges")}{" "}</Button>
                   <Button
                     type="button"
                     size="sm"
@@ -375,25 +363,18 @@ export function OriginalCacheBrowser() {
                     variant="ghost"
                     disabled={!canEvict}
                     onClick={() => setEvict(e)}
-                  >
-                    Evict
-                  </Button>
+                  >{i18n.t("original_cache_browser.evict")}{" "}</Button>
                 </div>
               </div>
             );
           })}
           {page.data?.entries.length === 0 && (
-            <div className="p-8 text-center text-sm text-muted-foreground">
-              No cached files match these filters.
-            </div>
+            <div className="p-8 text-center text-sm text-muted-foreground">{i18n.t("original_cache_browser.no_cached_files_match_these_filters")}{" "}</div>
           )}
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
-        <p>
-          Page {cursors.length} · up to 50 files per page. Live catalogue
-          updates may change ordering.
-        </p>
+        <p>{i18n.t("original_cache_browser.page")}{" "}{cursors.length}{" "}{i18n.t("original_cache_browser.up_to_50_files_per_page_live")}{" "}</p>
         <div className="flex gap-2">
           <Button
             type="button"
@@ -404,9 +385,7 @@ export function OriginalCacheBrowser() {
               setCursors((c) => c.slice(0, -1));
               setSelected(null);
             }}
-          >
-            Previous
-          </Button>
+          >{i18n.t("original_cache_browser.previous")}{" "}</Button>
           <Button
             type="button"
             variant="outline"
@@ -416,9 +395,7 @@ export function OriginalCacheBrowser() {
               setCursors((c) => [...c, page.data!.next!]);
               setSelected(null);
             }}
-          >
-            Next
-          </Button>
+          >{i18n.t("original_cache_browser.next")}{" "}</Button>
           <Button
             type="button"
             size="sm"
@@ -428,9 +405,7 @@ export function OriginalCacheBrowser() {
               if (cursors.length > 1) reset();
               else void page.refetch();
             }}
-          >
-            Refresh files
-          </Button>
+          >{i18n.t("original_cache_browser.refresh_files")}{" "}</Button>
         </div>
       </div>
       <Dialog
@@ -441,7 +416,7 @@ export function OriginalCacheBrowser() {
       >
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl">
           <DialogHeader>
-            <DialogTitle>Cached ranges</DialogTitle>
+            <DialogTitle>{i18n.t("original_cache_browser.cached_ranges")}</DialogTitle>
             <DialogDescription className="break-words">
               {selected?.name || selected?.item}
             </DialogDescription>
@@ -450,17 +425,14 @@ export function OriginalCacheBrowser() {
             <>
               <div className="grid gap-3 rounded-lg border bg-muted/30 p-3 text-xs sm:grid-cols-3">
                 <p>
-                  {bytes(selected.cached_bytes)} covered /{" "}
+                  {bytes(selected.cached_bytes)}{" "}{i18n.t("original_cache_browser.covered")}{" "}
                   {bytes(selected.size)}
                 </p>
-                <p>{bytes(selected.allocated_bytes)} allocated</p>
+                <p>{bytes(selected.allocated_bytes)}{" "}{i18n.t("original_cache_browser.allocated")}</p>
                 <p>{retention(selected)}</p>
               </div>
               {held ? (
-                <p className="text-sm text-warning-text">
-                  Publication is unsettled. Coverage and verification are held
-                  until it resolves.
-                </p>
+                <p className="text-sm text-warning-text">{i18n.t("original_cache_browser.publication_is_unsettled_coverage_and_verification_are")}{" "}</p>
               ) : ranges.isPending ? (
                 <Loading />
               ) : ranges.error ? (
@@ -475,9 +447,9 @@ export function OriginalCacheBrowser() {
                     <table className="w-full text-left text-xs tabular-nums">
                       <thead>
                         <tr>
-                          <th className="p-2">Start</th>
-                          <th className="p-2">End (exclusive)</th>
-                          <th className="p-2">Length</th>
+                          <th className="p-2">{i18n.t("original_cache_browser.start")}</th>
+                          <th className="p-2">{i18n.t("original_cache_browser.end_exclusive")}</th>
+                          <th className="p-2">{i18n.t("original_cache_browser.length")}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -502,9 +474,7 @@ export function OriginalCacheBrowser() {
                         variant="outline"
                         disabled={!rangePage}
                         onClick={() => setRangePage((p) => p - 1)}
-                      >
-                        Previous ranges
-                      </Button>
+                      >{i18n.t("original_cache_browser.previous_ranges")}{" "}</Button>
                       <Button
                         size="sm"
                         variant="outline"
@@ -512,18 +482,12 @@ export function OriginalCacheBrowser() {
                           (rangePage + 1) * 100 >= (ranges.data?.length ?? 0)
                         }
                         onClick={() => setRangePage((p) => p + 1)}
-                      >
-                        Next ranges
-                      </Button>
+                      >{i18n.t("original_cache_browser.next_ranges")}{" "}</Button>
                     </div>
                   )}
                 </>
               )}
-              <p className="text-xs text-muted-foreground">
-                Catalogue coverage is not a full payload scrub. Playback
-                verifies block hashes; the sample check reads at most one 4.2 MB
-                block without provider traffic.
-              </p>
+              <p className="text-xs text-muted-foreground">{i18n.t("original_cache_browser.catalogue_coverage_is_not_a_full_payload")}{" "}</p>
               {!held && (
                 <OriginalCacheProbe
                   key={selected.key}
@@ -532,21 +496,17 @@ export function OriginalCacheBrowser() {
                 />
               )}
               <details className="text-xs text-muted-foreground">
-                <summary className="cursor-pointer">
-                  Source and storage identity
-                </summary>
+                <summary className="cursor-pointer">{i18n.t("original_cache_browser.source_and_storage_identity")}{" "}</summary>
                 <div className="mt-2 space-y-2 break-all">
-                  <p>Folder: {selected.folder}</p>
-                  <p>Key: {selected.key}</p>
-                  <p>Generation: {selected.generation ?? "Not recorded"}</p>
-                  <p>File: {selected.item}</p>
+                  <p>{i18n.t("original_cache_browser.folder")}{" "}{selected.folder}</p>
+                  <p>{i18n.t("original_cache_browser.key")}{" "}{selected.key}</p>
+                  <p>{i18n.t("original_cache_browser.generation")}{" "}{selected.generation ?? "Not recorded"}</p>
+                  <p>{i18n.t("original_cache_browser.file")}{" "}{selected.item}</p>
                   {selected.source_present && (
                     <Link
                       className="text-primary hover:underline"
                       to={`/explorer?item=${selected.item}`}
-                    >
-                      Open imported file
-                    </Link>
+                    >{i18n.t("original_cache_browser.open_imported_file")}{" "}</Link>
                   )}
                 </div>
               </details>
@@ -555,9 +515,7 @@ export function OriginalCacheBrowser() {
                 variant="outline"
                 size="sm"
                 onClick={() => setSelected(null)}
-              >
-                Close ranges
-              </Button>
+              >{i18n.t("original_cache_browser.close_ranges")}{" "}</Button>
             </>
           )}
         </DialogContent>
@@ -570,22 +528,17 @@ export function OriginalCacheBrowser() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Evict cached file?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Removes this exact cached copy. Future reads require its provider
-              source. Active files, pins and health protection prevent deletion.
-            </AlertDialogDescription>
+            <AlertDialogTitle>{i18n.t("original_cache_browser.evict_cached_file")}</AlertDialogTitle>
+            <AlertDialogDescription>{i18n.t("original_cache_browser.removes_this_exact_cached_copy_future_reads")}{" "}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{i18n.t("original_cache_browser.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
                 if (evict) action.mutate({ entry: evict, operation: "evict" });
                 setEvict(null);
               }}
-            >
-              Evict cached file
-            </AlertDialogAction>
+            >{i18n.t("original_cache_browser.evict_cached_file_2")}{" "}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

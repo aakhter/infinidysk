@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router";
@@ -47,39 +48,39 @@ export function Catalogue({ embedded = false, active = true }: { embedded?: bool
   };
   if (!active) return null;
   return <>
-    {!embedded && <PageHeader title="Library" description="Video files linked from your configured library folders." />}
+    {!embedded && <PageHeader title={i18n.t("catalogue.library")} description={i18n.t("catalogue.video_files_linked_from_your_configured_library")} />}
     <div className="mb-4"><PlexClassification /></div>
     {roots.isPending ? <Loading /> : roots.isError ? <Failure error={roots.error} /> : !root ?
-      <Empty title="No library folders configured"><Link to="/settings/library" className="text-primary underline">Configure library folders</Link> to build the index.</Empty> : <>
+      <Empty title={i18n.t("catalogue.no_library_folders_configured")}><Link to="/settings/library" className="text-primary underline">{i18n.t("catalogue.configure_library_folders")}</Link>{" "}{i18n.t("catalogue.to_build_the_index")}</Empty> : <>
         <div className="mb-4 flex flex-wrap items-center gap-2">
           <Select value={root.root} onValueChange={(v) => { setSelected(v); setGroup(undefined); reset(); }}>
-            <SelectTrigger className="w-full min-w-0 sm:w-96" aria-label="Library folder"><SelectValue /></SelectTrigger>
+            <SelectTrigger className="w-full min-w-0 sm:w-96" aria-label={i18n.t("catalogue.library_folder")}><SelectValue /></SelectTrigger>
             <SelectContent>{roots.data?.map((r) => <SelectItem key={r.root} value={r.root}>{r.root}{r.read_only ? " · read only" : ""}</SelectItem>)}</SelectContent>
           </Select>
-          <Button variant="outline" size="sm" onClick={() => refresh.mutate()} disabled={refresh.isPending}><RefreshCw />Refresh index</Button>
-          {group !== undefined && <Button variant="ghost" size="sm" onClick={() => { setGroup(undefined); reset(); }}>All groups</Button>}
+          <Button variant="outline" size="sm" onClick={() => refresh.mutate()} disabled={refresh.isPending}><RefreshCw />{i18n.t("catalogue.refresh_index")}</Button>
+          {group !== undefined && <Button variant="ghost" size="sm" onClick={() => { setGroup(undefined); reset(); }}>{i18n.t("catalogue.all_groups")}</Button>}
         </div>
         {refresh.isError && <Failure error={refresh.error} className="mb-3" />}
         <p className="text-muted-foreground mb-4 text-sm break-words" role="status">
           {root.error ?? (root.stale ? "Index needs a complete scan. Existing results may be stale." : "Index is current.")}
-          {root.read_only && <> Read-only discovery: replacement authority requires a managed library mapping.</>}
-          {root.scanned_at != null && <> Last complete scan {ago(root.scanned_at)}.</>}
-          {root.scan_entries != null && <> Scan progress: {root.scan_entries.toLocaleString()} entries checked · {(root.scan_links ?? 0).toLocaleString()} links found. The last complete index stays visible.{root.scan_updated_at != null && <> Last progress {ago(root.scan_updated_at)}.</>}</>}
+          {root.read_only && <>{" "}{i18n.t("catalogue.read_only_discovery_replacement_authority_requires_a")}</>}
+          {root.scanned_at != null && <>{" "}{i18n.t("catalogue.last_complete_scan")}{" "}{ago(root.scanned_at)}.</>}
+          {root.scan_entries != null && <>{" "}{i18n.t("catalogue.scan_progress")}{" "}{root.scan_entries.toLocaleString()}{" "}{i18n.t("catalogue.entries_checked")}{" "}{(root.scan_links ?? 0).toLocaleString()}{" "}{i18n.t("catalogue.links_found_the_last_complete_index_stays")}{root.scan_updated_at != null && <>{" "}{i18n.t("catalogue.last_progress")}{" "}{ago(root.scan_updated_at)}.</>}</>}
         </p>
         {group !== undefined && <h2 className="mb-3 break-words font-medium">{group}</h2>}
         {loading ? <Loading /> : error ? <Failure error={error} /> : rows?.length === 0 ?
-          <Empty title={root.stale ? "No saved results yet" : "No linked videos found"}>Refresh after adding files or configuring folders.</Empty> :
+          <Empty title={root.stale ? "No saved results yet" : "No linked videos found"}>{i18n.t("catalogue.refresh_after_adding_files_or_configuring_folders")}</Empty> :
           <Panel><Table><TableHeader><TableRow><TableHead>{group === undefined ? "Group" : "File"}</TableHead><TableHead>{group === undefined ? "Videos" : "Pointer"}</TableHead><TableHead className="hidden sm:table-cell">{group === undefined ? "Size" : "Source"}</TableHead></TableRow></TableHeader>
             <TableBody>{group === undefined ? groups.data?.map((g) => <TableRow key={g.group}>
-              <TableCell className="max-w-64"><Button variant="link" className="h-auto max-w-full justify-start truncate px-0" onClick={() => { setGroup(g.group); reset(); }}>{g.group}</Button>{g.unavailable > 0 && <p className="text-warning-text text-xs">{g.unavailable} source unavailable</p>}</TableCell>
+              <TableCell className="max-w-64"><Button variant="link" className="h-auto max-w-full justify-start truncate px-0" onClick={() => { setGroup(g.group); reset(); }}>{g.group}</Button>{g.unavailable > 0 && <p className="text-warning-text text-xs">{g.unavailable}{" "}{i18n.t("catalogue.source_unavailable")}</p>}</TableCell>
               <TableCell>{g.files}</TableCell><TableCell className="hidden sm:table-cell">{bytes(g.bytes)}</TableCell>
             </TableRow>) : files.data?.map((f) => <TableRow key={f.path}>
               <TableCell className="max-w-48"><Link className="text-primary block truncate hover:underline" title={f.relative_path} to={`/explorer?item=${encodeURIComponent(f.item)}&search=${encodeURIComponent(f.relative_path.split("/").at(-1) ?? "")}`}>{f.relative_path}</Link></TableCell>
               <TableCell>{f.link_kind === "strm" ? "STRM" : "Symlink"}</TableCell><TableCell className="hidden max-w-40 truncate font-mono text-xs sm:table-cell" title={f.item}>{f.item}</TableCell>
             </TableRow>)}</TableBody></Table></Panel>}
         <div className="mt-3 flex justify-end gap-2">
-          <Button variant="outline" size="sm" disabled={!previous.length} onClick={() => { setAfter(previous.at(-1) ?? ""); setPrevious(previous.slice(0, -1)); }}>Previous</Button>
-          <Button variant="outline" size="sm" disabled={loading || rows?.length !== PAGE} onClick={next}>Next</Button>
+          <Button variant="outline" size="sm" disabled={!previous.length} onClick={() => { setAfter(previous.at(-1) ?? ""); setPrevious(previous.slice(0, -1)); }}>{i18n.t("catalogue.previous")}</Button>
+          <Button variant="outline" size="sm" disabled={loading || rows?.length !== PAGE} onClick={next}>{i18n.t("catalogue.next")}</Button>
         </div>
       </>}
   </>;

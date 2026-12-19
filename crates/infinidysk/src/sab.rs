@@ -3,7 +3,7 @@
 //! Parameters come from the query string, then the form body; empty values count as absent.
 //! Every response is JSON, whatever `output` asks for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -13,25 +13,45 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request, St
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json};
-use infinidysk_core::JobId;
+use infinidysk_core::{JobId, name::fold};
 use infinidysk_db::{HistoryEntry, HistoryQuery, JobStatus, QueueEntry, now_ms};
 use infinidysk_queue::import::Snapshot;
 use infinidysk_queue::{Queue, Submission, service};
-use serde::Deserialize;
+use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::arr::{Probe, Probes};
-use crate::config::{ConfigStore, ImportStrategy, Sab as SabSettings, Settings};
+use crate::config::{ConfigStore, ImportStrategy, Provider, Sab as SabSettings, Settings};
 use crate::fetch::Fetcher;
+use crate::metrics::{Metrics, ProviderServerStats};
 
-/// The SABnzbd version we answer as.
-const VERSION: &str = "4.5.1";
+/// The SABnzbd version we answer as. `assets/api-docs/sab.json` states it too.
+pub(crate) const VERSION: &str = "4.5.1";
 pub(crate) const MAX_NZB: usize = infinidysk_queue::nzb::MAX_UPLOAD;
 const MAX_NAME: usize = 255;
 const HISTORY_CAP: usize = 10_000;
 const AUTH_WARN_EVERY_MS: i64 = 5 * 60 * 1000;
+/// The modes answered, besides `config`, which is answered only with `name=speedlimit`.
+/// `assets/api-docs/sab.json` documents each one.
+pub(crate) const MODES: [&str; 14] = [
+    "version",
+    "get_config",
+    "get_cats",
+    "status",
+    "fullstatus",
+    "server_stats",
+    "warnings",
+    "addfile",
+    "addurl",
+    "queue",
+    "history",
+    "retry",
+    "pause",
+    "resume",
+];
 const FOLDER_GONE: &str = "Download folder no longer exists.";
 
 pub struct Sab {
@@ -39,6 +59,7 @@ pub struct Sab {
     pub config: Arc<RwLock<ConfigStore>>,
     /// Arr discovery probes our SAB calls answer.
     pub probes: Arc<Probes>,
+    metrics: Option<Arc<Metrics>>,
     fetcher: Fetcher,
     last_auth_warning: AtomicI64,
 }
@@ -52,15 +73,26 @@ impl Sab {
             queue,
             config,
             probes: Arc::default(),
+            metrics: None,
             fetcher: Fetcher::new()?,
             last_auth_warning: AtomicI64::new(i64::MIN),
         })
     }
+
+    /// Supplies the metrics store backing `mode=server_stats`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
 }
 
+/// `/sabnzbd/api` is the path under SABnzbd's default URL base, so an Arr set up for
+/// SABnzbd works with its URL base left as it is.
 pub fn router(state: Arc<Sab>) -> Router {
     Router::new()
         .route("/api", axum::routing::get(api).post(api))
+        .route("/sabnzbd/api", axum::routing::get(api).post(api))
         .layer(DefaultBodyLimit::max(MAX_NZB))
         .with_state(state)
 }
@@ -195,7 +227,7 @@ impl Params {
         self.get("search")
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
+            .map(fold)
     }
 
     fn start(&self) -> Result<usize, Fail> {
@@ -259,32 +291,22 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
     let ctx = Ctx::new(state.config.read().await.settings());
     let mode = p.get("mode").unwrap_or_default();
     let name = p.get("name").unwrap_or_default();
-    let known = matches!(
-        mode,
-        "version"
-            | "get_config"
-            | "get_cats"
-            | "status"
-            | "fullstatus"
-            | "addfile"
-            | "addurl"
-            | "queue"
-            | "history"
-            | "retry"
-            | "pause"
-            | "resume"
-    ) || (mode, name) == ("config", "speedlimit");
+    let known = MODES.contains(&mode) || (mode, name) == ("config", "speedlimit");
     if !known {
         return Err(bad("Invalid mode"));
     }
+    let key = header_key.as_deref().or_else(|| p.get("apikey"));
+    let unread_client = !ctx.sab.unread_api_key.0.is_empty()
+        && ctx.sab.unread_api_key != ctx.sab.api_key
+        && key.is_some_and(|k| same(k.as_bytes(), ctx.sab.unread_api_key.0.as_bytes()));
     if mode != "version" {
-        authorize(
-            state,
-            &ctx.sab,
-            header_key.as_deref().or_else(|| p.get("apikey")),
-            mode,
-        )?;
-        if let Some(Probe(nonce)) = probe {
+        if !(unread_client
+            && (mode == "addurl" || (matches!(mode, "queue" | "history") && name.is_empty())))
+        {
+            authorize(state, &ctx.sab, key, mode)?;
+        }
+        // Arr discovery only counts a caller with the regular key.
+        if !unread_client && let Some(Probe(nonce)) = probe {
             state.probes.arrived(&nonce);
         }
     }
@@ -303,8 +325,12 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
             "speedlimit": "0",
             "speedlimit_abs": "0",
         }})),
+        ("server_stats", _) => server_stats(state).await,
+        // Application logs stay behind admin auth; keep 1.x's empty/non-destructive contract.
+        ("warnings", "" | "show" | "clear") => Ok(json!({ "warnings": [] })),
+        ("warnings", _) => Err(bad("Invalid name parameter; expected 'show' or 'clear'")),
         ("addfile", _) => add_file(state, &ctx, p).await,
-        ("addurl", _) => add_url(state, &ctx, &p).await,
+        ("addurl", _) => add_url(state, &ctx, &p, unread_client).await,
         ("pause" | "resume", _) => {
             state
                 .queue
@@ -317,19 +343,25 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
         ("config", _) => Ok(json!({ "status": true, "error": null })),
         ("queue", "delete") => delete_queue(state, &p).await,
         ("queue", "pause" | "resume") => {
-            let ids = job_ids(p.get("value").unwrap_or_default().split(','));
+            let db = state.queue.db();
+            let ids = resolve_job_ids(db, p.get("value").unwrap_or_default().split(',')).await?;
             state
                 .queue
                 .pause_jobs(&ids, name == "pause")
                 .await
                 .map_err(queue_failed)?;
-            let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            let external = db.legacy_external_ids(&ids).await?;
+            let ids: Vec<String> = ids
+                .iter()
+                .map(|id| external.get(id).cloned().unwrap_or_else(|| id.to_string()))
+                .collect();
             Ok(json!({ "status": true, "error": null, "nzo_ids": ids }))
         }
         ("queue", _) => list_queue(state, &ctx, &p).await,
         ("history", "delete") => delete_history(state, &p).await,
+        ("history", _) => list_history(state, &ctx, &p).await,
         ("retry", _) => retry(state, &p).await,
-        _ => list_history(state, &ctx, &p).await,
+        _ => Err(bad("Invalid mode")),
     }
 }
 
@@ -386,19 +418,18 @@ fn get_config(ctx: &Ctx) -> Value {
     }})
 }
 
-/// SABnzbd's NZB naming: trimmed, no `.gz`, ending in `.nzb`, one path segment.
+/// SABnzbd's NZB naming: trimmed, no `.gz` or `.bz2`, ending in `.nzb`, one path segment.
 pub(crate) fn nzb_file_name(raw: &str) -> Result<String, &'static str> {
     let name = raw.trim();
-    let name = match name.len().checked_sub(3) {
-        Some(cut)
-            if name
-                .get(cut..)
-                .is_some_and(|e| e.eq_ignore_ascii_case(".gz")) =>
-        {
-            &name[..cut]
-        }
-        _ => name,
-    };
+    let name = [".gz", ".bz2"]
+        .into_iter()
+        .find_map(|suffix| {
+            let cut = name.len().checked_sub(suffix.len())?;
+            name.get(cut..)?
+                .eq_ignore_ascii_case(suffix)
+                .then(|| &name[..cut])
+        })
+        .unwrap_or(name);
     let has_ext = name
         .len()
         .checked_sub(4)
@@ -446,21 +477,26 @@ async fn add_file(state: &Sab, ctx: &Ctx, mut p: Params) -> Result<Value, Fail> 
 
 /// Fetches the NZB at `name` and queues it. Like SABnzbd, it answers with a job id even
 /// when the fetch or the NZB fails; that job is in history as failed with the reason.
-async fn add_url(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
+async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Result<Value, Fail> {
     let Some(url) = p.get("name").map(str::trim) else {
         return Err(bad("Invalid URL"));
     };
     let (priority, post_processing, category) = options(ctx, p)?;
     let given = p.get("nzbname").filter(|n| !n.trim().is_empty());
+    let given = given.map(nzb_file_name).transpose().map_err(bad)?;
     let fetched = state.fetcher.fetch(url).await;
-    // ponytail: with no name anywhere the job is named by time; reading the NZB's own
-    // `<meta type="name">` would do better if unnamed URLs turn up.
-    let fallback = format!("Unnamed NZB {}", now_ms());
-    let name = given
-        .map(str::to_owned)
-        .or_else(|| fetched.as_ref().ok().and_then(|f| f.file_name.clone()))
-        .unwrap_or(fallback);
-    let file_name = nzb_file_name(&name).map_err(bad)?;
+    // An explicit `nzbname` wins; then the first name the response suggests that is
+    // valid. An invalid suggestion is skipped, never an error. SABnzbd falls back to the
+    // URL's file name; we name the job by time instead (see `fetch::names`).
+    let file_name = given
+        .or_else(|| {
+            let names = fetched.as_ref().ok().map(|f| f.names.as_slice());
+            names
+                .unwrap_or_default()
+                .iter()
+                .find_map(|name| nzb_file_name(name).ok())
+        })
+        .unwrap_or_else(|| format!("Unnamed NZB {}.nzb", now_ms()));
     let job = Submission {
         file_name: &file_name,
         category: &category,
@@ -469,7 +505,12 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
     };
     let writing = state.queue.db().write_permit().await;
     let queued = match fetched {
-        Ok(fetched) => state.queue.enqueue_owned(&job, fetched.body).await,
+        Ok(fetched) => {
+            state
+                .queue
+                .enqueue_with_unread_consent(&job, fetched.body, unread_client)
+                .await
+        }
         Err(reason) => state.queue.refuse(&job, 0, reason).await,
     };
     drop(writing);
@@ -531,8 +572,7 @@ fn mib(bytes: u64) -> String {
 }
 
 fn matches_search(search: Option<&str>, job_name: &str, file_name: &str) -> bool {
-    search
-        .is_none_or(|s| job_name.to_lowercase().contains(s) || file_name.to_lowercase().contains(s))
+    search.is_none_or(|s| fold(job_name).contains(s) || fold(file_name).contains(s))
 }
 
 fn page<T>(items: Vec<T>, start: usize, limit: Option<usize>) -> impl Iterator<Item = T> {
@@ -579,15 +619,23 @@ async fn list_queue(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
     // Importing jobs first, in start order; the sort is stable.
     jobs.sort_by_key(|j| active.iter().position(|a| *a == j.id).unwrap_or(usize::MAX));
     let total = jobs.len();
-    let slots: Vec<Value> = page(jobs, start, limit)
+    let page_jobs: Vec<_> = page(jobs, start, limit).collect();
+    let page_ids: Vec<JobId> = page_jobs.iter().map(|j| j.id).collect();
+    let external = state.queue.db().legacy_external_ids(&page_ids).await?;
+    let slots: Vec<Value> = page_jobs
+        .into_iter()
         .enumerate()
         .map(|(i, j)| {
             let p = progress.get(&j.id);
             let percent = p.map_or(0, |p| p.percent).to_string();
             let left = j.total_bytes / 100 * u64::from(100 - p.map_or(0, |p| p.percent));
+            let nzo_id = external
+                .get(&j.id)
+                .cloned()
+                .unwrap_or_else(|| j.id.to_string());
             json!({
                 "index": start + i,
-                "nzo_id": j.id.to_string(),
+                "nzo_id": nzo_id,
                 "priority": priority_name(j.priority),
                 "filename": j.job_name,
                 "cat": j.category,
@@ -627,13 +675,31 @@ fn time_left(eta: Option<Duration>) -> String {
     }
 }
 
-fn job_ids<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<JobId> {
+async fn resolve_job_id(db: &infinidysk_db::Db, token: &str) -> Result<Option<JobId>, Fail> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(uuid) = Uuid::parse_str(token) {
+        return Ok(Some(JobId(uuid)));
+    }
+    Ok(db.legacy_job_id_by_external(token).await?)
+}
+
+async fn resolve_job_ids<'a>(
+    db: &infinidysk_db::Db,
+    tokens: impl Iterator<Item = &'a str>,
+) -> Result<Vec<JobId>, Fail> {
     let mut seen = HashSet::new();
-    tokens
-        .filter_map(|t| Uuid::parse_str(t).ok())
-        .filter(|id| seen.insert(*id))
-        .map(JobId)
-        .collect()
+    let mut out = Vec::new();
+    for token in tokens {
+        if let Some(id) = resolve_job_id(db, token).await?
+            && seen.insert(id)
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 async fn delete_queue(state: &Sab, p: &Params) -> Result<Value, Fail> {
@@ -650,12 +716,10 @@ async fn delete_queue(state: &Sab, p: &Params) -> Result<Value, Fail> {
             .map(|j| j.id)
             .collect()
     } else {
-        job_ids(p.values())
+        resolve_job_ids(db, p.values()).await?
     };
-    // ponytail: removing the job being imported drops its result with a warning when the
-    // import finishes; add cancellation once imports are long enough to matter.
     for id in ids {
-        db.remove_job(id).await?;
+        state.queue.remove_job(id).await?;
     }
     Ok(json!({ "status": true, "error": null }))
 }
@@ -677,6 +741,7 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
         .limit("pageSize", "Invalid pageSize parameter")?
         .unwrap_or(HISTORY_CAP)
         .min(HISTORY_CAP);
+    let db = state.queue.db();
     let ids = match p.get("nzo_ids") {
         None => None,
         Some(raw) => {
@@ -685,11 +750,19 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .collect();
-            let invalid: Vec<&str> = tokens
-                .iter()
-                .copied()
-                .filter(|t| Uuid::parse_str(t).is_err())
-                .collect();
+            let mut resolved = Vec::with_capacity(tokens.len());
+            let mut seen = HashSet::new();
+            let mut invalid = Vec::new();
+            for token in tokens {
+                match resolve_job_id(db, token).await? {
+                    Some(id) => {
+                        if seen.insert(id) {
+                            resolved.push(id);
+                        }
+                    }
+                    None => invalid.push(token),
+                }
+            }
             if !invalid.is_empty() {
                 let shown: Vec<String> = invalid.iter().take(5).map(|t| format!("'{t}'")).collect();
                 let more = invalid.len().saturating_sub(5);
@@ -703,7 +776,7 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
                     shown.join(", ")
                 )));
             }
-            Some(job_ids(tokens.into_iter()))
+            Some(resolved)
         }
     };
     let failed_only = matches!(p.get("failed_only"), Some("1" | "true" | "True"));
@@ -734,25 +807,28 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
             search: search.as_deref(),
             status,
             failed_since: None,
+            finished_after: None,
             offset: start,
             limit: Some(limit),
         })
         .await?;
+    let row_ids: Vec<JobId> = rows.iter().map(|(h, _)| h.id).collect();
+    let external = db.legacy_external_ids(&row_ids).await?;
     let slots: Vec<Value> = rows
         .into_iter()
         .map(|(h, dir)| {
             let (status, fail_message) = reported(&h, dir.as_ref());
             let storage = (status == "Completed").then_some(dir).flatten().map(|d| {
-                h.storage.clone().unwrap_or_else(|| {
-                    format!(
-                        "{}{}",
-                        ctx.links_dir,
-                        d.strip_prefix("/content").unwrap_or(&d)
-                    )
-                })
+                h.storage
+                    .clone()
+                    .unwrap_or_else(|| format!("{}{}", ctx.links_dir, d.trim_prefix("/content")))
             });
+            let nzo_id = external
+                .get(&h.id)
+                .cloned()
+                .unwrap_or_else(|| h.id.to_string());
             json!({
-                "nzo_id": h.id.to_string(),
+                "nzo_id": nzo_id,
                 "nzb_name": h.file_name,
                 "name": h.job_name,
                 "category": h.category,
@@ -778,25 +854,30 @@ async fn delete_history(state: &Sab, p: &Params) -> Result<Value, Fail> {
     let ids: Vec<JobId> = if all || failed {
         db.history_ids(!all).await?
     } else {
-        job_ids(p.values())
+        resolve_job_ids(db, p.values()).await?
     };
     db.delete_history(&ids).await?;
     Ok(json!({ "status": true, "error": null }))
 }
 
-/// Queues failed jobs again from their stored NZB, as new jobs. Fails only when none could.
+/// Queues failed jobs again from their stored NZB, as new jobs. A job that cannot be retried
+/// is reported in `failed`; the call fails when none could be queued, or at once on an
+/// internal error, which leaves jobs queued before it in place.
 async fn retry(state: &Sab, p: &Params) -> Result<Value, Fail> {
-    let ids = job_ids(p.values());
+    let db = state.queue.db();
+    let ids = resolve_job_ids(db, p.values()).await?;
     if ids.is_empty() {
         return Err(bad("Missing or invalid value (nzo_id)."));
     }
+    let external = db.legacy_external_ids(&ids).await?;
     let mut queued = Vec::new();
     let mut failed = Vec::new();
     for id in ids {
         match retry_one(state, id).await {
             Ok(new) => queued.push(new.to_string()),
             Err(Fail::Bad(error)) => {
-                failed.push(json!({ "nzo_id": id.to_string(), "error": error }));
+                let nzo_id = external.get(&id).cloned().unwrap_or_else(|| id.to_string());
+                failed.push(json!({ "nzo_id": nzo_id, "error": error }));
             }
             Err(fail) => return Err(fail),
         }
@@ -820,4 +901,316 @@ async fn retry(state: &Sab, p: &Params) -> Result<Value, Fail> {
 
 async fn retry_one(state: &Sab, id: JobId) -> Result<JobId, Fail> {
     state.queue.retry(id).await.map_err(queue_failed)
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct ServerStatsResponse {
+    total: u64,
+    month: u64,
+    week: u64,
+    day: u64,
+    servers: BTreeMap<String, ProviderServerStats>,
+}
+
+async fn server_stats(state: &Sab) -> Result<Value, Fail> {
+    let now = now_ms();
+    let providers = state.config.read().await.settings().providers.clone();
+    let by_key = match &state.metrics {
+        Some(metrics) => metrics.sab_server_stats(now, &TimeZone::system()).await?,
+        None => HashMap::new(),
+    };
+    let response = build_server_stats(&providers, &by_key);
+    serde_json::to_value(response).map_err(|_| Fail::Internal)
+}
+
+/// Returns the provider's display name for `server_stats`, or `None` when the name is
+/// empty or matches its hostname (for custom providers left unnamed).
+fn provider_display_label(provider: &Provider) -> Option<&str> {
+    let name = provider.name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case(provider.hostname.trim()) {
+        return None;
+    }
+    Some(name)
+}
+
+fn resolve_server_key(
+    metrics_key: &str,
+    provider: &Provider,
+    used: &mut HashMap<String, String>,
+) -> String {
+    let candidate = provider_display_label(provider).unwrap_or(metrics_key);
+    match used.get(candidate) {
+        None => {
+            used.insert(candidate.to_owned(), metrics_key.to_owned());
+            candidate.to_owned()
+        }
+        Some(existing) if existing == metrics_key => candidate.to_owned(),
+        Some(_) => {
+            used.insert(metrics_key.to_owned(), metrics_key.to_owned());
+            metrics_key.to_owned()
+        }
+    }
+}
+
+fn build_server_stats(
+    providers: &[Provider],
+    by_key: &HashMap<String, ProviderServerStats>,
+) -> ServerStatsResponse {
+    let (mut total, mut month, mut week, mut day) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for agg in by_key.values() {
+        total = total.saturating_add(agg.total);
+        month = month.saturating_add(agg.month);
+        week = week.saturating_add(agg.week);
+        day = day.saturating_add(agg.day);
+    }
+
+    // Reserve every configured provider UUID up front so no provider's display name can
+    // claim another provider's fallback UUID and overwrite its entry.
+    let mut used: HashMap<String, String> = providers
+        .iter()
+        .map(|p| {
+            let key = p.id.to_string();
+            (key.clone(), key)
+        })
+        .collect();
+    let mut servers = BTreeMap::new();
+    for provider in providers {
+        let metrics_key = provider.id.to_string();
+        let server_key = resolve_server_key(&metrics_key, provider, &mut used);
+        let stats = by_key.get(&metrics_key).cloned().unwrap_or_default();
+        servers.insert(server_key, stats);
+    }
+
+    ServerStatsResponse {
+        total,
+        month,
+        week,
+        day,
+        servers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::Timestamp;
+
+    use super::*;
+    use crate::metrics::{ProviderCounters, aggregate_provider_stats};
+
+    fn provider(id: Uuid, name: &str, hostname: &str, enabled: bool) -> Provider {
+        Provider {
+            id,
+            name: name.to_owned(),
+            hostname: hostname.to_owned(),
+            enabled,
+            ..Provider::default()
+        }
+    }
+
+    fn utc_ms(iso: &str) -> i64 {
+        iso.parse::<Timestamp>().unwrap().as_millisecond()
+    }
+
+    #[test]
+    fn server_stats_computes_local_calendar_boundaries_including_dst() {
+        // 2026-03-10 15:00 EDT (Tuesday) in America/New_York; DST started Sunday 2026-03-08.
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let now = utc_ms("2026-03-10T19:00:00Z");
+        let p_id = Uuid::now_v7();
+        let providers = vec![provider(p_id, "Primary", "news.example.invalid", true)];
+
+        // Today (Tue Mar 10 01:00 EDT = 05:00Z)
+        let today_hr = utc_ms("2026-03-10T05:00:00Z");
+        // Yesterday, same week (Mon Mar 9 00:00 EDT = 04:00Z)
+        let mon_hr = utc_ms("2026-03-09T04:00:00Z");
+        // Sunday before Monday boundary (Sun Mar 8 23:00 EDT = Mon 03:00Z, still Sun local!)
+        let sun_hr = utc_ms("2026-03-09T03:00:00Z");
+        // Earlier in same month, before DST (Mar 1 00:00 EST = 05:00Z)
+        let mar1_hr = utc_ms("2026-03-01T05:00:00Z");
+        // Previous month (Feb 28 23:00 EST = Mar 1 04:00Z, still Feb 28 local!)
+        let feb28_hr = utc_ms("2026-03-01T04:00:00Z");
+        // Future row past now (ignored)
+        let future_hr = utc_ms("2026-03-10T21:00:00Z");
+
+        let counters = ProviderCounters {
+            // Lifetime includes pruned history (1000) + all written hourly rows (100+200+300+400+500+9999 = 11499).
+            // Future row (9999) is subtracted via `future_bytes` so `total` excludes it.
+            lifetime_bytes: vec![(format!("p.{p_id}.stream.bytes"), 12_499)],
+            future_bytes: vec![(format!("p.{p_id}.stream.bytes"), 9999)],
+            hourly: vec![
+                (today_hr, format!("p.{p_id}.stream.bytes"), 100),
+                (mon_hr, format!("p.{p_id}.queue.bytes"), 200),
+                (sun_hr, format!("p.{p_id}.stream.bytes"), 300),
+                (mar1_hr, format!("p.{p_id}.health.bytes"), 400),
+                (feb28_hr, format!("p.{p_id}.stream.bytes"), 500),
+                (future_hr, format!("p.{p_id}.stream.bytes"), 9999),
+            ],
+            // Pending delta adds to total + today without double-counting written hourly rows.
+            pending_minute: now - 60_000,
+            pending: HashMap::from([(format!("p.{p_id}.stream.bytes"), 50)]),
+        };
+
+        let by_key = aggregate_provider_stats(&counters, now, &tz);
+        let stats = build_server_stats(&providers, &by_key);
+        assert_eq!(stats.total, 2550);
+        assert_eq!(stats.day, 150);
+        assert_eq!(stats.week, 350);
+        assert_eq!(stats.month, 1050);
+
+        let srv = &stats.servers["Primary"];
+        assert_eq!(srv.total, 2550);
+        assert_eq!(srv.day, 150);
+        assert_eq!(srv.week, 350);
+        assert_eq!(srv.month, 1050);
+        assert_eq!(
+            srv.daily,
+            BTreeMap::from([
+                ("2026-02-28".to_owned(), 500),
+                ("2026-03-01".to_owned(), 400),
+                ("2026-03-08".to_owned(), 300),
+                ("2026-03-09".to_owned(), 200),
+                ("2026-03-10".to_owned(), 150),
+            ])
+        );
+    }
+
+    #[test]
+    fn server_stats_handles_articles_disabled_removed_collisions_and_hostname_redaction() {
+        let tz = TimeZone::UTC;
+        let now = utc_ms("2026-04-15T12:00:00Z");
+        let day1 = utc_ms("2026-04-14T10:00:00Z");
+        let day2 = utc_ms("2026-04-15T10:00:00Z");
+
+        let p1 = Uuid::now_v7();
+        let p2 = Uuid::now_v7();
+        let p_custom = Uuid::now_v7();
+        let p_disabled = Uuid::now_v7();
+        let p_removed = Uuid::now_v7();
+
+        let providers = vec![
+            provider(p1, "Shared", "news1.example.invalid", true),
+            provider(p2, "Shared", "news2.example.invalid", true),
+            // Custom provider left unnamed: Provider::resolve sets name = hostname.
+            provider(p_custom, "secret.host.invalid", "secret.host.invalid", true),
+            provider(p_disabled, "Disabled", "news3.example.invalid", false),
+        ];
+
+        let counters = ProviderCounters {
+            lifetime_bytes: vec![
+                (format!("p.{p1}.stream.bytes"), 1000),
+                (format!("p.{p_removed}.stream.bytes"), 700),
+            ],
+            future_bytes: Vec::new(),
+            hourly: vec![
+                (day1, format!("p.{p1}.stream.bytes"), 400),
+                (day1, format!("p.{p1}.stream.retrieved"), 8),
+                (day1, format!("p.{p1}.stream.not_found"), 2),
+                (day1, format!("p.{p1}.stream.cancelled"), 5),
+                (day2, format!("p.{p1}.health.timeout"), 3),
+                (day2, format!("p.{p_removed}.stream.bytes"), 700),
+            ],
+            pending_minute: 0,
+            pending: HashMap::new(),
+        };
+
+        let by_key = aggregate_provider_stats(&counters, now, &tz);
+        let stats = build_server_stats(&providers, &by_key);
+
+        // Root totals include removed provider; servers map does not.
+        assert_eq!(stats.total, 1700);
+        assert_eq!(stats.day, 700);
+        assert_eq!(stats.month, 1100);
+        assert!(!stats.servers.contains_key(&p_removed.to_string()));
+
+        // Duplicate display name falls back to UUID for the second provider.
+        assert!(stats.servers.contains_key("Shared"));
+        assert!(stats.servers.contains_key(&p2.to_string()));
+
+        // Unnamed custom provider uses UUID rather than leaking hostname.
+        assert!(!stats.servers.contains_key("secret.host.invalid"));
+        assert!(stats.servers.contains_key(&p_custom.to_string()));
+
+        // Disabled provider with zero traffic is included with zeros.
+        assert_eq!(stats.servers["Disabled"], ProviderServerStats::default());
+
+        // Articles exclude Cancelled; failed-only day still carries 0 in articles_success.
+        let s1 = &stats.servers["Shared"];
+        assert_eq!(
+            s1.articles_tried,
+            BTreeMap::from([("2026-04-14".to_owned(), 10), ("2026-04-15".to_owned(), 3)])
+        );
+        assert_eq!(
+            s1.articles_success,
+            BTreeMap::from([("2026-04-14".to_owned(), 8), ("2026-04-15".to_owned(), 0)])
+        );
+
+        // Exact snake_case JSON keys with no status wrapper.
+        let json = serde_json::to_value(&stats).unwrap();
+        assert!(json.get("status").is_none());
+        assert_eq!(json["total"], 1700);
+        assert_eq!(
+            json["servers"]["Shared"]["articles_tried"]["2026-04-14"],
+            10
+        );
+        assert_eq!(
+            json["servers"]["Shared"]["articles_success"]["2026-04-15"],
+            0
+        );
+    }
+
+    #[test]
+    fn server_stats_reserves_provider_uuids_before_display_names() {
+        let p1 = Uuid::now_v7();
+        let p2 = Uuid::now_v7();
+        let providers = vec![
+            // Pathological display name equal to another provider's UUID.
+            provider(p1, &p2.to_string(), "news1.example.invalid", true),
+            provider(p2, "", "news2.example.invalid", true),
+        ];
+        let by_key = HashMap::from([
+            (
+                p1.to_string(),
+                ProviderServerStats {
+                    total: 100,
+                    ..ProviderServerStats::default()
+                },
+            ),
+            (
+                p2.to_string(),
+                ProviderServerStats {
+                    total: 200,
+                    ..ProviderServerStats::default()
+                },
+            ),
+        ]);
+
+        let stats = build_server_stats(&providers, &by_key);
+        assert_eq!(stats.servers.len(), 2);
+        assert_eq!(stats.servers[&p1.to_string()].total, 100);
+        assert_eq!(stats.servers[&p2.to_string()].total, 200);
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn nzb_file_name_enforces_single_segment_and_idempotence(
+            raw in prop_oneof![
+                "\\PC{0,300}",
+                "[a-zA-Z0-9._/\\\\ -]{0,80}(.nzb|.NZB|.gz|.bz2|.nzb.gz|.nzb.bz2)?",
+            ]
+        ) {
+            if let Ok(name) = nzb_file_name(&raw) {
+                prop_assert!(name.len() <= MAX_NAME);
+                prop_assert!(name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".nzb"));
+                prop_assert!(!name.contains(['/', '\\', '\0']));
+                prop_assert!(name != "." && name != "..");
+                prop_assert_eq!(nzb_file_name(&name), Ok(name));
+            }
+        }
+    }
 }

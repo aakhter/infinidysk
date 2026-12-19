@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { bytes } from "../format";
 type Range = { start: number; end: number };
 export function CacheRangeMap({
@@ -34,17 +35,12 @@ export function CacheRangeMap({
         <path d={path} className="fill-primary" />
       </svg>
       <p className="text-xs text-muted-foreground">
-        <span className="mr-1 inline-block size-2 rounded-sm bg-primary" />
-        Catalogue coverage{" "}
-        <span className="ml-4 mr-1 inline-block size-2 rounded-sm bg-muted" />
-        Gap · {ordered.length.toLocaleString()} ranges /{" "}
-        {gaps.length.toLocaleString()} gaps
-      </p>
+        <span className="mr-1 inline-block size-2 rounded-sm bg-primary" />{i18n.t("cache_range_map.catalogue_coverage")}{" "}
+        <span className="ml-4 mr-1 inline-block size-2 rounded-sm bg-muted" />{i18n.t("cache_range_map.gap")}{" "}{ordered.length.toLocaleString()}{" "}{i18n.t("cache_range_map.ranges")}{" "}
+        {gaps.length.toLocaleString()}{" "}{i18n.t("cache_range_map.gaps")}{" "}</p>
       {gaps.length > 0 && (
         <details>
-          <summary className="cursor-pointer text-xs font-medium">
-            Known gaps
-          </summary>
+          <summary className="cursor-pointer text-xs font-medium">{i18n.t("cache_range_map.known_gaps")}{" "}</summary>
           <ul className="mt-2 max-h-40 space-y-1 overflow-auto text-xs tabular-nums">
             {gaps.slice(0, 100).map((r) => (
               <li key={r.start}>
@@ -53,9 +49,7 @@ export function CacheRangeMap({
             ))}
           </ul>
           {gaps.length > 100 && (
-            <p className="text-xs text-muted-foreground">
-              First 100 of {gaps.length.toLocaleString()} gaps.
-            </p>
+            <p className="text-xs text-muted-foreground">{i18n.t("cache_range_map.first_100_of")}{" "}{gaps.length.toLocaleString()}{" "}{i18n.t("cache_range_map.gaps_2")}{" "}</p>
           )}
         </details>
       )}

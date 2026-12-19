@@ -870,11 +870,11 @@ pub(crate) fn scope(settings: &Settings) -> String {
 pub(crate) fn automatic_scope(settings: &Settings) -> Option<String> {
     (settings.prefetch.enabled && settings.prefetch.plex.enabled).then(|| scope(settings))
 }
-#[utoipa::path(get,operation_id="plex_predictions",path="/api/v1/prefetch/predictions",responses((status=200,body=Snapshot)))]
+#[utoipa::path(get,operation_id="plex_predictions", tag = "library", summary = "Read Plex warming predictions",path="/api/v1/prefetch/predictions",responses((status=200,body=Snapshot)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Json<Snapshot> {
     Json(admin.predictions.snapshot().await)
 }
-#[utoipa::path(post,operation_id="plex_predictions_refresh",path="/api/v1/prefetch/predictions",responses((status=200,body=Snapshot)))]
+#[utoipa::path(post,operation_id="plex_predictions_refresh", tag = "library", summary = "Refresh Plex warming predictions",path="/api/v1/prefetch/predictions",responses((status=200,body=Snapshot)))]
 pub async fn refresh(State(admin): State<Arc<Admin>>) -> Result<Json<Snapshot>, Fail> {
     // Spawned work belongs to the application, not to a disconnected browser request.
     let service = Arc::clone(&admin.predictions);

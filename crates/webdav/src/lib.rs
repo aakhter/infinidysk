@@ -4,11 +4,18 @@
 //! drops a queued one. Links under `/completed-symlinks` appear as `<name>.rclonelink`
 //! files whose body is the link target.
 
+mod body;
+mod decypharr;
+pub use decypharr::DecypharrStreams;
+
 use std::fmt::Write as _;
+use std::future::Future as _;
 use std::io::SeekFrom;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -18,16 +25,15 @@ use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusC
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use futures_util::TryStreamExt as _;
+use futures_util::{Stream, stream};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use infinidysk_queue::{Queue, Submission, service};
-use infinidysk_vfs::{Delivery, Kind, Node, Origin, Vfs};
+use infinidysk_vfs::{Delivery, Kind, Node, Origin, Removal, Vfs};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use quick_xml::escape::escape;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
-use tokio_util::io::ReaderStream;
+use tokio::io::AsyncSeekExt;
 
 pub use ipnet::IpNet;
 
@@ -66,6 +72,21 @@ pub struct WebDav {
     pub access: RwLock<Access>,
 }
 
+/// High bit set on an altmount compatibility use counter while retirement is committing
+/// or finished; hit admission refuses when set so no request can slip past retirement.
+pub const ALTMOUNT_RETIRED_BIT: u64 = 1 << 63;
+
+/// Flagged compatibility access for altmount's `/api/files/stream` STRM URLs.
+/// Holds lowercase SHA-256 hex verifiers of altmount's `download_key`
+/// (`sha256(sha256(api_key))`) so the stored row cannot be replayed directly, and
+/// counts each served request so the route can retire once unused.
+#[derive(Clone, Debug)]
+pub struct AltmountStrm {
+    pub decypharr: Option<Arc<DecypharrStreams>>,
+    pub key_hashes: Vec<String>,
+    pub uses: Arc<AtomicU64>,
+}
+
 pub struct Access {
     pub auth: Auth,
     /// `downloadKey` that `/view` requires; `/view` refuses everything when `None`.
@@ -78,6 +99,8 @@ pub struct Access {
     pub previous_strm: Vec<(String, Arc<AtomicU64>)>,
     /// Also accept C#'s earlier STRM key form, counting each use.
     pub legacy_strm: Option<Arc<AtomicU64>>,
+    /// Also serve altmount's `/api/files/stream` STRM URLs, counting each use.
+    pub altmount_strm: Option<AltmountStrm>,
     /// Peers whose `X-Forwarded-For` names the client in read history.
     pub trusted_proxies: Vec<IpNet>,
 }
@@ -190,17 +213,111 @@ fn strm_allowed(access: &Access, path: &str, got: &str) -> bool {
     false
 }
 
+/// Lock-free shutdown signal for `WebDAV`, `/view` and legacy STRM playback streams.
+///
+/// Hot-path checks read a single atomic boolean with no mutex contention; pending opens,
+/// seeks, fence waits and chunk reads wake asynchronously via [`tokio::sync::Notify`].
+#[derive(Clone, Default)]
+pub struct Shutdown {
+    stopped: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Shutdown {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks shutdown active and wakes every pending open, read or stream wait.
+    pub fn trigger(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Whether shutdown has been triggered (single atomic load, no lock).
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Resolves once [`trigger`](Self::trigger) has been called.
+    pub async fn wait(&self) {
+        if self.is_stopped() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_stopped() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Response extension set on a `GET` whose body streams a tracked playback read (an item
+/// file under `/content`, `/.ids` or an imported legacy path). Layers use it to tell playback
+/// apart from small fixed bodies such as a queued NZB or a shutdown `503`.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackBody;
+
+/// Runs a `GET` path lookup, or gives up with `None` once shutdown starts, so a pending
+/// database lookup cannot hold a playback request past the drain. `HEAD` always finishes.
+async fn unless_stopped<T>(
+    shutdown: &Shutdown,
+    head: bool,
+    lookup: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if head {
+        return Some(lookup.await);
+    }
+    tokio::select! {
+        biased;
+        () = shutdown.wait() => None,
+        found = lookup => Some(found),
+    }
+}
+
+#[derive(Clone)]
+struct RouterState {
+    dav: Arc<WebDav>,
+    shutdown: Shutdown,
+}
+
 impl WebDav {
+    fn signed_stream(&self, uri: &Uri) -> Option<(AltmountStrm, ImportedTarget)> {
+        if !uri.path().contains("/stream/") {
+            return None;
+        }
+        let strm = self.access().altmount_strm.clone()?;
+        let item = strm.decypharr.as_ref()?.resolve(uri)?;
+        Some((strm, ImportedTarget::Item(item)))
+    }
+
     fn access(&self) -> RwLockReadGuard<'_, Access> {
         self.access.read().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 pub fn router(state: Arc<WebDav>) -> Router {
+    router_with_shutdown(state, Shutdown::new())
+}
+
+/// Like [`router`], ending active playback streams and refusing new ones once `shutdown`
+/// is triggered.
+pub fn router_with_shutdown(state: Arc<WebDav>, shutdown: Shutdown) -> Router {
     Router::new()
         .route("/view/{*path}", axum::routing::get(view).head(view))
+        .route(
+            "/api/files/stream",
+            axum::routing::get(altmount_stream).head(altmount_stream),
+        )
         .fallback(dav)
-        .with_state(state)
+        .with_state(RouterState {
+            dav: state,
+            shutdown,
+        })
 }
 
 #[derive(Deserialize)]
@@ -214,17 +331,21 @@ struct ViewQuery {
 }
 
 async fn view(
-    State(dav): State<Arc<WebDav>>,
+    State(state): State<RouterState>,
     Query(query): Query<ViewQuery>,
     method: Method,
     headers: HeaderMap,
     extensions: Extensions,
     uri: Uri,
 ) -> Response {
+    let dav = &state.dav;
+    if let Some((strm, target)) = dav.signed_stream(&uri) {
+        return serve_imported(state, method, &headers, &extensions, strm, target).await;
+    }
     let Some(path) = decode(uri.path()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let path = path.strip_prefix("/view").unwrap_or(&path);
+    let path = path.trim_prefix("/view");
     let allowed = {
         let access = dav.access();
         let now = SystemTime::now()
@@ -249,17 +370,231 @@ async fn view(
         .player
         .filter(|p| p.len() <= 64 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     let client = client(&headers, peer(&extensions), &dav.access().trusted_proxies);
-    match resolve(&dav.vfs, path).await {
+    let head = method == Method::HEAD;
+    let Some(resolved) = unless_stopped(&state.shutdown, head, resolve(&dav.vfs, path)).await
+    else {
+        return shutting_down_response();
+    };
+    match resolved {
         Ok(Some(node)) => {
-            let head = method == Method::HEAD;
-            get(&dav.vfs, &node, &headers, head, player, client).await
+            get(
+                &dav.vfs,
+                &node,
+                &headers,
+                head,
+                player,
+                client,
+                &state.shutdown,
+            )
+            .await
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => failed(&error),
     }
 }
 
-async fn dav(State(dav): State<Arc<WebDav>>, request: Request) -> Response {
+/// SHA-256 hex verifier stored for an altmount STRM `download_key`
+/// (`sha256(download_key) = sha256(sha256(api_key))`).
+#[must_use]
+pub fn altmount_download_key_verifier(download_key: &str) -> String {
+    hex(&Sha256::digest(download_key.as_bytes()))
+}
+
+/// Whether `download_key` matches any stored altmount STRM verifier in constant time.
+#[must_use]
+pub fn verify_altmount_download_key(key_hashes: &[String], download_key: &str) -> bool {
+    let hashed = altmount_download_key_verifier(download_key);
+    key_hashes.iter().fold(false, |ok, want| {
+        ok | same(want.as_bytes(), hashed.as_bytes())
+    })
+}
+
+/// Serves altmount's `/api/files/stream?path=<path>&download_key=<sha256>` STRM URLs
+/// while `upgrade.altmount_strm` is active; returns 404 when the flag is off.
+async fn altmount_stream(
+    State(state): State<RouterState>,
+    method: Method,
+    headers: HeaderMap,
+    extensions: Extensions,
+    uri: Uri,
+) -> Response {
+    let dav = &state.dav;
+    let Some(strm) = dav.access().altmount_strm.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if strm.decypharr.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let params = parse_altmount_stream_query(uri.query().unwrap_or(""));
+    let allowed = params
+        .download_key
+        .as_deref()
+        .is_some_and(|got| verify_altmount_download_key(&strm.key_hashes, got));
+    if !allowed {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if params.paths.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    serve_imported(
+        state,
+        method,
+        &headers,
+        &extensions,
+        strm,
+        ImportedTarget::Paths(params.paths),
+    )
+    .await
+}
+
+enum ImportedTarget {
+    Paths(Vec<String>),
+    Item(infinidysk_core::ItemId),
+}
+
+async fn serve_imported(
+    state: RouterState,
+    method: Method,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    strm: AltmountStrm,
+    target: ImportedTarget,
+) -> Response {
+    let dav = &state.dav;
+    let head = method == Method::HEAD;
+    let lookup = async {
+        match target {
+            ImportedTarget::Item(item) => resolve(&dav.vfs, &format!("/{}", item.ids_path())).await,
+            ImportedTarget::Paths(paths) => {
+                for candidate in &paths {
+                    if let Some(node) = dav.vfs.lookup_legacy_stream(candidate).await? {
+                        return Ok(Some(node));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    };
+    let Some(resolved) = unless_stopped(&state.shutdown, head, lookup).await else {
+        return shutting_down_response();
+    };
+    let node = match resolved {
+        Ok(Some(node)) => node,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return failed(&error),
+    };
+    let admitted = strm
+        .uses
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            (v & ALTMOUNT_RETIRED_BIT == 0 && v < ALTMOUNT_RETIRED_BIT - 1).then_some(v + 1)
+        })
+        .is_ok();
+    if !admitted {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let client = client(headers, peer(extensions), &dav.access().trusted_proxies);
+    get(
+        &dav.vfs,
+        &node,
+        headers,
+        head,
+        None,
+        client,
+        &state.shutdown,
+    )
+    .await
+}
+
+/// Parsed query parameters from an altmount `/api/files/stream` STRM URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AltmountStreamQuery {
+    pub download_key: Option<String>,
+    /// Candidate decoded `path` values in preference order: full literal percent-decoded
+    /// path first (preserving `+` and `&` from altmount's `ReplaceAll(" ", "%20")` writer),
+    /// then form-decoded (`+` -> `' '`), then `&`-split fallbacks for extra query params.
+    pub paths: Vec<String>,
+}
+
+/// Parses the query string of an altmount `/api/files/stream` URL.
+#[must_use]
+pub fn parse_altmount_stream_query(query: &str) -> AltmountStreamQuery {
+    let mut paths = Vec::new();
+    let push_path = |out: &mut Vec<String>, candidate: String| {
+        if !candidate.trim_matches('/').is_empty() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    let mut download_key = None;
+    let (before_path, after_path) = if let Some(rest) = query.strip_prefix("path=") {
+        ("", Some(rest))
+    } else if let Some((before, rest)) = query.split_once("&path=") {
+        (before, Some(rest))
+    } else {
+        (query, None)
+    };
+    // First look for `download_key` outside `path=` (before `&path=`, if present).
+    for pair in before_path.split('&') {
+        if let Some(("download_key", value)) = pair.split_once('=') {
+            download_key = decode_form(value);
+        }
+    }
+    if let Some(after_path) = after_path {
+        // When `download_key` was not before `path=`, extract the terminal `&download_key=`
+        // after `path=` so a filename containing `&download_key=` stays part of the path.
+        let raw_slice = if download_key.is_none()
+            && let Some((prefix, after_dk)) = after_path.rsplit_once("&download_key=")
+        {
+            let key_raw = after_dk.split('&').next().unwrap_or("");
+            download_key = decode_form(key_raw);
+            prefix
+        } else {
+            after_path
+        };
+        if let Some(raw) = decode(raw_slice) {
+            push_path(&mut paths, raw);
+        }
+        if let Some(form) = decode_form(raw_slice) {
+            push_path(&mut paths, form);
+        }
+        // Fallback if extra unrelated query parameters follow `path=` (e.g. `&foo=bar`).
+        if let Some((first_seg, _)) = raw_slice.split_once('&') {
+            if let Some(raw) = decode(first_seg) {
+                push_path(&mut paths, raw);
+            }
+            if let Some(form) = decode_form(first_seg) {
+                push_path(&mut paths, form);
+            }
+        }
+    }
+    AltmountStreamQuery {
+        download_key,
+        paths,
+    }
+}
+
+fn decode_form(value: &str) -> Option<String> {
+    if value.contains('+') {
+        decode(&value.replace('+', " "))
+    } else {
+        decode(value)
+    }
+}
+
+async fn dav(State(state): State<RouterState>, request: Request) -> Response {
+    let dav = &state.dav;
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && let Some((strm, target)) = dav.signed_stream(request.uri())
+    {
+        return serve_imported(
+            state,
+            request.method().clone(),
+            request.headers(),
+            request.extensions(),
+            strm,
+            target,
+        )
+        .await;
+    }
     if !authorized(&dav.access().auth, request.headers()) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -279,20 +614,41 @@ async fn dav(State(dav): State<Arc<WebDav>>, request: Request) -> Response {
             (HeaderName::from_static("ms-author-via"), "DAV"),
         ],)
             .into_response()),
-        "PROPFIND" => propfind(&dav.vfs, &path, request.headers()).await,
+        "PROPFIND" => propfind(dav, &path, request.headers()).await,
         "GET" | "HEAD" => {
             let head = method == Method::HEAD;
             let headers = request.headers();
             let peer = peer(request.extensions());
             let client = client(headers, peer, &dav.access().trusted_proxies);
-            match resolve(&dav.vfs, &path).await {
-                Ok(Some(node)) => Ok(get(&dav.vfs, &node, headers, head, None, client).await),
+            let Some(resolved) =
+                unless_stopped(&state.shutdown, head, resolve(&dav.vfs, &path)).await
+            else {
+                return shutting_down_response();
+            };
+            match resolved {
+                Ok(Some(node)) => Ok(get(
+                    &dav.vfs,
+                    &node,
+                    headers,
+                    head,
+                    None,
+                    client,
+                    &state.shutdown,
+                )
+                .await),
                 Ok(None) => Ok(StatusCode::NOT_FOUND.into_response()),
                 Err(error) => Err(error),
             }
         }
         "PUT" => put(&dav.queue, &path, request.into_body()).await,
-        "DELETE" => delete(&dav.vfs, &path).await,
+        "DELETE" => {
+            let client = client(
+                request.headers(),
+                peer(request.extensions()),
+                &dav.access().trusted_proxies,
+            );
+            delete(dav, &path, &client).await
+        }
         "MKCOL" => match resolve(&dav.vfs, &path).await {
             Ok(Some(_)) => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
             Ok(None) => Ok(StatusCode::FORBIDDEN.into_response()),
@@ -384,6 +740,14 @@ fn forwarded(headers: &HeaderMap, peer: IpAddr, trusted: &[IpNet]) -> Option<IpA
     client
 }
 
+fn shutting_down_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, HeaderValue::from_static("5"))],
+    )
+        .into_response()
+}
+
 fn failed(error: &infinidysk_vfs::Error) -> Response {
     if matches!(error, infinidysk_vfs::Error::Repairing) {
         return (
@@ -391,6 +755,9 @@ fn failed(error: &infinidysk_vfs::Error) -> Response {
             [(header::RETRY_AFTER, "1")],
         )
             .into_response();
+    }
+    if matches!(error, infinidysk_vfs::Error::ShuttingDown) {
+        return shutting_down_response();
     }
     tracing::warn!(reason = %error, "webdav request failed");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -470,39 +837,58 @@ fn display_name(node: &Node) -> String {
 }
 
 async fn propfind(
-    vfs: &Vfs,
+    dav: &WebDav,
     path: &str,
     headers: &HeaderMap,
 ) -> Result<Response, infinidysk_vfs::Error> {
-    let depth = headers.get("depth").map(HeaderValue::as_bytes);
-    let children = match depth {
-        Some(b"0") => false,
+    let vfs = &dav.vfs;
+    // RFC 4918 depth tokens match without regard to case.
+    let depth = match headers.get("depth").map(HeaderValue::as_bytes) {
+        Some(b"0") => Depth::Zero,
         // Missing means infinity (RFC 4918), but clients that omit it expect a listing.
-        Some(b"1") | None => true,
-        Some(_) => {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-                 <D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>",
-            )
-                .into_response());
-        }
+        Some(b"1") | None => Depth::One,
+        Some(v) if v.eq_ignore_ascii_case(b"infinity") => Depth::Infinity,
+        Some(_) => return Ok(finite_depth_required()),
     };
+    // Infinity lists one download folder, `/content/<category>/<job>`, and nothing wider.
+    if depth == Depth::Infinity && !(path.starts_with("/content/") && path.split('/').count() == 4)
+    {
+        return Ok(finite_depth_required());
+    }
     let Some(node) = resolve(vfs, path).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
+    if depth == Depth::Infinity {
+        // A download folder keeps its job after the history row is pruned or cleared.
+        let download = match &node {
+            Node::Item(item) if node.kind() == Kind::Dir => {
+                dav.queue.db().job_at(&item.path).await?.is_some()
+            }
+            _ => false,
+        };
+        if !download {
+            return Ok(finite_depth_required());
+        }
+    }
+    let recursive = depth == Depth::Infinity;
+    let children = depth != Depth::Zero;
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">",
     );
     let href = encode(path);
     response(&mut xml, &href, &node);
     if children {
-        let base = if href == "/" { "" } else { href.as_str() };
-        for child in vfs.list(&node).await? {
-            let name = display_name(&child);
-            let href = format!("{base}/{}", utf8_percent_encode(&name, PATH));
-            response(&mut xml, &href, &child);
+        let mut pending = vec![(href, node)];
+        while let Some((base, parent)) = pending.pop() {
+            let base = base.trim_end_matches('/');
+            for child in vfs.list(&parent).await? {
+                let name = display_name(&child);
+                let href = format!("{base}/{}", utf8_percent_encode(&name, PATH));
+                response(&mut xml, &href, &child);
+                if recursive && child.kind() == Kind::Dir {
+                    pending.push((href, child));
+                }
+            }
         }
     }
     xml.push_str("</D:multistatus>");
@@ -512,6 +898,23 @@ async fn propfind(
         xml,
     )
         .into_response())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    Zero,
+    One,
+    Infinity,
+}
+
+fn finite_depth_required() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>",
+    )
+        .into_response()
 }
 
 fn encode(path: &str) -> String {
@@ -609,6 +1012,77 @@ pub fn range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
     Ok(Some(parsed))
 }
 
+/// Wraps a streaming response body so shutdown interrupts it promptly without rebuilding
+/// a cancellation future on every chunk.
+struct ShutdownStream<S> {
+    inner: Option<Pin<Box<S>>>,
+    shutdown: Shutdown,
+    /// Armed lazily on the first `Poll::Pending` chunk and reused for the stream lifetime.
+    wait: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>>,
+}
+
+impl<S> ShutdownStream<S> {
+    fn new(stream: S, shutdown: Shutdown) -> Self {
+        Self {
+            inner: Some(Box::pin(stream)),
+            shutdown,
+            wait: None,
+        }
+    }
+
+    fn abort(&mut self) -> Poll<Option<std::io::Result<bytes::Bytes>>> {
+        // Release the reader, session guard, read lease and read-ahead budget immediately,
+        // even before hyper drops the Body.
+        self.inner = None;
+        self.wait = None;
+        Poll::Ready(Some(Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "server shutting down",
+        ))))
+    }
+}
+
+impl<S> Stream for ShutdownStream<S>
+where
+    S: Stream<Item = std::io::Result<bytes::Bytes>>,
+{
+    type Item = std::io::Result<bytes::Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if this.shutdown.is_stopped() {
+            return this.abort();
+        }
+        match inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(data))) => Poll::Ready(Some(Ok(data))),
+            Poll::Ready(Some(Err(error))) => {
+                tracing::warn!(reason = %error, "webdav read failed mid-stream");
+                this.inner = None;
+                this.wait = None;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.inner = None;
+                this.wait = None;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                let wait = this.wait.get_or_insert_with(|| {
+                    Box::pin(Arc::clone(&this.shutdown.notify).notified_owned())
+                });
+                wait.as_mut().enable();
+                if this.shutdown.is_stopped() || wait.as_mut().poll(cx).is_ready() {
+                    return this.abort();
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
 #[allow(clippy::significant_drop_tightening)] // False positive: the reader moves into the body.
 async fn get(
     vfs: &Vfs,
@@ -617,10 +1091,17 @@ async fn get(
     head: bool,
     player: Option<String>,
     client: String,
+    shutdown: &Shutdown,
 ) -> Response {
     if node.kind() == Kind::Dir {
         return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, ALLOW)]).into_response();
     }
+    // Only item files open a tracked read. Other files (a queued NZB, the readme, a
+    // completed symlink target) are small memory bodies that keep the normal HTTP drain,
+    // so shutdown neither refuses nor ends them.
+    let playback = matches!(node, Node::Item(_) | Node::IdFile(_) | Node::LegacyFile(_));
+    let never = Shutdown::new();
+    let shutdown = if playback { shutdown } else { &never };
     let size = node.size();
     let mut out = HeaderMap::new();
     let name = display_name(node);
@@ -651,42 +1132,74 @@ async fn get(
             return (StatusCode::RANGE_NOT_SATISFIABLE, out).into_response();
         }
     };
+    if shutdown.is_stopped() {
+        return shutting_down_response();
+    }
     let origin = Origin {
         delivery: Delivery::WebDav,
         client,
         player,
     };
-    let mut reader = match vfs.open(node, origin).await {
-        Ok(Some(reader)) => reader,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(error) => return failed(&error),
+    let mut reader = tokio::select! {
+        biased;
+        () = shutdown.wait() => return shutting_down_response(),
+        opened = vfs.open(node, origin) => match opened {
+            Ok(Some(reader)) => reader,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(error) => return failed(&error),
+        },
     };
     reader.set_end(end);
-    if start > 0
-        && let Err(error) = reader.seek(SeekFrom::Start(start)).await
-    {
-        tracing::warn!(reason = %error, "webdav seek failed");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    if start > 0 {
+        tokio::select! {
+            biased;
+            () = shutdown.wait() => return shutting_down_response(),
+            seeked = reader.seek(SeekFrom::Start(start)) => {
+                if let Err(error) = seeked {
+                    tracing::warn!(reason = %error, "webdav seek failed");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        }
     }
     out.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
     // The first chunk is read before the status line, so providers that cannot serve it
     // yield a retryable 503 instead of a body cut short. Missing articles never fail
     // here: they are zero-filled and reported to health.
-    let mut body = BufReader::with_capacity(CHUNK, reader.take(end - start));
-    if let Err(error) = body.fill_buf().await {
-        tracing::warn!(reason = %error, "webdav read failed before the response started");
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::RETRY_AFTER, HeaderValue::from_static("5"))],
-        )
-            .into_response();
-    }
-    let body = Body::from_stream(
-        ReaderStream::with_capacity(body, CHUNK).inspect_err(|error| {
-            tracing::warn!(reason = %error, "webdav read failed mid-stream");
-        }),
+    let fence = match node {
+        Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) => {
+            vfs.coordinated_fence(item.id)
+        }
+        _ => None,
+    };
+    let mut remaining = end - start;
+    let first = tokio::select! {
+        biased;
+        () = shutdown.wait() => return shutting_down_response(),
+        chunk = body::chunk(&mut reader, &mut remaining, fence.as_ref()) => match chunk {
+            Ok(first) => first,
+            Err(error) => {
+                tracing::warn!(reason = %error, "webdav read failed before the response started");
+                return shutting_down_response();
+            }
+        },
+    };
+    let chunks = stream::try_unfold(
+        (reader, remaining, fence, first),
+        |(mut reader, mut remaining, fence, first)| async move {
+            let next = match first {
+                Some(data) => Some(data),
+                None => body::chunk(&mut reader, &mut remaining, fence.as_ref()).await?,
+            };
+            Ok::<_, std::io::Error>(next.map(|data| (data, (reader, remaining, fence, None))))
+        },
     );
-    (status, out, body).into_response()
+    let body = Body::from_stream(ShutdownStream::new(chunks, shutdown.clone()));
+    let mut response = (status, out, body).into_response();
+    if playback {
+        response.extensions_mut().insert(PlaybackBody);
+    }
+    response
 }
 
 /// `/nzbs/<category>/<file>` as `(category, file)`.
@@ -723,12 +1236,13 @@ async fn put(queue: &Queue, path: &str, body: Body) -> Result<Response, infinidy
     })
 }
 
-async fn delete(vfs: &Vfs, path: &str) -> Result<Response, infinidysk_vfs::Error> {
+async fn delete(dav: &WebDav, path: &str, client: &str) -> Result<Response, infinidysk_vfs::Error> {
+    let (vfs, queue) = (&dav.vfs, &dav.queue);
     if nzb_target(path).is_some() {
         let Some(Node::Nzb(entry)) = vfs.lookup(path).await? else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
-        return Ok(if vfs.db().remove_job(entry.id).await? {
+        return Ok(if queue.remove_job(entry.id).await? {
             StatusCode::NO_CONTENT
         } else {
             StatusCode::NOT_FOUND
@@ -739,15 +1253,70 @@ async fn delete(vfs: &Vfs, path: &str) -> Result<Response, infinidysk_vfs::Error
     if vfs.remove_completed_link(completed).await? {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    Ok(StatusCode::FORBIDDEN.into_response())
+    let Some(node) = resolve(vfs, path).await? else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    if !matches!(node, Node::Item(_)) {
+        return Ok(if vfs.delete_link(&node).await {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::FORBIDDEN
+        }
+        .into_response());
+    }
+    // Without a login anyone who reaches the port could delete.
+    let removal = if matches!(dav.access().auth, Auth::Disabled) {
+        Removal::Refused("WebDAV has no login")
+    } else {
+        vfs.remove(&node, true, Delivery::WebDav, client).await?
+    };
+    Ok(match removal {
+        Removal::Removed => StatusCode::NO_CONTENT.into_response(),
+        Removal::NotFound => StatusCode::NOT_FOUND.into_response(),
+        Removal::ReadOnly => StatusCode::FORBIDDEN.into_response(),
+        Removal::Refused(reason) => {
+            tracing::debug!(path, client, reason, "refused a WebDAV delete");
+            StatusCode::FORBIDDEN.into_response()
+        }
+        Removal::NotEmpty => {
+            tracing::debug!(
+                path,
+                client,
+                reason = "folder is not empty",
+                "refused a WebDAV delete"
+            );
+            StatusCode::CONFLICT.into_response()
+        }
+        Removal::NotReady => {
+            tracing::debug!(
+                path,
+                client,
+                reason = "which categories the Arrs use is not known yet",
+                "refused a WebDAV delete"
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "60")],
+            )
+                .into_response()
+        }
+        Removal::Busy => {
+            tracing::debug!(
+                path,
+                client,
+                reason = "the file is being read",
+                "refused a WebDAV delete"
+            );
+            StatusCode::LOCKED.into_response()
+        }
+    })
 }
 
 /// By extension; unknown types are `application/octet-stream`.
 fn content_type(name: &str) -> &'static str {
     let ext = name
         .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|(_, ext)| ext.to_ascii_lowercase());
     match ext.as_str() {
         "mkv" => "video/x-matroska",
         "mp4" | "m4v" => "video/mp4",
@@ -868,5 +1437,120 @@ mod tests {
         let response = failed(&infinidysk_vfs::Error::Repairing);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn range_header() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[ -~]{0,48}",
+            (any::<u64>(), any::<u64>()).prop_map(|(a, b)| format!("bytes={a}-{b}")),
+            any::<u64>().prop_map(|a| format!("bytes={a}-")),
+            any::<u64>().prop_map(|b| format!("bytes=-{b}")),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn range_results_stay_within_file_bounds(
+            spec in range_header(),
+            size in any::<u64>(),
+        ) {
+            let mut headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(&spec) {
+                headers.insert(header::RANGE, val);
+            }
+            if let Ok(Some((start, end))) = range(&headers, size) {
+                prop_assert!(start < end && end <= size);
+            }
+        }
+
+        #[test]
+        fn normalize_is_canonical_and_idempotent(path in "\\PC{0,128}") {
+            let norm = normalize(&path);
+            prop_assert!(norm.starts_with('/'));
+            prop_assert!(!norm.contains("//"));
+            if norm.len() > 1 {
+                prop_assert!(!norm.ends_with('/'));
+            }
+            prop_assert_eq!(normalize(&norm), norm);
+        }
+
+        #[test]
+        fn decode_round_trips_percent_encoded_paths(path in "\\PC{0,96}") {
+            let norm = normalize(&path);
+            let encoded = encode(&norm);
+            prop_assert_eq!(decode(&encoded), Some(norm));
+            let _ = decode(&path);
+        }
+
+        #[test]
+        fn view_tokens_match_normalized_paths_and_expiry(
+            key in "\\PC{1,32}",
+            path in "[a-zA-Z0-9/_.-]{0,64}",
+            expires in any::<u64>(),
+            now in any::<u64>(),
+            bogus in "\\PC{0,64}",
+        ) {
+            let token = sign_view(&key, &path, expires);
+            prop_assert_eq!(verify_view(&key, &path, &token, now), now < expires);
+            prop_assert_eq!(
+                verify_view(&key, &format!("//{path}/"), &token, now),
+                now < expires
+            );
+            let _ = verify_view(&key, &path, &bogus, now);
+        }
+
+        #[test]
+        fn client_ip_rejects_untrusted_proxy_headers(
+            octets in any::<[u8; 4]>(),
+            header_name in prop_oneof![
+                Just("x-forwarded-for"),
+                Just("forwarded"),
+                Just("x-real-ip"),
+            ],
+            raw in "[ -~]{0,128}",
+        ) {
+            let peer = IpAddr::V4(Ipv4Addr::from(octets));
+            let mut headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(&raw) {
+                headers.insert(header_name, val);
+                prop_assert_eq!(client_ip(&headers, peer, &[]), None);
+                let trusted = [IpNet::from(peer)];
+                let _ = forwarded(&headers, peer, &trusted);
+            }
+        }
+
+        #[test]
+        fn authorized_round_trips_basic_credentials(
+            user in "[^:\\x00-\\x1f]{0,32}",
+            password in "[^\\x00-\\x1f]{0,32}",
+            raw_header in "[ -~]{0,96}",
+            v6 in any::<[u8; 16]>(),
+        ) {
+            let auth = Auth::Basic {
+                user: user.clone(),
+                password: password.clone(),
+            };
+            let mut headers = HeaderMap::new();
+            let encoded = STANDARD.encode(format!("{user}:{password}"));
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Basic {encoded}")).unwrap(),
+            );
+            prop_assert!(authorized(&auth, &headers));
+
+            let mut fuzz_headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(&raw_header) {
+                fuzz_headers.insert(header::AUTHORIZATION, val);
+            }
+            let _ = authorized(&auth, &fuzz_headers);
+            let _ = client_ip(&HeaderMap::new(), IpAddr::V6(Ipv6Addr::from(v6)), &[]);
+        }
     }
 }

@@ -23,7 +23,10 @@ pub mod api;
 pub mod boot;
 mod files;
 
-use files::{Entry, Manifest, Part};
+/// The restore's space rules, shared with a repair bucket detach.
+pub(crate) use files::{BLOCK_BYTES, REPAIR_ADVICE, Volume, gb, room};
+
+use files::{Entry, Manifest, Part, RestoreNeed};
 pub use files::{Kind, LegacyView};
 
 pub(crate) fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -35,14 +38,17 @@ const STALE_AFTER_MS: i64 = 3 * DAY_MS;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const NOTE_MAX: usize = 500;
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
-pub const POSTGRES: &str = "Your database is PostgreSQL. Back it up with pg_dump; infinidysk backs up SQLite databases only.";
+pub const POSTGRES: &str = "Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. When repairs use a storage bucket, also keep the bucket objects the dump references and access to that bucket. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.";
 const CHANGED: &str = "The file changed since it was made (checksum differs); it may be damaged.";
 const STAGED_CHANGED: &str =
     "The backup file changed since it was made (checksum differs); it may be damaged.";
+/// The repair storage size a restore may exceed only with `expand_repairs`.
+const REPAIR_QUOTA: u64 = infinidysk_nntp::patch::CAPACITY_BYTES;
 const UNFINISHED: &str = "A restore or undo has not finished; restart infinidysk.";
 
 pub struct Parts {
     pub db: Db,
+    pub repairs: Arc<crate::repair::Repairs>,
     pub config: Arc<RwLock<ConfigStore>>,
     /// The live SQLite file; `None` on PostgreSQL.
     pub live: Option<PathBuf>,
@@ -150,6 +156,8 @@ pub struct BackupsView {
     free_bytes: Option<u64>,
     /// Used pages of the live database: about the size of one backup.
     database_bytes: u64,
+    /// Normal repair storage size; restoring more repair bytes needs `expand_repairs`.
+    repair_quota_bytes: u64,
     keep: u16,
     /// Newest first.
     backups: Vec<BackupView>,
@@ -183,6 +191,12 @@ pub struct BackupView {
     verified_ms: Option<i64>,
     verify_error: Option<String>,
     source_name: Option<String>,
+    /// Repair files a restore writes at the next start, from the last good check;
+    /// absent until a check of this build.
+    repair_files: Option<u64>,
+    /// Their bytes with headers, as repair storage counts them; above
+    /// `repair_quota_bytes` a restore needs `expand_repairs`.
+    repair_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -221,6 +235,8 @@ impl BackupView {
             verified_ms: m.verified_ms,
             verify_error: m.verify_error,
             source_name: m.source_name,
+            repair_files: m.repair_files,
+            repair_bytes: m.repair_bytes,
         }
     }
 }
@@ -342,6 +358,7 @@ impl Backups {
                 dir_error: None,
                 free_bytes: None,
                 database_bytes: 0,
+                repair_quota_bytes: REPAIR_QUOTA,
                 keep,
                 backups: Vec::new(),
                 task: None,
@@ -393,6 +410,7 @@ impl Backups {
             dir_error,
             free_bytes,
             database_bytes,
+            repair_quota_bytes: REPAIR_QUOTA,
             keep,
             backups,
             task: lock(&self.task).clone(),
@@ -403,9 +421,47 @@ impl Backups {
         }
     }
 
+    /// Where the next start writes restored repair files; `app` installs the store here.
+    fn repair_dir(&self) -> PathBuf {
+        self.parts.config_dir.join("repairs")
+    }
+
+    /// Checks consent and space for restoring a backup of this size. `Err` is for people.
+    fn restore_room(
+        &self,
+        paths: &boot::Paths,
+        need: RestoreNeed,
+        expand: bool,
+    ) -> Result<(), String> {
+        files::restore_room(
+            Volume::of(paths.dir()),
+            Volume::of(&self.repair_dir()),
+            need,
+            REPAIR_QUOTA,
+            expand,
+        )
+    }
+
     /// The restore files; `None` on PostgreSQL.
     fn paths(&self) -> Option<boot::Paths> {
         self.parts.live.clone().map(|live| boot::Paths { live })
+    }
+
+    /// When the newest backup was made; `None` when there is none.
+    pub(crate) fn newest_ms(&self) -> Option<i64> {
+        let newest = self.newest_ms.load(Ordering::Relaxed);
+        (newest > 0).then_some(newest)
+    }
+
+    /// Whether Settings → Backups lists the undo copy, so it can be deleted there.
+    pub(crate) fn undo_listed(&self) -> bool {
+        self.paths()
+            .is_some_and(|paths| undo_size(&paths).is_some())
+    }
+
+    /// Whether a restore or an undo waits for the next start.
+    pub(crate) fn restore_waiting(&self) -> bool {
+        self.paths().is_some_and(|paths| paths.intent().exists())
     }
 
     fn set_attempt(
@@ -432,12 +488,14 @@ impl Backups {
     }
 
     /// Staging steps 1–7: copies, checks and stages `entry`, then commits the intent.
-    /// `Err` is for people.
+    /// The checked copy, not its manifest, decides the repair space and whether it needs
+    /// `expand`. `Err` is for people.
     async fn stage_restore(
         &self,
         dir: &Path,
         entry: Entry,
         attempt: Uuid,
+        expand: bool,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
         let paths = self.paths().ok_or(POSTGRES)?;
@@ -489,6 +547,20 @@ impl Backups {
         if let Some(failure) = check.failure() {
             return Err(format!("The backup failed its check: {failure}"));
         }
+        // The copy is on disk now; what remains is expanding its repair files.
+        let need = RestoreNeed {
+            staged: 0,
+            repair_files: check.repair_files,
+            repair_bytes: check.repair_bytes,
+        };
+        self.restore_room(&paths, need, expand)?;
+        if check.repair_bytes > REPAIR_QUOTA {
+            tracing::info!(
+                backup = %entry.name,
+                repair_bytes = check.repair_bytes,
+                "restore expands repair storage past its normal size, as confirmed"
+            );
+        }
         let staged = {
             let paths = paths.clone();
             files::blocking(move || boot::place_staged(&paths, part, &mut files::Steps::default()))
@@ -503,6 +575,8 @@ impl Backups {
             m.sha256.get_or_insert(shown);
             m.schema_version = Some(check.schema_version);
             m.items = Some(check.items);
+            m.repair_files = Some(check.repair_files);
+            m.repair_bytes = Some(check.repair_bytes);
         })
         .await
         {
@@ -577,7 +651,14 @@ impl Backups {
             .sqlite_stats()
             .await?
             .ok_or_else(|| Stop::Reason(POSTGRES.to_owned()))?;
-        let estimate = stats.size_bytes.saturating_sub(stats.free_bytes);
+        // The copy embeds every referenced repair's bytes next to the database pages.
+        let repairs = self.parts.repairs.backup_bytes().await.map_err(|error| {
+            Stop::Reason(format!("Could not measure the stored repairs: {error}"))
+        })?;
+        let estimate = stats
+            .size_bytes
+            .saturating_sub(stats.free_bytes)
+            .saturating_add(repairs);
         files::room(
             infinidysk_stream::free_space(&dir),
             estimate,
@@ -590,21 +671,21 @@ impl Backups {
             .map_err(|e| Stop::Reason(format!("Could not create the backup file: {e}")))?;
         drop(file);
         live.step("Writing the copy", Some(estimate));
-        let stop = {
-            let cancel = cancel.clone();
-            move || cancel.is_cancelled()
-        };
-        let written = self.parts.db.backup_into(part.path(), stop);
+        let written = self.parts.repairs.backup_into(part.path(), cancel);
         let path = part.path().to_owned();
         let size_now = || std::fs::metadata(&path).map_or(0, |m| m.len());
         match self.tracked(written, size_now).await {
             Ok(()) => {}
-            Err(DbError::Interrupted) => return Err(Stop::Cancelled),
-            Err(DbError::DiskFull) => {
+            // A full folder is reported even when a cancel raced it; the operator must act.
+            Err(e)
+                if e.downcast_ref::<DbError>()
+                    .is_some_and(|e| matches!(e, DbError::DiskFull)) =>
+            {
                 return Err(Stop::Reason(
                     "The backup folder ran out of space.".to_owned(),
                 ));
             }
+            Err(_) if cancel.is_cancelled() => return Err(Stop::Cancelled),
             Err(e) => return Err(Stop::Reason(format!("Could not write the backup: {e}"))),
         }
         let size = files::blocking(move || {
@@ -647,6 +728,8 @@ impl Backups {
             app_version: Some(crate::update::VERSION.to_owned()),
             schema_version: Some(check.schema_version),
             items: Some(check.items),
+            repair_files: Some(check.repair_files),
+            repair_bytes: Some(check.repair_bytes),
             size_bytes: Some(size),
             sha256: Some(sha256),
             verified_ms: Some(created_ms),
@@ -718,6 +801,8 @@ impl Backups {
             if let (None, Some(check)) = (&recorded, check) {
                 m.schema_version = Some(check.schema_version);
                 m.items = Some(check.items);
+                m.repair_files = Some(check.repair_files);
+                m.repair_bytes = Some(check.repair_bytes);
             }
         })
         .await

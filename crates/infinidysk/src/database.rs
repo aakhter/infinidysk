@@ -19,6 +19,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use infinidysk_db::Db;
 use infinidysk_db::transfer::{self, PgConnection};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -33,6 +34,8 @@ use crate::app::Boot;
 pub const BOOT_FILE: &str = "database.toml";
 pub const DEFAULT_SQLITE: &str = "infinidysk.sqlite";
 pub const PRE_POSTGRES: &str = "infinidysk.sqlite.pre-postgres";
+// Keep the missing-boot-file safeguard after an operator deletes the SQLite copy.
+const RETIRED: &str = "infinidysk.sqlite.pre-postgres.retired";
 
 const HEADER: &str =
     "# Written by infinidysk. INFINIDYSK_DATABASE_URL, when set, overrides this file.\n";
@@ -164,11 +167,11 @@ pub enum Source {
 }
 
 /// `INFINIDYSK_DATABASE_URL`, else the boot file's URL, else the default SQLite file.
-/// Refuses to start empty when a switch left only the renamed SQLite file behind.
+/// Refuses to start empty after a switch, even if the SQLite copy was deleted.
 ///
 /// # Errors
 ///
-/// Only the renamed SQLite file is left.
+/// A switch has no database selection or the config folder cannot be checked.
 pub fn choose(
     env_url: Option<String>,
     file: &BootFile,
@@ -181,12 +184,22 @@ pub fn choose(
         return Ok((url.clone(), Source::BootFile));
     }
     let sqlite = config.join(DEFAULT_SQLITE);
-    if !sqlite.exists() && config.join(PRE_POSTGRES).exists() {
-        bail!(
-            "This install moved to PostgreSQL, but {} is missing. Restore it, \
-             or rename {PRE_POSTGRES} to {DEFAULT_SQLITE} to go back to SQLite.",
-            config.join(BOOT_FILE).display()
-        );
+    if !sqlite.try_exists()? {
+        let path = config.join(BOOT_FILE);
+        if config.join(PRE_POSTGRES).try_exists()? {
+            bail!(
+                "This install moved to PostgreSQL, but {} is missing. Restore it, \
+                 or rename {PRE_POSTGRES} to {DEFAULT_SQLITE} to go back to SQLite.",
+                path.display()
+            );
+        }
+        if config.join(RETIRED).try_exists()? {
+            bail!(
+                "This install moved to PostgreSQL and the SQLite copy was deleted. \
+                 Restore {} before starting infinidysk.",
+                path.display()
+            );
+        }
     }
     Ok((crate::app::sqlite_url(&sqlite), Source::Default))
 }
@@ -329,37 +342,131 @@ fn display(url: &str) -> String {
     transfer::describe(url).unwrap_or_else(|_| "PostgreSQL".to_owned())
 }
 
-/// Replaces `url` and its password in `text`; sqlx messages can contain the URL.
+/// Masks `url` and every form of its password in `text`.
+///
+/// This is the second layer. The db crate already gives a failed PostgreSQL connection a
+/// fixed text without the driver's output, and that layer also covers passwords this one
+/// cannot see (`PGPASSWORD`, `.pgpass`). A password of 8 or more bytes is masked wherever
+/// it appears. A shorter one is masked where it is not part of a longer word, so `abc`
+/// leaves `abcdef` readable. A short password that is also a common word masks that word
+/// too: a harder message is better than a missed password.
 fn redact(text: &str, url: &str) -> String {
-    let mut out = text.replace(url, MASK);
-    if let Some(password) = password(url) {
-        let decoded = percent_encoding::percent_decode_str(password).decode_utf8_lossy();
-        for p in [password, decoded.as_ref()] {
-            if !p.is_empty() {
-                out = out
-                    .replace(&format!(":{p}@"), &format!(":{MASK}@"))
-                    .replace(&format!("={p}"), &format!("={MASK}"));
-                // ponytail: a bare short password is left alone, replacing it would
-                // garble the message; sqlx quotes it only inside the URL.
-                if p.len() >= 8 {
-                    out = out.replace(p, MASK);
-                }
+    let mut needles = secrets(url);
+    needles.push(url.to_owned());
+    needles.retain(|needle| !needle.is_empty());
+    needles.sort_unstable();
+    needles.dedup();
+    // Every match is found in the original text and masked as a union, so overlapping
+    // matches are all covered and a `*` password cannot hit the mask.
+    let mut masked = vec![false; text.len()];
+    for needle in &needles {
+        let anywhere = needle == url || needle.len() >= 8;
+        let mut from = 0;
+        while let Some(found) = text[from..].find(needle.as_str()) {
+            let at = from + found;
+            if anywhere || standalone(text, at, needle) {
+                masked[at..at + needle.len()].fill(true);
             }
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_mask = false;
+    for (at, c) in text.char_indices() {
+        if masked[at] {
+            if !in_mask {
+                out.push_str(MASK);
+            }
+            in_mask = true;
+        } else {
+            out.push(c);
+            in_mask = false;
         }
     }
     out
 }
 
-fn password(url: &str) -> Option<&str> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?']).next()?;
-    let (userinfo, _) = authority.rsplit_once('@')?;
-    userinfo.split_once(':').map(|(_, p)| p)
+/// `needle` at byte `at` of `text` is not part of a longer word: on each side, the
+/// needle's edge or its neighbor is not a word character.
+fn standalone(text: &str, at: usize, needle: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let free = |edge: Option<char>, neighbor: Option<char>| {
+        !(edge.is_some_and(is_word) && neighbor.is_some_and(is_word))
+    };
+    free(needle.chars().next(), text[..at].chars().next_back())
+        && free(
+            needle.chars().next_back(),
+            text[at + needle.len()..].chars().next(),
+        )
 }
 
-/// The whole error chain, redacted.
-fn reason(error: &anyhow::Error, url: &str) -> String {
-    redact(&format!("{error:#}"), url)
+/// Every form a password in `url` can take in text: as written, as the driver's URL
+/// parser reads it, decoded, and encoded the way the driver writes it into a URL.
+fn secrets(url: &str) -> Vec<String> {
+    // The parser drops leading and trailing control characters and spaces, and every tab
+    // and newline.
+    let parsed: String = url
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let mut written: Vec<String> = Vec::new();
+    let mut decoded: Vec<String> = Vec::new();
+    for url in [url, parsed.as_str()] {
+        if let Some(password) = userinfo_password(url) {
+            written.push(password.to_owned());
+            decoded.push(
+                percent_decode_str(password)
+                    .decode_utf8_lossy()
+                    .into_owned(),
+            );
+        }
+        for password in query_passwords(url) {
+            written.push(password.to_owned());
+            // Query values decode `+` as a space; userinfo keeps it literal.
+            let spaced = password.replace('+', " ");
+            decoded.push(percent_decode_str(&spaced).decode_utf8_lossy().into_owned());
+        }
+    }
+    let encoded: Vec<String> = decoded
+        .iter()
+        .map(|password| utf8_percent_encode(password, NON_ALPHANUMERIC).to_string())
+        .collect();
+    written.into_iter().chain(decoded).chain(encoded).collect()
+}
+
+/// The password in `scheme://user:password@host`, as written.
+fn userinfo_password(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    userinfo.split_once(':').map(|(_, password)| password)
+}
+
+/// Every `password=` query value, as written. Names decode as `check_postgres_url`
+/// reads them.
+fn query_passwords(url: &str) -> impl Iterator<Item = &str> {
+    let query = url
+        .split('#')
+        .next()
+        .and_then(|url| url.split_once('?'))
+        .map_or("", |(_, query)| query);
+    query.split('&').filter_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        let name = name.replace('+', " ");
+        (percent_decode_str(&name).decode_utf8_lossy() == "password").then_some(value)
+    })
+}
+
+/// The whole error chain, redacted when `url` is PostgreSQL. A SQLite URL holds no
+/// password, and its path helps explain the error.
+pub(crate) fn reason(error: &anyhow::Error, url: &str) -> String {
+    let text = format!("{error:#}");
+    if is_postgres_url(url) {
+        redact(&text, url)
+    } else {
+        text
+    }
 }
 
 fn needs_full_copy(error: &anyhow::Error) -> bool {
@@ -646,6 +753,11 @@ impl Migrator {
         Ok(())
     }
 
+    /// Whether a move to PostgreSQL is started and not finished or cancelled.
+    pub(crate) fn migrating(&self) -> bool {
+        self.status.borrow().migration.is_some()
+    }
+
     pub fn view(&self) -> DatabaseView {
         let status = self.status.borrow();
         let migration = status.migration.as_ref().map(|(state, _)| MigrationView {
@@ -671,6 +783,7 @@ impl Migrator {
                 .clone()
                 .or_else(|| status.migration.as_ref().map(|(_, target)| target.clone())),
             migration,
+            rollback: None,
         }
     }
 
@@ -681,6 +794,14 @@ impl Migrator {
         } else {
             "sqlite"
         }
+    }
+
+    pub const fn is_postgres(&self) -> bool {
+        self.db.is_postgres()
+    }
+
+    pub const fn is_env_managed(&self) -> bool {
+        matches!(self.source, Source::Env)
     }
 
     /// Shutdown: stops the worker and waits for it.
@@ -943,6 +1064,116 @@ async fn reconcile(
     Ok(was_cutover.then(|| "change capture was interrupted; copying again".to_owned()))
 }
 
+impl Migrator {
+    /// Runs on a blocking thread. A failed or partial rename can leave two
+    /// databases or separate a WAL from its database. Leave those to the operator.
+    fn rollback(&self) -> Option<SqliteRollback> {
+        if self.source == Source::Env || !self.db.is_postgres() {
+            return None;
+        }
+        let blocked = |reason: &str| {
+            Some(SqliteRollback::Blocked {
+                reason: reason.to_owned(),
+            })
+        };
+        let meta = match fs::symlink_metadata(self.config.join(PRE_POSTGRES)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => meta,
+            _ => {
+                return blocked(
+                    "Check the saved SQLite file and its permissions before deleting it.",
+                );
+            }
+        };
+        for name in [DEFAULT_SQLITE, PRE_POSTGRES] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                if name == PRE_POSTGRES && suffix.is_empty() {
+                    continue;
+                }
+                let path = self.config.join(format!("{name}{suffix}"));
+                if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    return blocked(
+                        "Check the SQLite files in the config folder. Another database or a journal may still be present.",
+                    );
+                }
+            }
+        }
+        // The boot file normally holds one URL. Don't try to parse an arbitrary
+        // replacement on a settings read or while confirming deletion.
+        let boot = self.config.join(BOOT_FILE);
+        if !matches!(fs::symlink_metadata(boot), Ok(meta) if meta.is_file() && meta.len() <= 1_000_000)
+            || !matches!(BootFile::load(&self.config), Ok(saved) if saved.migration.is_none()
+                && saved.url.is_some() && saved.url == self.file.blocking_lock().url)
+        {
+            return blocked(
+                "Restore database.toml for the current PostgreSQL database before deleting the SQLite copy.",
+            );
+        }
+        Some(SqliteRollback::Ready {
+            revision: format!(
+                "{}-{}-{}-{}-{}",
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.len()
+            ),
+            size_bytes: meta.len(),
+        })
+    }
+
+    fn delete_rollback(&self, revision: &str) -> Result<(), Fail> {
+        let _control = self.control.blocking_lock();
+        let check = || match self.rollback() {
+            Some(SqliteRollback::Ready {
+                revision: current, ..
+            }) if current == revision => Ok(()),
+            Some(SqliteRollback::Blocked { reason }) => Err(Fail::Conflict(reason)),
+            _ => Err(Fail::Conflict(
+                "The SQLite copy changed or is no longer available. Refresh the page.".to_owned(),
+            )),
+        };
+        check()?;
+        let dir = &self.config;
+        let marker = dir.join(RETIRED);
+        // Make the replacement startup guard durable before unlinking the old one.
+        // A failed sync or unlink can leave a marker beside the copy. Allow a retry.
+        let guard = || -> io::Result<()> {
+            match File::create_new(&marker) {
+                Ok(file) => file.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&marker)?;
+                    if !meta.is_file() || meta.nlink() != 1 || meta.len() != 0 {
+                        return Err(e);
+                    }
+                    File::open(&marker)?.sync_all()?;
+                }
+                Err(e) => return Err(e),
+            }
+            sync_dir(dir)
+        };
+        guard().map_err(|error| {
+            warn!(reason = %error, "could not save the PostgreSQL startup marker");
+            Fail::Failed(
+                "Could not save the PostgreSQL startup marker. The SQLite copy was kept."
+                    .to_owned(),
+            )
+        })?;
+        check()?;
+        fs::remove_file(dir.join(PRE_POSTGRES)).map_err(|error| {
+            warn!(reason = %error, "could not delete the SQLite copy");
+            Fail::Failed(
+                "Could not delete the SQLite copy. Check the config folder permissions.".to_owned(),
+            )
+        })?;
+        sync_dir(dir).map_err(|error| {
+            warn!(reason = %error, "could not sync the config folder after deleting the SQLite copy");
+            Fail::Failed("The SQLite copy was deleted but the change may not survive a restart.".to_owned())
+        })
+    }
+}
+
 /// Renames `infinidysk.sqlite` and its `-wal` / `-shm` files to `…pre-postgres`. Only warns.
 fn retire(dir: &Path) {
     for suffix in ["", "-wal", "-shm"] {
@@ -1192,6 +1423,15 @@ pub struct DatabaseView {
     /// `user@host:port/database` of the PostgreSQL database in use or being copied to.
     target: Option<String>,
     migration: Option<MigrationView>,
+    /// SQLite copy saved by a completed switch to PostgreSQL.
+    rollback: Option<SqliteRollback>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SqliteRollback {
+    Ready { revision: String, size_bytes: u64 },
+    Blocked { reason: String },
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1261,8 +1501,32 @@ pub struct CutoverProgress {
 /// Which database runs, and any move to PostgreSQL.
 #[utoipa::path(get, path = "/api/v1/database", tag = "database",
     responses((status = 200, body = DatabaseView)))]
-pub async fn get_database(State(admin): State<Arc<Admin>>) -> Json<DatabaseView> {
-    Json(admin.database.view())
+pub async fn get_database(State(admin): State<Arc<Admin>>) -> Result<Json<DatabaseView>, Fail> {
+    let mut view = admin.database.view();
+    if admin.database.db.is_postgres() && !view.env_managed {
+        let database = Arc::clone(&admin.database);
+        view.rollback = tokio::task::spawn_blocking(move || database.rollback())
+            .await
+            .map_err(|_| Fail::Internal)?;
+    }
+    Ok(Json(view))
+}
+
+/// Deletes the saved SQLite copy only if it still matches the operator's selection.
+#[utoipa::path(delete, path = "/api/v1/database/rollback/{revision}", tag = "database",
+    params(("revision" = String, Path)),
+    responses((status = 204, description = "Deleted"), (status = 409, body = ApiError),
+        (status = 500, body = ApiError)))]
+pub async fn delete_rollback(
+    State(admin): State<Arc<Admin>>,
+    axum::extract::Path(revision): axum::extract::Path<String>,
+) -> Result<StatusCode, Fail> {
+    let database = Arc::clone(&admin.database);
+    tokio::task::spawn_blocking(move || database.delete_rollback(&revision))
+        .await
+        .map_err(|_| Fail::Internal)??;
+    admin.repairs.wake_cleanup();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Connects to a PostgreSQL database and says whether infinidysk can move to it. Read-only.
@@ -1354,11 +1618,261 @@ pub async fn get_cutover_none() -> impl IntoResponse {
     )
 }
 
+/// `url` with only its database path set to `name`. Drops `dbname` and `database` query
+/// overrides (including percent-encoded keys) and preserves all remaining query options,
+/// including values containing `/`.
+#[cfg(test)]
+pub(crate) fn test_postgres_url(url: &str, name: &str) -> String {
+    let mut parsed =
+        reqwest::Url::parse(url).expect("INFINIDYSK_TEST_POSTGRES_URL must be a valid URL");
+    assert!(
+        matches!(parsed.scheme(), "postgres" | "postgresql"),
+        "INFINIDYSK_TEST_POSTGRES_URL must use postgres:// or postgresql://"
+    );
+    parsed.set_path(&format!("/{name}"));
+    if let Some(query) = parsed.query() {
+        let kept = query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .filter(|pair| {
+                let raw = pair.split_once('=').map_or(*pair, |(k, _)| k);
+                let unspaced = raw.replace('+', " ");
+                let key = percent_decode_str(&unspaced).decode_utf8_lossy();
+                key != "dbname" && key != "database"
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        parsed.set_query((!kept.is_empty()).then_some(kept.as_str()));
+    }
+    parsed.into()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
+    use infinidysk_testkit::{FakePostgres, Login};
+
     use super::*;
+
+    /// Short, and in none of the fixed texts.
+    const SHORT: &str = "qz7";
+
+    #[test]
+    fn redact_masks_a_long_password_everywhere() {
+        let url = "postgres://user:longsecret12@host/db";
+        assert_eq!(
+            redact("x longsecret12 and xlongsecret12y", url),
+            format!("x {MASK} and x{MASK}y")
+        );
+    }
+
+    #[test]
+    fn redact_masks_a_short_password_only_as_a_token() {
+        let url = "postgres://user:abc@host/db";
+        assert_eq!(
+            redact(r#"u:abc@h password=abc "abc" for abc, abcdef xabc"#, url),
+            format!(r#"u:{MASK}@h password={MASK} "{MASK}" for {MASK}, abcdef xabc"#)
+        );
+    }
+
+    #[test]
+    fn redact_masks_a_one_character_password() {
+        let url = "postgres://user:a@host/db";
+        assert_eq!(
+            redact("user a failed on database", url),
+            format!("user {MASK} failed on database")
+        );
+    }
+
+    #[test]
+    fn redact_masks_url_encoded_forms() {
+        let url = "postgres://user:p%40ss@host/db";
+        assert_eq!(redact("p%40ss or p@ss", url), format!("{MASK} or {MASK}"));
+        // In userinfo `+` is a literal plus; the driver writes it as `%2B`.
+        let url = "postgres://user:a+b@host/db";
+        assert_eq!(
+            redact("a+b, a%2Bb, a b", url),
+            format!("{MASK}, {MASK}, a b")
+        );
+    }
+
+    #[test]
+    fn redact_masks_a_query_string_password() {
+        // In a query value `+` is a space.
+        let url = "postgres://user@host/db?sslmode=require&password=a+b";
+        assert_eq!(
+            redact(&format!("a b, a+b, a%20b, {url}"), url),
+            format!("{MASK}, {MASK}, {MASK}, {MASK}")
+        );
+        let url = "postgres://user@host/db?password=s%2Bc";
+        assert_eq!(redact("s+c and s%2Bc", url), format!("{MASK} and {MASK}"));
+    }
+
+    #[test]
+    fn redact_masks_a_symbol_only_password() {
+        let url = "postgres://user:%21%40%23@host/db";
+        assert_eq!(
+            redact("!@# x!@#y %21%40%23", url),
+            format!("{MASK} x{MASK}y {MASK}")
+        );
+    }
+
+    #[test]
+    fn redact_masks_a_digits_only_password() {
+        let url = "postgres://user:1234@host/db";
+        assert_eq!(
+            redact("port 1234, rows 12345", url),
+            format!("port {MASK}, rows 12345")
+        );
+    }
+
+    #[test]
+    fn redact_does_not_mask_its_own_mask() {
+        let url = "postgres://user:%2A@host/db";
+        assert_eq!(redact("a * b", url), format!("a {MASK} b"));
+    }
+
+    #[test]
+    fn redact_masks_a_long_multibyte_password_everywhere() {
+        // Four characters, eight bytes.
+        let url = "postgres://user:%C3%A9%C3%B1%C3%B8%C3%BC@host/db";
+        assert_eq!(
+            redact("x\u{e9}\u{f1}\u{f8}\u{fc}y", url),
+            format!("x{MASK}y")
+        );
+    }
+
+    #[test]
+    fn redact_masks_overlapping_passwords_whole() {
+        let url = "postgres://user:Prefix-x@host/db?password=xTail987";
+        assert_eq!(
+            redact("got Prefix-xTail987 back", url),
+            format!("got {MASK} back")
+        );
+    }
+
+    #[test]
+    fn redact_reads_the_url_as_the_driver_parses_it() {
+        // The driver trims the trailing space; an explicit `%20` stays in the password.
+        let url = "postgres://user@host/db?password=sample987 ";
+        assert_eq!(
+            redact(r#"got "sample987""#, url),
+            format!(r#"got "{MASK}""#)
+        );
+        let url = "postgres://user@host/db?password=sample%20";
+        assert_eq!(
+            redact("got sample  and sample", url),
+            format!("got {MASK} and sample")
+        );
+    }
+
+    #[test]
+    fn redact_masks_the_whole_url() {
+        let url = "postgres://user:abc@host/db";
+        assert_eq!(
+            redact(&format!("connecting to {url} failed"), url),
+            format!("connecting to {MASK} failed")
+        );
+    }
+
+    #[test]
+    fn reason_keeps_a_sqlite_path() {
+        let url = "sqlite:/data/infinidysk.sqlite";
+        let error = anyhow::anyhow!("cannot open {url}");
+        assert_eq!(reason(&error, url), format!("cannot open {url}"));
+    }
+
+    /// The fake server's URL, pinned against `PGSSLMODE` and `PGHOSTADDR`.
+    fn loopback(server: &FakePostgres) -> String {
+        format!(
+            "postgres://user:{SHORT}@{}/db?sslmode=disable&hostaddr=127.0.0.1",
+            server.addr()
+        )
+    }
+
+    async fn rejecting() -> FakePostgres {
+        FakePostgres::start(Login::Reject {
+            code: "28P01".to_owned(),
+            message: format!("password {SHORT} is wrong"),
+        })
+        .await
+        .expect("bind loopback")
+    }
+
+    #[tokio::test]
+    async fn database_check_reply_hides_a_short_password() {
+        let server = rejecting().await;
+        let url = loopback(&server);
+        let Json(check) = post_database_check(Json(DatabaseUrl { url }))
+            .await
+            .unwrap_or_else(|_| panic!("a check reply"));
+        let error = check.error.expect("an error");
+        assert!(
+            error.contains("rejected the user name or password"),
+            "{error}"
+        );
+        assert!(!error.contains(SHORT), "{error}");
+    }
+
+    #[tokio::test]
+    async fn worker_error_hides_a_short_password() {
+        let server = rejecting().await;
+        let dir = Dir::new();
+        let target = loopback(&server);
+        let (_db, migrator) =
+            setup(&dir.0, in_state(&target, MigrationState::Copying), short()).await;
+        migrator.resume().await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            if let Some(error) = migrator.view().migration.and_then(|m| m.error) {
+                break error;
+            }
+            assert!(Instant::now() < deadline, "no error reported");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        migrator.stop().await;
+        assert!(
+            error.contains("rejected the user name or password"),
+            "{error}"
+        );
+        assert!(!error.contains(SHORT), "{error}");
+    }
+
+    #[tokio::test]
+    async fn failed_cutover_hides_a_short_password() {
+        let server = rejecting().await;
+        let dir = Dir::new();
+        let db = sqlite(&dir.0).await;
+        db.start_capture().await.expect("capture");
+        let target = loopback(&server);
+        request(&db, &dir.0, &target, MigrationState::Cutover).await;
+        let booted = cut(db, &boot(&dir.0), &dir.0, short()).await.expect("boot");
+        assert!(!booted.db.is_postgres());
+        let error = booted.error.expect("error");
+        booted.db.close().await;
+        assert!(
+            error.contains("rejected the user name or password"),
+            "{error}"
+        );
+        assert!(!error.contains(SHORT), "{error}");
+    }
+
+    #[tokio::test]
+    async fn start_reply_hides_a_short_password() {
+        let server = rejecting().await;
+        let dir = Dir::new();
+        let (_db, migrator) = setup(&dir.0, BootFile::default(), short()).await;
+        let url = loopback(&server);
+        let Err(Fail::Bad(error)) = migrator.start(url).await else {
+            panic!("expected a bad request");
+        };
+        assert!(
+            error.contains("rejected the user name or password"),
+            "{error}"
+        );
+        assert!(!error.contains(SHORT), "{error}");
+    }
 
     struct Dir(PathBuf);
 
@@ -1535,6 +2049,7 @@ mod tests {
             home: dir.to_path_buf(),
             config_dir: dir.join("csharp"),
             ffprobe: "ffprobe".to_owned(),
+            api_docs: false,
         }
     }
 
@@ -1726,6 +2241,7 @@ mod tests {
                 return None;
             };
             let name = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
+            let url = test_postgres_url(&admin_url, &name);
             let admin = sqlx::PgPool::connect(&admin_url)
                 .await
                 .expect("connect admin");
@@ -1733,9 +2249,15 @@ mod tests {
                 .execute(&admin)
                 .await
                 .expect("create");
-            let (base, _) = admin_url.rsplit_once('/').expect("url has a database path");
-            let url = format!("{base}/{name}");
-            Some(Self { admin, name, url })
+            let pg = Self { admin, name, url };
+            let mut conn = pg.plain().await;
+            let current: String = sqlx::query_scalar("SELECT current_database()")
+                .fetch_one(&mut conn)
+                .await
+                .expect("current_database");
+            assert_eq!(current, pg.name);
+            sqlx::Connection::close(conn).await.expect("close");
+            Some(pg)
         }
 
         async fn conn(&self) -> PgConnection {
@@ -2150,6 +2672,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_only_the_confirmed_sqlite_copy_and_keep_the_startup_guard() {
+        let Some(pg) = Pg::create().await else {
+            return;
+        };
+        let dir = Dir::new();
+        let mut boot = boot(&dir.0);
+        let db = sqlite(&dir.0).await;
+        copy_to(&db, &pg).await;
+        request(&db, &dir.0, &pg.url, MigrationState::Cutover).await;
+        let switched = cut(db, &boot, &dir.0, short()).await.expect("switch");
+        let migrator = Migrator::new(
+            switched.db.clone(),
+            &boot,
+            &dir.0,
+            switched.file.clone(),
+            short(),
+            None,
+        );
+        boot.database_source = Source::Env;
+        let env = Migrator::new(
+            switched.db.clone(),
+            &boot,
+            &dir.0,
+            switched.file.clone(),
+            short(),
+            None,
+        );
+        tokio::task::spawn_blocking(move || {
+            let dir = &migrator.config;
+            let Some(SqliteRollback::Ready {
+                revision,
+                size_bytes,
+            }) = migrator.rollback()
+            else {
+                panic!("expected a saved SQLite copy");
+            };
+            assert!(size_bytes > 0);
+            let refused = |m: &Migrator, revision| {
+                assert!(matches!(
+                    m.delete_rollback(revision),
+                    Err(Fail::Conflict(_))
+                ));
+                assert!(renamed(dir));
+            };
+            refused(&env, &revision);
+            refused(&migrator, "old-copy");
+            let wal = dir.join(format!("{PRE_POSTGRES}-wal"));
+            fs::write(&wal, b"").expect("wal");
+            refused(&migrator, &revision);
+            fs::remove_file(wal).expect("remove wal");
+            let boot_file = dir.join(BOOT_FILE);
+            fs::remove_file(&boot_file).expect("remove settings");
+            refused(&migrator, &revision);
+            switched.file.save(dir, owner()).expect("restore settings");
+            let undo = crate::backup::boot::Paths {
+                live: dir.join(DEFAULT_SQLITE),
+            }
+            .undo();
+            fs::write(&undo, b"undo").expect("undo");
+            fail_next_dir_sync();
+            assert!(matches!(
+                migrator.delete_rollback(&revision),
+                Err(Fail::Failed(_))
+            ));
+            assert!(renamed(dir));
+            assert!(migrator.delete_rollback(&revision).is_ok());
+            assert!(!renamed(dir));
+            assert_eq!(fs::read(undo).expect("undo"), b"undo");
+            assert_eq!(select(None, dir).expect("restart").2, Source::BootFile);
+            fs::remove_file(boot_file).expect("lose settings");
+            let Err(error) = select(None, dir) else {
+                panic!("started empty")
+            };
+            assert!(error.to_string().contains(BOOT_FILE));
+            assert!(!error.to_string().contains("rename"));
+            fs::write(dir.join(DEFAULT_SQLITE), b"restored").expect("restore SQLite");
+            assert_eq!(select(None, dir).expect("restored").2, Source::Default);
+        })
+        .await
+        .expect("check rollback");
+        switched.db.close().await;
+        pg.drop().await;
+    }
+
+    #[tokio::test]
     async fn switch_stops_when_selection_is_not_durable() {
         let Some(pg) = Pg::create().await else {
             return;
@@ -2310,5 +2917,73 @@ mod tests {
         );
         booted.db.close().await;
         pg.drop().await;
+    }
+
+    #[test]
+    fn test_postgres_url_replaces_only_database_and_preserves_options() {
+        use std::str::FromStr as _;
+
+        use sqlx::postgres::{PgConnectOptions, PgSslMode};
+
+        // Slash inside query value (sslrootcert) must not be split on.
+        let with_cert = test_postgres_url(
+            "postgres://u:p@h:5432/postgres?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem",
+            "tmp_db",
+        );
+        assert_eq!(
+            with_cert,
+            "postgres://u:p@h:5432/tmp_db?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem"
+        );
+        let opts = PgConnectOptions::from_str(&with_cert).expect("sqlx parses cert URL");
+        assert_eq!(opts.get_database(), Some("tmp_db"));
+        assert!(matches!(opts.get_ssl_mode(), PgSslMode::VerifyFull));
+
+        // Slash inside application_name and postgresql:// scheme.
+        let with_app = test_postgres_url(
+            "postgresql://u:p%3A1@[::1]:5433/postgres?sslmode=require&application_name=upgrade/test",
+            "tmp_db",
+        );
+        assert_eq!(
+            with_app,
+            "postgresql://u:p%3A1@[::1]:5433/tmp_db?sslmode=require&application_name=upgrade/test"
+        );
+        let opts = PgConnectOptions::from_str(&with_app).expect("sqlx parses IPv6 URL");
+        assert_eq!(opts.get_database(), Some("tmp_db"));
+        assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require));
+        assert_eq!(opts.get_application_name(), Some("upgrade/test"));
+        assert_eq!(opts.get_port(), 5433);
+
+        // Missing path, missing path with query, and trailing slash.
+        assert_eq!(
+            test_postgres_url("postgres://u:p@h:5432", "tmp_db"),
+            "postgres://u:p@h:5432/tmp_db"
+        );
+        assert_eq!(
+            test_postgres_url("postgres://u:p@h:5432?sslmode=disable", "tmp_db"),
+            "postgres://u:p@h:5432/tmp_db?sslmode=disable"
+        );
+        assert_eq!(
+            test_postgres_url("postgres://u@h/", "tmp_db"),
+            "postgres://u@h/tmp_db"
+        );
+
+        // dbname, database, and percent-encoded aliases are stripped while keeping other options.
+        let stripped = test_postgres_url(
+            "postgres://u@h/postgres?dbname=postgres&application_name=upgrade/test&d%61tabase=old",
+            "tmp_db",
+        );
+        assert_eq!(
+            stripped,
+            "postgres://u@h/tmp_db?application_name=upgrade/test"
+        );
+        let opts = PgConnectOptions::from_str(&stripped).expect("sqlx parses stripped URL");
+        assert_eq!(opts.get_database(), Some("tmp_db"));
+        assert_eq!(opts.get_application_name(), Some("upgrade/test"));
+
+        // Removing the only query override leaves no dangling '?'.
+        assert_eq!(
+            test_postgres_url("postgres://u@h/postgres?dbname=postgres", "tmp_db"),
+            "postgres://u@h/tmp_db"
+        );
     }
 }

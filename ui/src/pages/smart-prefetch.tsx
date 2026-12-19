@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { Link, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { PageHeader } from "../ui";
@@ -11,16 +12,16 @@ export function SmartPrefetch() {
   return (
     <>
       <PageHeader
-        title="Smart Prefetch"
-        description="Warming activity, Plex predictions and the policies that fill your native cache."
+        title={i18n.t("smart_prefetch.smart_prefetch")}
+        description={i18n.t("smart_prefetch.warming_activity_plex_predictions_and_the_policies")}
       >
         <Button variant="outline" asChild>
-          <Link to="/native-cache">Native Cache</Link>
+          <Link to="/native-cache">{i18n.t("smart_prefetch.native_cache")}</Link>
         </Button>
       </PageHeader>
       <nav
         className="mb-6 flex flex-wrap gap-2"
-        aria-label="Smart Prefetch views"
+        aria-label={i18n.t("smart_prefetch.smart_prefetch_views")}
       >
         {(
           [

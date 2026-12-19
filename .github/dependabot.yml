@@ -7,7 +7,7 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 7
+      default-days: 2
     commit-message:
       prefix: fix(deps)
     groups:
@@ -15,13 +15,32 @@ updates:
         update-types: [minor, patch]
     open-pull-requests-limit: 10
 
+  - package-ecosystem: cargo
+    directory: /fuzz
+    labels: [dependencies, v2]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 2
+    commit-message:
+      prefix: chore(deps)
+    # Only bump fuzz-only direct deps; path deps reach the root workspace Cargo.toml,
+    # whose lockfile is maintained by the directory: / entry above.
+    allow:
+      - dependency-name: "arbitrary"
+      - dependency-name: "libfuzzer-sys"
+    groups:
+      cargo-fuzz-minor-patch:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+
   - package-ecosystem: npm
     directory: /ui
     labels: [dependencies, javascript, v2]
     schedule:
       interval: monthly
     cooldown:
-      default-days: 7
+      default-days: 2
     commit-message:
       prefix: fix(deps)
     groups:
@@ -35,7 +54,7 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 7
+      default-days: 2
     commit-message:
       prefix: build(docker)
     groups:
@@ -48,17 +67,9 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 7
+      default-days: 2
     commit-message:
       prefix: build(deps)
-
-  - package-ecosystem: gitsubmodule
-    directory: /
-    labels: [dependencies, v2]
-    schedule:
-      interval: monthly
-    commit-message:
-      prefix: fix(yenc)
 
   - package-ecosystem: github-actions
     directory: /
@@ -66,7 +77,7 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 7
+      default-days: 2
     commit-message:
       prefix: chore(deps)
     groups:
@@ -75,6 +86,7 @@ updates:
     open-pull-requests-limit: 10
 
   # 1.x on the v1 branch. Dependabot only reads this file from the default branch.
+  # v1 is maintenance-only: patch updates, no minor or major bumps.
   - package-ecosystem: nuget
     directory: /
     target-branch: v1
@@ -82,15 +94,17 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 7
+      default-days: 2
     commit-message:
       prefix: "fix(deps)"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
-      nuget-minor-and-patch:
+      nuget-patch:
         patterns:
           - "*"
         update-types:
-          - minor
           - patch
     open-pull-requests-limit: 10
 
@@ -101,9 +115,12 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 7
+      default-days: 2
     commit-message:
       prefix: "fix(deps)"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       github-actions:
         patterns:
@@ -117,24 +134,25 @@ updates:
     schedule:
       interval: monthly
     cooldown:
-      default-days: 7
+      default-days: 2
     commit-message:
       prefix: "fix(deps)"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       react-router:
         patterns:
           - "react-router"
           - "@react-router/*"
         update-types:
-          - minor
           - patch
-      npm-minor-and-patch:
+      npm-patch:
         patterns:
           - "*"
         exclude-patterns:
           - "react-router"
           - "@react-router/*"
         update-types:
-          - minor
           - patch
     open-pull-requests-limit: 10

@@ -1,6 +1,6 @@
 //! Source-bound PAR2 attempt journal. Publishing intent survives interruption;
 //! only revision-checked transitions can acknowledge progress or a recovery result.
-use super::{Db, Error, Pool};
+use super::{Db, Error, Pool, on};
 use infinidysk_core::ItemId;
 use uuid::Uuid;
 const MAX_PENDING: i64 = 128;

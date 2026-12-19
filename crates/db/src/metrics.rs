@@ -7,7 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use infinidysk_core::ItemId;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqliteOpenHandles, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous,
+};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -21,6 +24,14 @@ const KEEP_HOURS_MS: i64 = 400 * DAY_MS;
 const KEEP_SESSIONS_MS: i64 = 90 * DAY_MS;
 // Outages draw beside the hour rows in every window, so they last as long.
 const KEEP_EVENTS_MS: i64 = KEEP_HOURS_MS;
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/metrics");
+
+/// Highest metrics store migration this build applies.
+#[must_use]
+pub fn latest_metrics_schema() -> i64 {
+    MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0)
+}
 
 const UPSERT_COUNTER: &str = "INSERT INTO counters (grain, ts, key, value) VALUES ($1, $2, $3, $4) \
     ON CONFLICT (grain, ts, key) DO UPDATE SET value = CASE WHEN excluded.key LIKE 'peak.%' \
@@ -100,6 +111,15 @@ pub struct Usage {
     pub open_ms: u64,
 }
 
+/// Consistent snapshot of provider lifetime bytes, future hourly bytes, and hourly usage
+/// read in one SQLite transaction for SAB `mode=server_stats`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderUsageSnapshot {
+    pub lifetime_bytes: Vec<(String, u64)>,
+    pub future_bytes: Vec<(String, u64)>,
+    pub hourly: Vec<(i64, String, u64)>,
+}
+
 /// A provider's circuit breaker opening.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct BreakerEvent {
@@ -114,6 +134,8 @@ pub struct BreakerEvent {
 
 pub struct Metrics {
     pool: SqlitePool,
+    /// See [`Metrics::close`].
+    handles: SqliteOpenHandles,
     recreated: bool,
     /// Writes share it; [`Metrics::compact`] holds it alone.
     writes: RwLock<()>,
@@ -125,9 +147,10 @@ impl Metrics {
     /// this build cannot migrate is left alone and returned as an error.
     pub async fn open(path: &Path) -> Result<Self, Error> {
         match connect(path).await {
-            Ok(pool) => {
+            Ok((pool, handles)) => {
                 return Ok(Self {
                     pool,
+                    handles,
                     recreated: false,
                     writes: RwLock::default(),
                 });
@@ -152,8 +175,10 @@ impl Metrics {
                 _ => {}
             }
         }
+        let (pool, handles) = connect(path).await?;
         Ok(Self {
-            pool: connect(path).await?,
+            pool,
+            handles,
             recreated: true,
             writes: RwLock::default(),
         })
@@ -164,8 +189,9 @@ impl Metrics {
         self.recreated
     }
 
+    /// Returns once no connection holds the files open.
     pub async fn close(&self) {
-        self.pool.close().await;
+        crate::close_sqlite(&self.pool, &self.handles).await;
     }
 
     /// See [`crate::Db::optimize`].
@@ -334,6 +360,61 @@ impl Metrics {
             .collect())
     }
 
+    /// Provider lifetime bytes, future hourly bytes (`ts > up_to_ms`), and hourly byte +
+    /// non-cancelled attempt counters (`ts <= up_to_ms`), read in one consistent transaction.
+    pub async fn provider_usage_snapshot(
+        &self,
+        up_to_ms: i64,
+    ) -> Result<ProviderUsageSnapshot, Error> {
+        let mut tx = self.pool.begin().await?;
+        let lifetime: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT key, value FROM lifetime \
+             WHERE key >= 'p.' AND key < 'p/' AND key LIKE '%.bytes'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let future: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT key, SUM(value) FROM counters \
+             WHERE grain = $1 AND ts > $2 \
+               AND key >= 'p.' AND key < 'p/' AND key LIKE '%.bytes' \
+             GROUP BY key",
+        )
+        .bind(Grain::Hour as i64)
+        .bind(up_to_ms)
+        .fetch_all(&mut *tx)
+        .await?;
+        let hourly: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT ts, key, value FROM counters \
+             WHERE grain = $1 AND ts <= $2 \
+               AND key >= 'p.' AND key < 'p/' \
+               AND key NOT LIKE '%.lat.%' \
+               AND key NOT LIKE '%.failed' \
+               AND key NOT LIKE '%.cancelled' \
+               AND key NOT LIKE '%.active_ms' \
+               AND key NOT LIKE '%.trips' \
+               AND key NOT LIKE '%.connect_failures'",
+        )
+        .bind(Grain::Hour as i64)
+        .bind(up_to_ms)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ProviderUsageSnapshot {
+            lifetime_bytes: lifetime
+                .into_iter()
+                .map(|(key, value)| (key, value.cast_unsigned()))
+                .collect(),
+            future_bytes: future
+                .into_iter()
+                .map(|(key, value)| (key, value.cast_unsigned()))
+                .collect(),
+            hourly: hourly
+                .into_iter()
+                .map(|(ts, key, value)| (ts, key, value.cast_unsigned()))
+                .collect(),
+        })
+    }
+
     /// The newest finished reads.
     pub async fn sessions(&self, limit: u32) -> Result<Vec<SessionRecord>, Error> {
         let rows: Vec<SessionRow> = sqlx::query_as(
@@ -479,14 +560,14 @@ pub struct Records {
     pub first_hour: Option<i64>,
 }
 
-async fn connect(path: &Path) -> Result<SqlitePool, Error> {
+async fn connect(path: &Path) -> Result<(SqlitePool, SqliteOpenHandles), Error> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(BUSY_TIMEOUT);
-    let pool = SqlitePool::connect_with(options).await?;
+    let (pool, handles) = crate::sqlite_pool(SqlitePoolOptions::new(), options).await?;
     let ready = async {
         let check: (String,) = sqlx::query_as("PRAGMA quick_check")
             .fetch_one(&pool)
@@ -494,16 +575,16 @@ async fn connect(path: &Path) -> Result<SqlitePool, Error> {
         if check.0 != "ok" {
             return Err(Error::Corrupt("metrics store failed its integrity check"));
         }
-        sqlx::migrate!("./migrations/metrics").run(&pool).await?;
+        MIGRATOR.run(&pool).await?;
         Ok(())
     }
     .await;
     // Closed before the caller moves the files.
     if let Err(error) = ready {
-        pool.close().await;
+        crate::close_sqlite(&pool, &handles).await;
         return Err(error);
     }
-    Ok(pool)
+    Ok((pool, handles))
 }
 
 /// Whether `error` means the file is corrupt, rather than unreachable or written by a
@@ -554,6 +635,90 @@ mod tests {
             [
                 "SEARCH breaker_events USING INDEX breaker_events_end (<expr>>?)",
                 "USE TEMP B-TREE FOR ORDER BY"
+            ]
+        );
+
+        metrics.close().await;
+        for file in files(&path) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_usage_queries_filter_to_provider_bytes_and_non_cancelled_attempts() {
+        let path =
+            std::env::temp_dir().join(format!("infinidysk-metrics-{}.sqlite", Uuid::new_v4()));
+        let metrics = Metrics::open(&path).await.expect("open");
+
+        let hour1 = 1_700_000_000_000_i64 - (1_700_000_000_000_i64 % HOUR_MS);
+        let future_hour = hour1 + 2 * HOUR_MS;
+        let p = "01950000-0000-7000-8000-000000000001";
+
+        metrics
+            .write(
+                hour1,
+                &[
+                    (format!("p.{p}.stream.bytes"), 1024),
+                    (format!("p.{p}.queue.bytes"), 512),
+                    (format!("p.{p}.stream.retrieved"), 10),
+                    (format!("p.{p}.stream.not_found"), 2),
+                    (format!("p.{p}.health.timeout"), 1),
+                    (format!("p.{p}.stream.cancelled"), 9),
+                    (format!("p.{p}.stream.failed"), 3),
+                    (format!("p.{p}.stream.lat.5"), 7),
+                    (format!("p.{p}.active_ms"), 400),
+                    (format!("p.{p}.trips"), 1),
+                    (format!("p.{p}.connect_failures"), 2),
+                    ("served.fuse".to_owned(), 9999),
+                    (
+                        "peak.p.01950000-0000-7000-8000-000000000001.bps".to_owned(),
+                        5000,
+                    ),
+                    ("queue.bytes".to_owned(), 2048),
+                ],
+                &[],
+                &[],
+            )
+            .await
+            .expect("write hour1");
+
+        // Future hour should be excluded by up_to_ms, while lifetime still includes it.
+        metrics
+            .write(
+                future_hour,
+                &[(format!("p.{p}.stream.bytes"), 256)],
+                &[],
+                &[],
+            )
+            .await
+            .expect("write future");
+
+        let mut snapshot = metrics
+            .provider_usage_snapshot(hour1 + MINUTE_MS)
+            .await
+            .expect("snapshot");
+        snapshot.lifetime_bytes.sort();
+        snapshot.future_bytes.sort();
+        snapshot.hourly.sort();
+        assert_eq!(
+            snapshot.lifetime_bytes,
+            vec![
+                (format!("p.{p}.queue.bytes"), 512),
+                (format!("p.{p}.stream.bytes"), 1280),
+            ]
+        );
+        assert_eq!(
+            snapshot.future_bytes,
+            vec![(format!("p.{p}.stream.bytes"), 256)]
+        );
+        assert_eq!(
+            snapshot.hourly,
+            vec![
+                (hour1, format!("p.{p}.health.timeout"), 1),
+                (hour1, format!("p.{p}.queue.bytes"), 512),
+                (hour1, format!("p.{p}.stream.bytes"), 1024),
+                (hour1, format!("p.{p}.stream.not_found"), 2),
+                (hour1, format!("p.{p}.stream.retrieved"), 10),
             ]
         );
 

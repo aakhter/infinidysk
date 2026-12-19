@@ -247,7 +247,7 @@ impl Failure {
             Error::Password(_) => FailureKind::Password,
             Error::Unsupported(_) => FailureKind::Unsupported,
             Error::Limit(_) => FailureKind::Limit,
-            Error::Failed(_) => FailureKind::Other,
+            Error::Failed(_) | Error::Unrepairable(_) => FailureKind::Other,
         };
         Self {
             kind,
@@ -472,7 +472,7 @@ impl Job {
 pub enum Level {
     /// What an import would publish from it, or why the import would stop.
     Report(Inspection),
-    /// An NZB file in place of a release, as posted (plain or gzip); an import follows it.
+    /// An NZB file in place of a release, as posted (plain, gzip or bzip2); an import follows it.
     Nzb(Vec<u8>),
 }
 
@@ -533,14 +533,14 @@ impl Inspector {
         let started = Instant::now();
         let limits = self.run.limits;
         let (progress, run) = (Arc::clone(&self.progress), Arc::clone(&self.run));
-        let job = &super::job(client, rules, password, progress, Some(run));
+        let job = &super::job(client, rules, password, progress, Some(run), None, false);
         let mut timings = Timings::default();
         self.files_read = self.files_read.saturating_add(nzb.files.len());
         let (planned, step) = if self.files_read > limits.files {
             (Err(job.over(TOO_MANY_FILES)), Step::Starting)
         } else {
             let planning = async {
-                let outputs = plan(
+                let (outputs, _) = plan(
                     job,
                     nzb,
                     rules.check_percent,
@@ -720,9 +720,11 @@ mod tests {
                 date: None,
                 segments: posted
                     .iter()
-                    .map(|a| Segment {
+                    .enumerate()
+                    .map(|(index, a)| Segment {
                         id: a.message_id.clone(),
                         bytes: 1000,
+                        number: i64::try_from(index + 1).unwrap(),
                     })
                     .collect(),
                 gap: false,
@@ -839,9 +841,11 @@ mod tests {
                 date: None,
                 segments: posted
                     .iter()
-                    .map(|article| Segment {
+                    .enumerate()
+                    .map(|(index, article)| Segment {
                         id: article.message_id.clone(),
                         bytes: u32::try_from(xml.len()).unwrap(),
+                        number: i64::try_from(index + 1).unwrap(),
                     })
                     .collect(),
                 gap: false,
@@ -903,6 +907,8 @@ mod tests {
             None,
             Arc::clone(&inspector.progress),
             Some(Arc::clone(&inspector.run)),
+            None,
+            false,
         );
         let output = Output {
             path: vec!["Readable Name.txt".to_owned()],
@@ -957,5 +963,83 @@ mod tests {
             report.missing_first_segments.is_empty(),
             "an outage is not a miss"
         );
+    }
+
+    /// An inspection reads a header past what the job kept of a cut article; a repair of
+    /// that article is what it reads, never the provider's copy.
+    #[tokio::test]
+    async fn a_cut_article_with_a_repair_is_read_through_the_repair() {
+        use bytes::Bytes;
+        use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, Segment, Segments};
+        use infinidysk_nntp::{Body, RepairKey};
+
+        use super::super::{CONCURRENCY, HEAD, Held, Volume};
+
+        const LEN: u32 = 40_000;
+        let repaired: Bytes = (0..LEN).map(|i| u8::try_from(i % 7).unwrap()).collect();
+        let posted: Bytes = (0..LEN).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        // No provider: reaching one is an error.
+        let client = Arc::new(Client::new([]));
+        let copy = repaired.clone();
+        client.set_repairs(Box::new(move |key| {
+            let RepairKey::Article("cut@loopback") = key else {
+                return None;
+            };
+            let data = copy.clone();
+            Some(Box::pin(async move {
+                Ok(Some(Body {
+                    announced: data.len() as u64,
+                    file_size: data.len() as u64,
+                    data,
+                    offset: 0,
+                    part: None,
+                    total: None,
+                }))
+            }))
+        }));
+        let job = Arc::new(Job {
+            lane: super::super::Lane::default(),
+            client,
+            source: None,
+            repair: false,
+            inspection: Some(Arc::clone(&Inspector::default().run)),
+            requests: tokio::sync::Semaphore::new(CONCURRENCY),
+            progress: Arc::new(Progress::default()),
+            blocklist: vec![],
+            bodies: Mutex::default(),
+            password: None,
+            keys: Mutex::default(),
+            waits: Mutex::default(),
+        });
+        job.bodies().entries.insert(
+            "cut@loopback".into(),
+            Held::cut(0, posted, HEAD, LEN as usize),
+        );
+        let meta = FileMeta::Multipart(MultipartFile {
+            parts: vec![FilePart {
+                segments: Segments {
+                    items: vec![Segment {
+                        id: "cut@loopback".into(),
+                        size: LEN,
+                        fallbacks: vec![],
+                    }],
+                    sizes_trusted: true,
+                    ..Segments::default()
+                },
+                offset: 0,
+                data: ByteRange {
+                    start: 0,
+                    end: u64::from(LEN),
+                },
+                split_after: false,
+                proof: None,
+            }],
+            crypt: None,
+        });
+        let read = Volume::of("v.part02.rar".into(), &meta)
+            .read(&job, 20_000, 10)
+            .await
+            .unwrap();
+        assert_eq!(read, &repaired[20_000..20_010]);
     }
 }

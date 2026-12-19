@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, body } from "../api/client";
@@ -104,17 +105,14 @@ export function CacheEvictions({
   const error = source === "original" ? legacy.error : current.error,
     pending = source === "original" ? legacy.isPending : current.isPending;
   return (
-    <section className="space-y-4" aria-label="Eviction history">
+    <section className="space-y-4" aria-label={i18n.t("cache_evictions.eviction_history")}>
       <div>
-        <h2 className="text-lg font-medium">Eviction history</h2>
-        <p className="mt-1 text-xs text-muted-foreground">
-          Confirmed removals only. Viewing history does not enable eviction or
-          remove anything.
-        </p>
+        <h2 className="text-lg font-medium">{i18n.t("cache_evictions.eviction_history")}</h2>
+        <p className="mt-1 text-xs text-muted-foreground">{i18n.t("cache_evictions.confirmed_removals_only_viewing_history_does_not")}{" "}</p>
       </div>
       <div className="flex flex-wrap gap-2 rounded-lg border bg-card p-3">
         <CacheSelect
-          label="Eviction history source"
+          label={i18n.t("cache_evictions.eviction_history_source")}
           value={source}
           options={[
             ...(hasOriginal
@@ -133,7 +131,7 @@ export function CacheEvictions({
         />
         <Input
           type="search"
-          aria-label="Search evictions"
+          aria-label={i18n.t("cache_evictions.search_evictions")}
           className="min-w-40 flex-1"
           placeholder={
             source === "original"
@@ -145,7 +143,7 @@ export function CacheEvictions({
         />
         {source === "original" && (
           <CacheSelect
-            label="Filter eviction folder"
+            label={i18n.t("cache_evictions.filter_eviction_folder")}
             value={folder}
             options={[
               ["", "All folders"],
@@ -160,7 +158,7 @@ export function CacheEvictions({
           />
         )}
         <CacheSelect
-          label="Filter eviction reason"
+          label={i18n.t("cache_evictions.filter_eviction_reason")}
           value={reason}
           options={[
             ["", "All reasons"],
@@ -185,9 +183,7 @@ export function CacheEvictions({
             setReason("");
             reset();
           }}
-        >
-          Clear history filters
-        </Button>
+        >{i18n.t("cache_evictions.clear_history_filters")}{" "}</Button>
       </div>
       <p className="text-xs text-muted-foreground">
         {source === "original"
@@ -198,9 +194,7 @@ export function CacheEvictions({
       {pending ? (
         <Loading />
       ) : source === "original" && legacy.data?.available === false ? (
-        <p className="text-sm text-warning-text">
-          This catalogue does not contain original eviction history.
-        </p>
+        <p className="text-sm text-warning-text">{i18n.t("cache_evictions.this_catalogue_does_not_contain_original_eviction")}{" "}</p>
       ) : (
         <div className="overflow-hidden rounded-lg border bg-card">
           {entries?.map((e) => (
@@ -218,10 +212,9 @@ export function CacheEvictions({
                 <p className="mt-1 text-xs text-muted-foreground">{e.folder}</p>
               </div>
               <p className="text-xs tabular-nums">
-                {bytes(e.allocated_bytes)} released
-                {source === "original" && (
+                {bytes(e.allocated_bytes)}{" "}{i18n.t("cache_evictions.released")}{" "}{source === "original" && (
                   <span className="mt-1 block text-muted-foreground">
-                    {bytes(e.cached_bytes)} covered / {bytes(e.size)}
+                    {bytes(e.cached_bytes)}{" "}{i18n.t("cache_evictions.covered")}{" "}{bytes(e.size)}
                   </span>
                 )}
               </p>
@@ -231,7 +224,7 @@ export function CacheEvictions({
               <div className="text-xs text-muted-foreground">
                 <p>{new Date(e.at_ms).toLocaleString()}</p>
                 <details className="mt-2">
-                  <summary className="cursor-pointer">Record identity</summary>
+                  <summary className="cursor-pointer">{i18n.t("cache_evictions.record_identity")}</summary>
                   <p className="mt-1 break-all">{e.item}</p>
                   <p className="break-all">{e.key}</p>
                 </details>
@@ -239,31 +232,25 @@ export function CacheEvictions({
             </div>
           ))}
           {!entries?.length && (
-            <p className="p-8 text-center text-sm text-muted-foreground">
-              No eviction records match this view.
-            </p>
+            <p className="p-8 text-center text-sm text-muted-foreground">{i18n.t("cache_evictions.no_eviction_records_match_this_view")}{" "}</p>
           )}
         </div>
       )}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <p>Page {cursors.length} · up to 50 records per page</p>
+        <p>{i18n.t("cache_evictions.page")}{" "}{cursors.length}{" "}{i18n.t("cache_evictions.up_to_50_records_per_page")}</p>
         <div className="flex gap-2">
           <Button
             variant="outline"
             size="sm"
             disabled={cursors.length === 1 || pending}
             onClick={() => setCursors((c) => c.slice(0, -1))}
-          >
-            Newer evictions
-          </Button>
+          >{i18n.t("cache_evictions.newer_evictions")}{" "}</Button>
           <Button
             variant="outline"
             size="sm"
             disabled={next == null || pending}
             onClick={() => setCursors((c) => [...c, next!])}
-          >
-            Older evictions
-          </Button>
+          >{i18n.t("cache_evictions.older_evictions")}{" "}</Button>
           <Button
             variant="ghost"
             size="sm"
@@ -272,9 +259,7 @@ export function CacheEvictions({
               else if (source === "original") void legacy.refetch();
               else void current.refetch();
             }}
-          >
-            Latest evictions
-          </Button>
+          >{i18n.t("cache_evictions.latest_evictions")}{" "}</Button>
         </div>
       </div>
     </section>

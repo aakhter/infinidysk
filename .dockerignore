@@ -1,5 +1,8 @@
 .git
+infinidysk-fuse/
 target
 scrap
 ui/node_modules
 ui/dist
+# minisign secret keys; never in a build context.
+*.key

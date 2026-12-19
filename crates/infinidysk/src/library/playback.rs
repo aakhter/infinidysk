@@ -91,7 +91,7 @@ pub(crate) fn grouped(mut reads: Vec<Playback>) -> Vec<Burst> {
     out.sort_by_key(|r| std::cmp::Reverse((r.last_seen_at, r.id)));
     out
 }
-#[utoipa::path(get,operation_id="library_playback",path="/api/v1/library/playback",responses((status=200,body=Vec<Burst>)))]
+#[utoipa::path(get,operation_id="library_playback", tag = "library", summary = "List playback sessions for a library file",path="/api/v1/library/playback",responses((status=200,body=Vec<Burst>)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Json<Vec<Burst>> {
     Json(correlated(&admin, grouped(admin.vfs.sessions().playback())).await)
 }

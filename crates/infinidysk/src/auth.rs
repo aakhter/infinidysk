@@ -4,16 +4,21 @@
 //! A password session cookie is `<expiry>.<mac>`, signed over the expiry and the current
 //! password hash, so changing the password or `auth.session_key` ends every password
 //! session. An SSO session is signed over the issuer and client ID instead.
+//!
+//! Password sign-in is throttled per client; see [`throttle`].
+
+mod throttle;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context as _;
 use argon2::{Argon2, PasswordHasher as _, PasswordVerifier as _};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -29,6 +34,7 @@ use utoipa::ToSchema;
 use crate::admin::ApiError;
 use crate::config::{self, AuthMode, ConfigStore, Settings};
 use crate::sab::same;
+use throttle::{Client, Refused, Throttle};
 
 pub(crate) const COOKIE: &str = "infinidysk_session";
 /// Marks a session started through SSO: `sso.<expiry>.<username>.<settings>.<mac>`. A
@@ -72,8 +78,24 @@ pub struct Auth {
     config: Arc<RwLock<ConfigStore>>,
     admin: RwLock<Option<Admin>>,
     /// One password hash at a time, so login attempts cannot starve streaming of CPU.
-    hashing: Semaphore,
+    hashing: Arc<Semaphore>,
+    throttle: Throttle,
     pub(crate) sso: crate::oidc::Sso,
+}
+
+fn peer_ip(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer.ip())
+}
+
+/// Who is making an authenticated admin request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Viewer {
+    /// The password admin, an exempt client without a session cookie, or an API key caller.
+    Default,
+    /// A signed-in SSO user, carrying their username claim.
+    Sso(String),
 }
 
 impl Auth {
@@ -93,9 +115,27 @@ impl Auth {
             db,
             config,
             admin: RwLock::new(admin),
-            hashing: Semaphore::new(1),
+            hashing: Arc::new(Semaphore::new(1)),
+            throttle: Throttle::default(),
             sso: crate::oidc::Sso::new()?,
         })
+    }
+
+    /// Loads the admin account, and creates the one the environment asks for.
+    pub(crate) async fn start(
+        db: &Db,
+        config: &Arc<RwLock<ConfigStore>>,
+        initial_admin: Option<InitialAdmin>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut auth = Self::load(db.clone(), Arc::clone(config))
+            .await
+            .context("loading the admin account")?;
+        if let Some(initial) = initial_admin {
+            auth.provision(initial)
+                .await
+                .context("creating the admin account")?;
+        }
+        Ok(Arc::new(auth))
     }
 
     pub(crate) async fn settings(&self) -> Settings {
@@ -172,45 +212,58 @@ impl Auth {
         })
     }
 
-    /// A valid session cookie, or `X-Api-Key` / `Authorization: Bearer` equal to
-    /// `auth.api_key` (scrapers can only send the latter).
-    async fn allowed(&self, headers: &HeaderMap) -> bool {
+    /// Extracts `X-Api-Key` or `Authorization: Bearer` if present.
+    fn api_key_header(headers: &HeaderMap) -> Option<&[u8]> {
         let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
-        if let Some(given) = headers
+        headers
             .get("x-api-key")
             .map(header::HeaderValue::as_bytes)
             .or(bearer)
-        {
-            let key = self.config.read().await.settings().auth.api_key.0.clone();
-            return !key.is_empty() && same(given, key.as_bytes());
+    }
+
+    async fn api_key_matches(&self, given: &[u8]) -> bool {
+        let key = self.config.read().await.settings().auth.api_key.0.clone();
+        !key.is_empty() && same(given, key.as_bytes())
+    }
+
+    /// A valid session cookie, or `X-Api-Key` / `Authorization: Bearer` equal to
+    /// `auth.api_key` (scrapers can only send the latter).
+    async fn allowed(&self, headers: &HeaderMap) -> bool {
+        if let Some(given) = Self::api_key_header(headers) {
+            return self.api_key_matches(given).await;
         }
         self.session(headers).await.is_some()
     }
 
     /// Whether `auth.mode` lets this client in without signing in.
     async fn exempt(&self, headers: &HeaderMap, extensions: &Extensions) -> bool {
-        let config = self.config.read().await;
-        let settings = config.settings();
-        let mode = settings.auth.mode;
-        let trusted: Vec<_> = settings
+        let mode = self.config.read().await.settings().auth.mode;
+        match mode {
+            AuthMode::Required => false,
+            AuthMode::Disabled => true,
+            AuthMode::Local => self
+                .client_ip(headers, peer_ip(extensions))
+                .await
+                .is_some_and(local),
+        }
+    }
+
+    /// The client's address, read through `network.trusted_proxies`.
+    async fn client_ip(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+        let peer = peer?;
+        let trusted: Vec<_> = self
+            .config
+            .read()
+            .await
+            .settings()
             .network
             .trusted_proxies
             .iter()
             .filter_map(|p| infinidysk_webdav::parse_proxy(p))
             .collect();
-        drop(config);
-        match mode {
-            AuthMode::Required => false,
-            AuthMode::Disabled => true,
-            AuthMode::Local => extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .and_then(|ConnectInfo(addr)| {
-                    infinidysk_webdav::client_ip(headers, addr.ip(), &trusted)
-                })
-                .is_some_and(local),
-        }
+        infinidysk_webdav::client_ip(headers, peer, &trusted)
     }
 
     async fn issue(&self, headers: &HeaderMap, admin: &Admin) -> [(header::HeaderName, String); 1] {
@@ -220,43 +273,107 @@ impl Auth {
         set_cookie(headers, &token, SESSION_SECS)
     }
 
+    /// Creates the deployment's admin account unless one exists. An existing account
+    /// wins: the supplied password is an initial value, never a rotation.
+    pub(crate) async fn provision(&mut self, initial: InitialAdmin) -> anyhow::Result<()> {
+        if self.admin.get_mut().is_some() {
+            return Ok(());
+        }
+        let hash = self
+            .hash(initial.password.0)
+            .await
+            .map_err(|_| anyhow::anyhow!("hashing the admin password failed"))?;
+        if self.db.create_admin(&initial.username, &hash).await? {
+            *self.admin.get_mut() = Some(Admin {
+                username: initial.username,
+                hash,
+            });
+            tracing::info!("created the admin account from the environment");
+            return Ok(());
+        }
+        let (username, hash) =
+            self.db.admin().await?.ok_or_else(|| {
+                anyhow::anyhow!("the admin account was neither created nor found")
+            })?;
+        *self.admin.get_mut() = Some(Admin { username, hash });
+        Ok(())
+    }
+
     async fn hash(&self, password: String) -> Result<String, Fail> {
-        let _permit = self.hashing.acquire().await.map_err(|_| Fail::Internal)?;
-        tokio::task::spawn_blocking(move || {
+        run_hash(&self.hashing, move || {
             Argon2::default()
                 .hash_password(password.as_bytes())
                 .map(|h| h.to_string())
         })
-        .await
-        .map_err(|_| Fail::Internal)?
+        .await?
         .map_err(|error| {
             tracing::warn!(reason = %error, "password hashing failed");
             Fail::Internal
         })
     }
-
-    async fn verify(&self, password: String, hash: String) -> Result<bool, Fail> {
-        let _permit = self.hashing.acquire().await.map_err(|_| Fail::Internal)?;
-        tokio::task::spawn_blocking(move || {
-            infinidysk_import::verify_legacy(&hash, &password).unwrap_or_else(|| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), hash.as_str())
-                    .is_ok()
-            })
-        })
-        .await
-        .map_err(|_| Fail::Internal)
-    }
 }
 
-/// Gates admin routes on a session cookie or the admin API key.
-pub async fn require(State(auth): State<Arc<Auth>>, request: Request, next: Next) -> Response {
+async fn run_hash<T: Send + 'static>(
+    hashing: &Arc<Semaphore>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Fail> {
+    let permit = hashing
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Fail::Internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| Fail::Internal)
+}
+
+fn verify_password(password: &str, hash: &str) -> bool {
+    infinidysk_import::verify_legacy(hash, password).unwrap_or_else(|| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), hash)
+            .is_ok()
+    })
+}
+
+/// Gates admin routes on a session cookie or the admin API key, and inserts [`Viewer`]
+/// into the request extensions.
+pub async fn require(State(auth): State<Arc<Auth>>, mut request: Request, next: Next) -> Response {
+    let key = Auth::api_key_header(request.headers());
+    let viewer = if let Some(given) = key
+        && auth.api_key_matches(given).await
+    {
+        Viewer::Default
+    } else {
+        // A wrong key passes only for an exempt client, which keeps its session's viewer.
+        let exempt = auth.exempt(request.headers(), request.extensions()).await;
+        if key.is_some() && !exempt {
+            return Fail::Unauthorized.into_response();
+        }
+        match auth.session(request.headers()).await {
+            Some(session) => match session.method {
+                Method::Password => Viewer::Default,
+                Method::Sso => Viewer::Sso(session.user),
+            },
+            None if exempt => Viewer::Default,
+            None => return Fail::Unauthorized.into_response(),
+        }
+    };
+    request.extensions_mut().insert(viewer);
+    next.run(request).await
+}
+
+/// Like [`require`], for a page a browser opens: without a session it goes to the sign-in
+/// form instead of getting a JSON error.
+pub async fn require_page(State(auth): State<Arc<Auth>>, request: Request, next: Next) -> Response {
     if auth.exempt(request.headers(), request.extensions()).await
         || auth.allowed(request.headers()).await
     {
         next.run(request).await
     } else {
-        Fail::Unauthorized.into_response()
+        Redirect::to("/").into_response()
     }
 }
 
@@ -281,6 +398,8 @@ pub(crate) enum Fail {
     Unauthorized,
     Forbidden(&'static str),
     WrongLogin,
+    /// A sign-in refused before its password was checked.
+    Throttled(Refused),
     Conflict,
     Internal,
 }
@@ -299,11 +418,41 @@ impl IntoResponse for Fail {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "not signed in"),
             Self::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             Self::WrongLogin => (StatusCode::UNAUTHORIZED, "wrong username or password"),
+            Self::Throttled(refused) => return throttled(refused),
             Self::Conflict => (StatusCode::CONFLICT, "an admin account already exists"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
         };
         (code, Json(json!({ "error": error }))).into_response()
     }
+}
+
+/// 429 with `Retry-After` and a message the sign-in page shows as is.
+fn throttled(refused: Refused) -> Response {
+    let (wait, error) = match refused {
+        Refused::Blocked(wait) => {
+            let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+            let after = if secs < 60 {
+                format!("{secs} s")
+            } else {
+                format!("{} min", secs.div_ceil(60))
+            };
+            (
+                secs,
+                format!("too many failed sign-ins; try again in {after}"),
+            )
+        }
+        Refused::Busy => (1, "a sign-in from this client is still running".to_owned()),
+        Refused::Full => (
+            1,
+            "too many sign-ins are running; try again in 1 s".to_owned(),
+        ),
+    };
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, wait.to_string())],
+        Json(json!({ "error": error })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -345,15 +494,79 @@ pub(crate) struct AuthStatus {
 }
 
 fn check(username: &str, password: &str) -> Result<(), Fail> {
+    check_username(username).map_err(Fail::Bad)?;
+    check_password(password).map_err(Fail::Bad)
+}
+
+fn check_username(username: &str) -> Result<(), &'static str> {
     if username.trim().is_empty() || username.len() > MAX_FIELD {
-        return Err(Fail::Bad("username must be 1-1024 bytes"));
-    }
-    if password.chars().count() < MIN_PASSWORD || password.len() > MAX_FIELD {
-        return Err(Fail::Bad("password must be at least 8 characters"));
+        return Err("username must be 1-1024 bytes");
     }
     Ok(())
 }
 
+fn check_password(password: &str) -> Result<(), &'static str> {
+    if password.chars().count() < MIN_PASSWORD || password.len() > MAX_FIELD {
+        return Err("password must be at least 8 characters");
+    }
+    Ok(())
+}
+
+const ADMIN_USERNAME: &str = "INFINIDYSK_ADMIN_USERNAME";
+const ADMIN_PASSWORD: &str = "INFINIDYSK_ADMIN_PASSWORD";
+
+/// The admin account a deployment supplies, created at startup when none exists.
+/// Deliberately not `Debug`: it holds a password.
+pub(crate) struct InitialAdmin {
+    username: String,
+    password: config::Secret,
+}
+
+impl InitialAdmin {
+    /// Reads `INFINIDYSK_ADMIN_USERNAME` and `INFINIDYSK_ADMIN_PASSWORD`, each also as
+    /// `_FILE`. `None` when neither is set; one without the other, a value outside the
+    /// setup bounds or another `INFINIDYSK_ADMIN_` name is an error.
+    pub(crate) fn from_vars(vars: &[(String, String)]) -> Result<Option<Self>, config::Error> {
+        let known = [ADMIN_USERNAME, ADMIN_PASSWORD];
+        let value = |name: &str| vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+        for (name, _) in vars {
+            let stem = name.trim_suffix("_FILE");
+            if name.starts_with("INFINIDYSK_ADMIN_") && !known.contains(&stem) {
+                return Err(input(name, "not an admin account variable"));
+            }
+        }
+        let supplied =
+            |name: &str| config::supplied_text(name, value(name), value(&format!("{name}_FILE")));
+        match (supplied(ADMIN_USERNAME)?, supplied(ADMIN_PASSWORD)?) {
+            (None, None) => Ok(None),
+            (Some(_), None) => Err(input(
+                ADMIN_PASSWORD,
+                "must be set with INFINIDYSK_ADMIN_USERNAME",
+            )),
+            (None, Some(_)) => Err(input(
+                ADMIN_USERNAME,
+                "must be set with INFINIDYSK_ADMIN_PASSWORD",
+            )),
+            (Some(username), Some(password)) => {
+                check_username(&username).map_err(|reason| input(ADMIN_USERNAME, reason))?;
+                check_password(&password).map_err(|reason| input(ADMIN_PASSWORD, reason))?;
+                Ok(Some(Self {
+                    username,
+                    password: config::Secret(password),
+                }))
+            }
+        }
+    }
+}
+
+fn input(name: &str, reason: &'static str) -> config::Error {
+    config::Error::Input {
+        path: name.to_owned(),
+        reason,
+    }
+}
+
+/// Whether this client must sign in, and which sign-in methods the page offers.
 #[utoipa::path(get, path = "/api/v1/auth", tag = "auth", security(()),
     responses((status = 200, body = AuthStatus)))]
 pub(crate) async fn status(
@@ -388,8 +601,8 @@ async fn sso_on(auth: &Auth) -> bool {
 }
 
 /// Creates the admin account and signs in; only while none exists.
-// ponytail: whoever reaches a fresh install first claims it; an env-provisioned admin is
-// the upgrade path if exposed first runs become a problem.
+// ponytail: without INFINIDYSK_ADMIN_USERNAME and INFINIDYSK_ADMIN_PASSWORD, whoever
+// reaches a fresh install first claims it; deployments that expose a first run set them.
 #[utoipa::path(post, path = "/api/v1/auth/setup", tag = "auth", security(()), request_body = Login,
     responses(
         (status = 204, description = "Signed in; sets the session cookie"),
@@ -426,15 +639,20 @@ pub(crate) async fn setup(
     Ok((StatusCode::NO_CONTENT, auth.issue(&headers, &admin).await).into_response())
 }
 
+/// Signs in with the admin username and password and sets the session cookie.
 #[utoipa::path(post, path = "/api/v1/auth/login", tag = "auth", security(()), request_body = Login,
     responses(
         (status = 204, description = "Signed in; sets the session cookie"),
         (status = 401, body = ApiError),
         (status = 403, body = ApiError, description = "Password sign-in is turned off"),
+        (status = 429, body = ApiError,
+            description = "Too many failed sign-ins, a sign-in is already running for this client, or the sign-in table is full; \
+                `Retry-After` says when to try again"),
     ))]
 pub(crate) async fn login(
     State(auth): State<Arc<Auth>>,
     headers: HeaderMap,
+    extensions: Extensions,
     Json(body): Json<Login>,
 ) -> Result<Response, Fail> {
     if !auth.config.read().await.settings().auth.password_login() {
@@ -445,10 +663,23 @@ pub(crate) async fn login(
     let Some(admin) = auth.admin.read().await.clone() else {
         return Err(Fail::Unauthorized);
     };
+    let peer = peer_ip(&extensions);
+    let client = Client::new(auth.client_ip(&headers, peer).await.or(peer));
+    let attempt = auth
+        .throttle
+        .begin(client, Instant::now())
+        .map_err(|refused| {
+            tracing::debug!(%client, ?refused, "admin login refused before the password check");
+            Fail::Throttled(refused)
+        })?;
     // Hash first so a wrong username costs the same as a wrong password.
-    let ok = auth
-        .verify(body.password.clone(), admin.hash.clone())
-        .await?
+    let password = body.password.clone();
+    let hash = admin.hash.clone();
+    let (verified, attempt) = run_hash(&auth.hashing, move || {
+        (verify_password(&password, &hash), attempt)
+    })
+    .await?;
+    let ok = verified
         // Case-insensitive, as in C#, which stored usernames lowercased.
         && same(
             body.username.to_lowercase().as_bytes(),
@@ -456,11 +687,21 @@ pub(crate) async fn login(
         );
     if !ok {
         tracing::warn!(
+            %client,
             reason = "wrong username or password",
             "admin login rejected"
         );
+        if let Some(block) = attempt.failed(Instant::now()) {
+            tracing::warn!(
+                %client,
+                blocked_s = block.as_secs(),
+                reason = "too many failed sign-ins",
+                "admin login throttled"
+            );
+        }
         return Err(Fail::WrongLogin);
     }
+    attempt.succeeded();
     let admin = if infinidysk_import::is_legacy(&admin.hash) {
         let admin = Admin {
             hash: auth.hash(body.password).await?,
@@ -476,6 +717,7 @@ pub(crate) async fn login(
     Ok((StatusCode::NO_CONTENT, auth.issue(&headers, &admin).await).into_response())
 }
 
+/// Signs out by clearing the session cookie.
 #[utoipa::path(post, path = "/api/v1/auth/logout", tag = "auth", security(()),
     responses((status = 204, description = "Clears the session cookie")))]
 pub(crate) async fn logout(headers: HeaderMap) -> impl IntoResponse {
@@ -500,7 +742,11 @@ pub(crate) async fn change_password(
     let caller = auth.session(&headers).await.map(|s| s.method);
     let username = body.username.unwrap_or(current.username);
     check(&username, &body.password)?;
-    if !auth.verify(body.current_password, current.hash).await? {
+    if !run_hash(&auth.hashing, move || {
+        verify_password(&body.current_password, &current.hash)
+    })
+    .await?
+    {
         return Err(Fail::Bad("current password is wrong"));
     }
     let admin = Admin {

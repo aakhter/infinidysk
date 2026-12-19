@@ -46,7 +46,7 @@ pub struct WarmingHealthCheck {
     repair: crate::admin::CheckRepair,
     verified_repair: bool,
 }
-#[utoipa::path(get,operation_id="prefetch_status",path="/api/v1/prefetch",responses((status=200,body=View)))]
+#[utoipa::path(get,operation_id="prefetch_status", tag = "library", summary = "Read the warming queue",path="/api/v1/prefetch",responses((status=200,body=View)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Json<View> {
     let mut queue = admin.prefetch.status().await;
     let recovered = admin
@@ -129,7 +129,7 @@ pub async fn status(State(admin): State<Arc<Admin>>) -> Json<View> {
         health_checks,
     })
 }
-#[utoipa::path(post,operation_id="prefetch_enqueue",path="/api/v1/prefetch",request_body=Request,responses((status=200,body=Job)))]
+#[utoipa::path(post,operation_id="prefetch_enqueue", tag = "library", summary = "Queue a file for warming",path="/api/v1/prefetch",request_body=Request,responses((status=200,body=Job)))]
 pub async fn enqueue(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<Request>,
@@ -166,7 +166,7 @@ pub async fn enqueue(
 pub struct Pause {
     pub paused: bool,
 }
-#[utoipa::path(post,operation_id="prefetch_pause",path="/api/v1/prefetch/pause",request_body=Pause,responses((status=200)))]
+#[utoipa::path(post,operation_id="prefetch_pause", tag = "library", summary = "Pause or resume warming",path="/api/v1/prefetch/pause",request_body=Pause,responses((status=200)))]
 pub async fn pause(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<Pause>,
@@ -182,7 +182,7 @@ pub async fn pause(
 pub struct Control {
     pub operation: Operation,
 }
-#[utoipa::path(post,operation_id="prefetch_control",path="/api/v1/prefetch/{id}",params(("id"=Uuid,Path)),request_body=Control,responses((status=200)))]
+#[utoipa::path(post,operation_id="prefetch_control", tag = "library", summary = "Change a warming job",path="/api/v1/prefetch/{id}",params(("id"=Uuid,Path)),request_body=Control,responses((status=200)))]
 pub async fn control(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,

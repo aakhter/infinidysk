@@ -1,6 +1,6 @@
 //! Exact 1.x mapped-export article identities. Original NZB order, wire-byte counts
 //! and optional ordinals matter; the SAB-normalized queue parser is not equivalent.
-use crate::apply::CsFile;
+use crate::csharp::apply::CsFile;
 use quick_xml::{Reader, events::Event};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -100,7 +100,7 @@ fn range(start: i64, len: i64) -> Result<(), Error> {
 /// Parses without sorting, deduplicating or replacing original XML ordinals.
 /// Unsupported encodings/structures remain unknown instead of guessed identities.
 pub fn parse(xml: &[u8]) -> Result<Document, Error> {
-    if xml.len() as u64 > crate::MAX_NZB_BLOB_BYTES {
+    if xml.len() as u64 > crate::csharp::MAX_NZB_BLOB_BYTES {
         return Err(Error("source NZB exceeds bound"));
     }
     let xml =
@@ -374,8 +374,8 @@ mod tests {
             archive,
             "1bb884413c75da816cff9b7033c7caa0750f0c003d524e0cf65cd5e5efc87ae0"
         );
-        let rar = CsFile::Rar(crate::csharp::RarFile {
-            parts: vec![crate::csharp::RarPart {
+        let rar = CsFile::Rar(crate::csharp::blobs::RarFile {
+            parts: vec![crate::csharp::blobs::RarPart {
                 segment_ids: ids.clone(),
                 part_size: 18,
                 offset: 4,
@@ -385,11 +385,11 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(document.capture(&rar, 10).unwrap().digest, archive);
-        let member = CsFile::Multipart(crate::csharp::MultipartFile {
-            parts: vec![crate::csharp::FilePart {
+        let member = CsFile::Multipart(crate::csharp::blobs::MultipartFile {
+            parts: vec![crate::csharp::blobs::FilePart {
                 segment_ids: ids.clone(),
-                segment_range: crate::csharp::LongRange { start: 0, end: 18 },
-                data_range: crate::csharp::LongRange { start: 4, end: 14 },
+                segment_range: crate::csharp::blobs::LongRange { start: 0, end: 18 },
+                data_range: crate::csharp::blobs::LongRange { start: 4, end: 14 },
                 ..Default::default()
             }],
             ..Default::default()

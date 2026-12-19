@@ -2,28 +2,38 @@
 
 mod cache;
 mod disk;
+mod early;
 mod gaps;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
-use infinidysk_nntp::{Client, Error, Progress, Workload};
+use infinidysk_nntp::{
+    Blocker, Client, Demand, Error, Expect, HedgeHint, Placement, Progress, RepairKey, Streamed,
+    Workload,
+};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+use tokio::runtime::Handle;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep, sleep_until};
 
+use cache::Priority;
 pub use cache::{Cache, CacheConfig, CacheStats, DiskConfig};
-pub use disk::{DiskStats, free_space};
+pub use disk::{DiskStats, PinArticle, PinError, PinLease, PinMode, free_space};
+#[cfg(feature = "bench")]
+pub use early::ReadAheadHedge;
+use early::{Completed, Early, FetchTask};
 pub use gaps::Gaps;
 
 /// Least segments fetched ahead right after opening or a far seek. Until the first one is
@@ -40,6 +50,12 @@ const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
 /// or sooner while it still waits for a response and the preferred provider has room.
 const HEDGE_FACTOR: u32 = 2;
 const MIN_HEDGE_DELAY: Duration = Duration::from_millis(500);
+/// Shortest silence that makes a body transfer hedgeable. A live provider sends a
+/// body in small, steady reads; a longer gap is a lost connection or a stuck provider.
+const MIN_TRANSFER_STALL: Duration = Duration::from_secs(1);
+/// Upper bound on how long initial read-ahead waits for the window head to claim a
+/// connection, so read-ahead can never stall indefinitely behind a blocked head.
+const HEAD_GATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Fetch times kept for the median.
 const LATENCY_SAMPLES: usize = 32;
 /// How often a late head checks again for a later arrival or spare capacity.
@@ -61,6 +77,13 @@ pub enum Fault {
 
 /// Told the layout index of every segment zero-filled for a [`Fault`].
 pub type Report = Arc<dyn Fn(usize, Fault) + Send + Sync>;
+
+/// Admit a segment before reading repairs, caches, filler or providers.
+pub type Access = Arc<
+    dyn for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
 
 /// Bytes standing in for a segment no provider can serve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,9 +137,12 @@ pub struct Segment {
     pub message_id: String,
     /// Exact decoded size.
     pub size: u64,
-    /// `=ypart` offset in the posted file, when known; a provider serving another part
-    /// then fails over instead of being played.
-    pub begin: Option<u64>,
+    /// Where the layout puts the article in its posted file; a provider serving a copy
+    /// posted elsewhere then fails over to one that fits.
+    pub expect: Option<Expect>,
+    /// The layout's sizes are measured, so a copy that fits nowhere is corrupt. Without
+    /// it a fitting copy is only preferred, and with none the provider's copy is played.
+    pub trusted: bool,
 }
 
 /// A file's segments in order.
@@ -125,6 +151,7 @@ pub struct Layout {
     segments: Vec<Segment>,
     /// Cumulative end offset of each segment.
     ends: Vec<u64>,
+    omitted: HashMap<usize, Omitted>,
 }
 
 impl Layout {
@@ -136,7 +163,41 @@ impl Layout {
                 Some(*end)
             })
             .collect();
-        Self { segments, ends }
+        Self {
+            segments,
+            ends,
+            omitted: HashMap::new(),
+        }
+    }
+
+    /// Attach trusted source identities only to exact, omitted layout slots.
+    pub fn with_omitted(
+        mut self,
+        keys: impl IntoIterator<Item = (usize, Omitted)>,
+    ) -> io::Result<Self> {
+        for (index, key) in keys {
+            let Some(segment) = self.segments.get(index) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "omitted segment index",
+                ));
+            };
+            if !segment.message_id.is_empty()
+                || !segment.trusted
+                || segment.expect.map(|expect| expect.offset) != Some(key.range.start)
+                || key.range.is_empty()
+                || segment.size != key.range.len()
+                || key.range.end > key.file_length
+                || key.generation < 0
+                || self.omitted.insert(index, key).is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "omitted segment identity",
+                ));
+            }
+        }
+        Ok(self)
     }
 
     pub fn len(&self) -> u64 {
@@ -167,27 +228,56 @@ impl Layout {
 #[derive(Debug, Clone)]
 pub struct Budget {
     semaphore: Arc<Semaphore>,
-    bytes: u32,
+    bytes: usize,
     waiting: Arc<AtomicUsize>,
+    /// Bytes of completed leases. Not `bytes - available`: Tokio hands free permits to
+    /// the first waiter before its whole request fits, and those are not held yet.
+    held: Arc<AtomicUsize>,
 }
 
 impl Budget {
+    fn hold(&self, permit: OwnedSemaphorePermit, watch: Option<Arc<Watch>>) -> Held {
+        let bytes = permit.num_permits() as u64;
+        if let Some(watch) = &watch {
+            watch.hold(bytes);
+        }
+        self.held.fetch_add(permit.num_permits(), Ordering::Relaxed);
+        Held {
+            permit,
+            bytes,
+            watch,
+            leased: Arc::clone(&self.held),
+        }
+    }
+
     pub fn new(bytes: usize) -> Self {
         let bytes = bytes.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             semaphore: Arc::new(Semaphore::new(bytes)),
-            // A single lease is a u32; any real segment is far below that.
-            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+            bytes,
             waiting: Arc::default(),
+            held: Arc::default(),
         }
     }
 
-    /// Bytes not held by any reader.
+    /// Largest single lease: a lease is a u32, and any real segment is far below that.
+    fn max_lease(&self) -> u32 {
+        u32::try_from(self.bytes).unwrap_or(u32::MAX)
+    }
+
+    /// Bytes a new lease can take now: not held by a reader and not reserved for a
+    /// waiting one.
     pub fn available(&self) -> usize {
         self.semaphore.available_permits()
     }
 
-    pub const fn capacity(&self) -> u32 {
+    /// Bytes held by completed leases; excludes bytes reserved for a waiting lease.
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// All bytes the budget holds, held or not.
+    pub const fn capacity(&self) -> usize {
         self.bytes
     }
 
@@ -208,13 +298,16 @@ impl Drop for Waiting<'_> {
 
 /// Budget one segment holds, counted on its reader's [`Watch`] until dropped.
 struct Held {
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
     bytes: u64,
     watch: Option<Arc<Watch>>,
+    leased: Arc<AtomicUsize>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        self.leased
+            .fetch_sub(self.permit.num_permits(), Ordering::Relaxed);
         if let Some(watch) = &self.watch {
             watch.release(self.bytes);
         }
@@ -263,27 +356,46 @@ impl Lease {
             () = urgent.notified() => None,
         };
         let _ = acquired.send(());
-        let bytes = u64::from(bytes);
-        permit.map(|permit| {
-            if let Some(watch) = &watch {
-                watch.hold(bytes);
-            }
-            Held {
-                _permit: permit,
-                bytes,
-                watch,
-            }
-        })
+        permit.map(|permit| budget.hold(permit, watch))
     }
 }
 
 /// A segment's bytes, their budget lease, and whether they are filler.
 type Fetched = (Bytes, Option<Held>, bool);
 
+struct Buffered {
+    index: usize,
+    data: Bytes,
+    /// Only filler becomes stale when a pin finishes.
+    filler_epoch: Option<u64>,
+}
+
+/// Releases the window head's gate when the head's task ends, including when the task
+/// is aborted before its first poll, so initial read-ahead never waits out the timeout.
+/// Only this reader's gate opens: a shared flight the head leads may outlive the task,
+/// and readers that joined it wait for the flight's own connection claim.
+struct ReleaseGate(Option<Demand>);
+
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        if let Some(demand) = &self.0 {
+            demand.release_gate();
+        }
+    }
+}
+
 struct Fetch {
-    /// Also yields how long the request itself took, for the hedge threshold.
-    task: JoinHandle<io::Result<(Fetched, Duration)>>,
+    gap_epoch: u64,
+    /// Also yields how long the request itself took and whether it hit a provider, for
+    /// the hedge threshold.
+    task: FetchTask,
+    /// One early decision per scheduled primary, independent of head hedging.
+    checked: bool,
+    /// Primary error deferred during a race and whether it still gets a demand retry.
+    failed: Option<(io::Error, bool)>,
     started: Instant,
+    /// Active placement expectation of this head attempt, reused by its hedge.
+    expect: Arc<Mutex<Option<Expect>>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
@@ -291,34 +403,109 @@ struct Fetch {
     partial: Option<Partial>,
     /// Its lease's [`Lease::urgent`], until fired.
     urgent: Option<Arc<Notify>>,
-    /// What it waits on, for pre-response hedging and the reader's [`Watch`].
+    /// Promotes this fetch from read-ahead to blocking when the reader reaches it.
+    demand: Option<Demand>,
+    /// Active blocking claim held while this reader waits on this fetch.
+    blocker: Option<Blocker>,
+    /// What it waits on, for hedging a stuck fetch and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
 }
 
 struct Partial {
-    rx: mpsc::UnboundedReceiver<(usize, Vec<u8>)>,
-    data: Vec<u8>,
-    /// The fetch's [`Progress::wanted`], set once it is among the first
-    /// [`STREAMED_FETCHES`] of the window.
+    rx: mpsc::UnboundedReceiver<Arc<Streamed>>,
+    /// Carries [`Progress::wanted`].
     wanted: Arc<AtomicBool>,
+    /// The response the reader takes bytes from: its decode buffer, not a copy.
+    body: Option<Arc<Streamed>>,
+    /// Bytes of `body` published when last polled. The decoder publishes more
+    /// meanwhile; a cancel goes by what the reader saw arrive.
+    polled: usize,
+    /// Ranges of `body` the reader has taken, sorted and merged; a seek can start one
+    /// anywhere in the segment.
+    served: Vec<std::ops::Range<usize>>,
+    /// A new response began after the reader took bytes of an earlier one, so nothing
+    /// more streams: the whole body is awaited and compared with what was served.
+    stopped: bool,
 }
 
 impl Partial {
-    /// Bytes received so far.
-    fn poll(&mut self, cx: &mut Context<'_>) -> &[u8] {
-        while let Poll::Ready(Some((at, chunk))) = self.rx.poll_recv(cx) {
-            // A retry on another provider resends from offset 0; keep only new bytes.
-            if let Some(new) = self
-                .data
-                .len()
-                .checked_sub(at)
-                .and_then(|seen| chunk.get(seen..))
-            {
-                self.data.extend_from_slice(new);
+    fn new(rx: mpsc::UnboundedReceiver<Arc<Streamed>>, wanted: Arc<AtomicBool>) -> Self {
+        Self {
+            rx,
+            wanted,
+            body: None,
+            polled: 0,
+            served: Vec::new(),
+            stopped: false,
+        }
+    }
+
+    /// Bytes received so far that may be served.
+    fn poll(&mut self, cx: &mut Context<'_>) -> usize {
+        while let Poll::Ready(Some(streamed)) = self.rx.poll_recv(cx) {
+            match &self.body {
+                Some(body) if Arc::ptr_eq(body, &streamed) => {}
+                // A retry, on this provider or another. Its bytes may differ from the
+                // response that failed, which stays for the comparison.
+                Some(_) if !self.served.is_empty() => self.stopped = true,
+                _ => self.body = Some(streamed),
             }
         }
-        &self.data
+        self.polled = self.body.as_ref().map_or(0, |body| body.len());
+        self.received()
     }
+
+    /// Bytes received so far that may be served, as last polled.
+    fn received(&self) -> usize {
+        // Bytes the reader has not taken came from a copy that may have failed.
+        if self.stopped {
+            return 0;
+        }
+        self.polled
+    }
+
+    /// Records that the reader took `range` of the streamed bytes.
+    fn serve(&mut self, range: std::ops::Range<usize>, trace: Option<&Trace>, index: usize) {
+        if self.served.is_empty()
+            && let Some(trace) = trace
+        {
+            trace.record(Event::Partial {
+                segment: segment_id(index),
+            });
+        }
+        self.served.push(range);
+        self.served.sort_unstable_by_key(|r| r.start);
+        self.served.dedup_by(|next, kept| {
+            let joins = next.start <= kept.end;
+            if joins {
+                kept.end = kept.end.max(next.end);
+            }
+            joins
+        });
+    }
+
+    /// Whether `body`, the whole article, holds every byte already served.
+    fn served_from(&self, body: &[u8]) -> bool {
+        let Some(streamed) = &self.body else {
+            return true;
+        };
+        streamed.with(|data| {
+            // The response that streamed is the body itself, not a copy of it.
+            (std::ptr::eq(data.as_ptr(), body.as_ptr()) && data.len() <= body.len())
+                || self
+                    .served
+                    .iter()
+                    .all(|range| body.get(range.clone()) == data.get(range.clone()))
+        })
+    }
+}
+
+/// Whether a segment's bytes may stream to the reader before decoding finishes and any
+/// posted CRC is validated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArticleDelivery {
+    Streamed,
+    Whole,
 }
 
 /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. Keeps up to `prefetch` segments in
@@ -333,6 +520,9 @@ pub struct SegmentReader {
     background: Workload,
     warm_floor: usize,
     shared_warm_window: Option<usize>,
+    /// Whether segments wait for decoding to finish and any posted CRC to validate before
+    /// any bytes are served.
+    delivery: ArticleDelivery,
     budget: Option<Budget>,
     cache: Option<Arc<Cache>>,
     /// Segments from here on are fetched only when read: the caller's range ends before.
@@ -351,23 +541,40 @@ pub struct SegmentReader {
     consumed: usize,
     /// Read-ahead before the first segment since a reset is read.
     initial: usize,
-    current: Option<(usize, Fetched)>,
+    /// Demand of the opening window head; initial read-ahead waits briefly for it to
+    /// claim a connection before racing it for connections.
+    head_gate: Option<Demand>,
+    /// Finish an uninterrupted read from the same copy, even if a pin recovers it.
+    continuing: Option<usize>,
+    current: Option<(Buffered, Option<Held>)>,
     /// The segment read before `current`, kept outside the budget so reads that arrive
     /// slightly out of order (kernel readahead) do not reset the window.
-    previous: Option<(usize, Bytes)>,
+    previous: Option<Buffered>,
     latencies: VecDeque<Duration>,
+    /// Cached median-based hedge threshold, recomputed on provider completions only.
+    cached_hedge_delay: Duration,
     /// Duplicate request racing a slow head fetch; unbudgeted.
-    hedge: Option<JoinHandle<io::Result<(Bytes, bool)>>>,
+    hedge: Option<JoinHandle<io::Result<(Bytes, bool, bool)>>>,
+    early: Early,
     recheck: Option<Pin<Box<Sleep>>>,
+    recheck_at: Option<Instant>,
+    /// Earliest time another hedge may start after one failed on this head.
+    hedge_after: Option<Instant>,
     trace: Option<Arc<Trace>>,
     watch: Option<Arc<Watch>>,
     report: Option<Report>,
+    access: Option<Access>,
     filler: Filler,
     gaps: Option<Arc<Gaps>>,
+    /// The library item read, for warnings.
+    item: Option<Arc<str>>,
     /// Segment the reader has been waiting for, and since when; traced reads only.
     waiting: Option<(usize, Instant)>,
     /// When the last [`Event::Sample`] was recorded.
     sampled: Option<Instant>,
+    /// Runtime the fetches run on, so a CRC observer started from `Drop` outside it
+    /// can still be spawned.
+    runtime: Option<Handle>,
 }
 
 impl SegmentReader {
@@ -388,6 +595,7 @@ impl SegmentReader {
             background: Workload::Health,
             warm_floor: 2,
             shared_warm_window: None,
+            delivery: ArticleDelivery::Streamed,
             budget: None,
             cache: None,
             end,
@@ -400,18 +608,27 @@ impl SegmentReader {
             next: usize::MAX,
             consumed: 0,
             initial,
+            head_gate: None,
+            continuing: None,
             current: None,
             previous: None,
             latencies: VecDeque::with_capacity(LATENCY_SAMPLES),
+            cached_hedge_delay: MIN_HEDGE_DELAY,
             hedge: None,
+            early: Early::default(),
             recheck: None,
+            recheck_at: None,
+            hedge_after: None,
             trace: None,
             watch: None,
             report: None,
+            access: None,
             filler: Filler::Zeros,
             gaps: None,
+            item: None,
             waiting: None,
             sampled: None,
+            runtime: None,
         }
     }
 
@@ -458,6 +675,24 @@ impl SegmentReader {
         reader
     }
 
+    /// Waits for each article to finish decoding and validate any posted CRC before
+    /// serving any of its bytes, while keeping streaming priority, prewarm, hedging and
+    /// gap handling. Stops any in-flight partial streams while keeping served ranges for
+    /// the divergence check.
+    #[must_use]
+    pub fn with_whole_articles(mut self) -> Self {
+        self.delivery = ArticleDelivery::Whole;
+        for partial in self
+            .pending
+            .iter_mut()
+            .filter_map(|fetch| fetch.partial.as_mut())
+        {
+            partial.stopped = true;
+            partial.wanted.store(false, Ordering::Relaxed);
+        }
+        self
+    }
+
     /// Shares `budget` with other readers to bound decoded bytes held in memory.
     #[must_use]
     pub fn with_budget(mut self, budget: Budget) -> Self {
@@ -480,6 +715,9 @@ impl SegmentReader {
             0 => 0,
             end => self.layout.locate(end - 1) + 1,
         };
+        if self.early_target().is_some_and(|target| target >= self.end) {
+            self.cancel_early();
+        }
     }
 
     /// Records every segment's fetch steps and the reader's waits into `trace`.
@@ -497,10 +735,17 @@ impl SegmentReader {
         self
     }
 
-    /// Tells `report` about every segment zero-filled for a [`Fault`].
+    /// Reports playback gaps and confirmed damage encountered during warming.
     #[must_use]
     pub fn with_report(mut self, report: Report) -> Self {
         self.report = Some(report);
+        self
+    }
+
+    /// Checks publication admission before fetching each segment, including cache hits.
+    #[must_use]
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = Some(access);
         self
     }
 
@@ -520,13 +765,30 @@ impl SegmentReader {
         self
     }
 
-    fn hole(&self, index: usize) -> Hole {
+    /// Names the library item read in warnings.
+    #[must_use]
+    pub fn with_item(mut self, item: impl std::fmt::Display) -> Self {
+        self.item = Some(item.to_string().into());
+        self
+    }
+
+    fn gap_epoch(&self) -> u64 {
+        self.gaps.as_deref().map_or(0, Gaps::epoch)
+    }
+
+    fn hole(&self, index: usize, gap_epoch: u64) -> Hole {
         Hole {
+            gap_epoch,
             index,
             at: self.layout.start(index),
             filler: self.filler,
             report: self.report.clone(),
+            access: self.access.clone(),
             gaps: self.gaps.clone(),
+            omitted: self.layout.omitted.get(&index).copied(),
+            item: self.item.clone(),
+            speculative: false,
+            expect: ExpectPolicy::Fixed(None),
         }
     }
 
@@ -570,6 +832,7 @@ impl SegmentReader {
             segment: segment_id(index),
             hedge,
             size: u32::try_from(self.layout.segments[index].size).unwrap_or(u32::MAX),
+            held: None,
         }
     }
 
@@ -581,6 +844,9 @@ impl SegmentReader {
 
     /// Drops fetches before `index`, or all of them when `index` is outside the window.
     fn align(&mut self, index: usize) {
+        if self.early_target().is_some_and(|target| target < index) {
+            self.cancel_early();
+        }
         if index < self.head || index > self.next {
             self.abort_all();
             (self.head, self.next, self.consumed) = (index, index, 0);
@@ -601,13 +867,63 @@ impl SegmentReader {
         }
     }
 
-    /// Aborts the fetch of segment `index`, unless the reader already streamed all of it:
-    /// that one finishes in the background so a CRC failure is still reported.
-    fn cancel(&self, fetch: Fetch, index: usize) {
+    /// Aborts the fetch of segment `index`, unless it already finished with a gap error
+    /// (which is still reported) or the reader already streamed all of it (that one
+    /// finishes in the background so a CRC failure is still reported).
+    fn cancel(&self, mut fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        if fetch.partial.is_none_or(|p| p.data.len() < size) {
-            fetch.task.abort();
+        let streamed = fetch.partial.is_some_and(|p| p.received() >= size);
+        let error = if let Some((error, _)) = fetch.failed {
+            error
+        } else {
+            match fetch.task.take_ready() {
+                Some(Err(error)) => error,
+                Some(Ok(_)) => return,
+                None => {
+                    if let FetchTask::Running(task) = fetch.task {
+                        if streamed {
+                            self.detach_for_crc(task, index, fetch.gap_epoch);
+                        } else {
+                            task.abort();
+                        }
+                    }
+                    return;
+                }
+            }
+        };
+        if !self.strict
+            && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
+        {
+            let hole = self.hole(index, fetch.gap_epoch);
+            let _ = gap(&self.layout.segments[index], &hole, size, error);
         }
+    }
+
+    /// Observes a still-running fetch whose bytes were fully streamed so a late CRC
+    /// failure is still reported after cancellation.
+    fn detach_for_crc<T: Send + 'static>(
+        &self,
+        task: JoinHandle<io::Result<T>>,
+        index: usize,
+        gap_epoch: u64,
+    ) {
+        if self.strict {
+            return;
+        }
+        let layout = Arc::clone(&self.layout);
+        let hole = self.hole(index, gap_epoch);
+        let size = usize::try_from(layout.segments[index].size).unwrap_or(usize::MAX);
+        // The reader may be dropped outside the runtime its fetches run on.
+        let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
+            return;
+        };
+        runtime.spawn(async move {
+            if let Ok(Err(error)) = task.await
+                && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
+            {
+                let _ = gap(&layout.segments[index], &hole, size, error);
+            }
+        });
     }
 
     /// Opens connections in the background so the opening burst skips handshakes.
@@ -653,6 +969,9 @@ impl SegmentReader {
     }
 
     fn schedule(&mut self, read_index: usize) {
+        if self.runtime.is_none() {
+            self.runtime = Handle::try_current().ok();
+        }
         let ahead = self.ahead();
         // The segment being read is always fetched, even past the range end.
         let end = self.end.max(read_index + 1).min(self.layout.segments.len());
@@ -661,22 +980,71 @@ impl SegmentReader {
                 Arc::clone(&self.client),
                 Arc::clone(&self.layout),
                 self.cache.clone(),
-                self.hole(self.next),
+                self.hole(self.next, self.gap_epoch()),
                 self.next,
                 self.strict,
                 self.background,
             );
-            if !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index)) {
-                let size = usize::try_from(layout.segments[index].size).unwrap_or(0);
+            let is_head = index == read_index;
+            let (mode, demand, blocker) = if strict {
+                (Mode::Strict(background), None, None)
+            } else if is_head {
+                let demand = Demand::read_ahead();
+                let blocker = demand.block();
+                (Mode::Stream(demand.clone()), Some(demand), Some(blocker))
+            } else {
+                let demand = Demand::read_ahead();
+                (Mode::Stream(demand.clone()), Some(demand), None)
+            };
+            if self.consumed == 0 && is_head {
+                self.head_gate.clone_from(&demand);
+            } else if self.consumed > 0 {
+                self.head_gate = None;
+            }
+            if !strict
+                && !client.may_repair(match &hole.omitted {
+                    Some(key) => RepairKey::Omitted(key),
+                    None => RepairKey::Article(&layout.segments[index].message_id),
+                })
+                && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index))
+            {
+                if is_head && let Some(demand) = &demand {
+                    demand.mark_connected();
+                }
+                let expect = Arc::new(Mutex::new(None));
+                let hole = Hole {
+                    expect: ExpectPolicy::Head(Arc::clone(&expect)),
+                    ..hole
+                };
                 self.pending.push_back(Fetch {
-                    task: tokio::spawn(async move {
-                        let data = hole.filler.fill(hole.at, size).into();
-                        Ok(((data, None, true), Duration::ZERO))
-                    }),
+                    gap_epoch: hole.gap_epoch,
+                    checked: false,
+                    task: FetchTask::Running(tokio::spawn(async move {
+                        let started = Instant::now();
+                        let (data, filled, from_provider) = fetch(
+                            &client,
+                            cache.as_ref().map_or(Source::Direct, Source::Shared),
+                            &layout.segments[index],
+                            None,
+                            None,
+                            &hole,
+                            mode,
+                        )
+                        .await?;
+                        Ok(Completed::primary(
+                            (data, None, filled),
+                            started,
+                            from_provider,
+                        ))
+                    })),
+                    failed: None,
                     started: Instant::now(),
+                    expect,
                     waited: false,
                     partial: None,
                     urgent: None,
+                    demand,
+                    blocker,
                     wait: None,
                 });
                 self.next += 1;
@@ -693,7 +1061,7 @@ impl SegmentReader {
                         budget: budget.clone(),
                         bytes: u32::try_from(layout.segments[index].size)
                             .unwrap_or(u32::MAX)
-                            .min(budget.bytes),
+                            .min(budget.max_lease()),
                         previous: self.acquired.replace(next),
                         acquired,
                         urgent,
@@ -704,25 +1072,30 @@ impl SegmentReader {
             let probe = self.probe(index, wait.clone(), false);
             probe.step(Step::Queued);
             // Bodies stream in once armed below, so a segment is readable before it
-            // fully arrives; strict reads never stream.
-            let (progress, partial) = if strict {
-                (None, None)
-            } else {
-                let wanted = Arc::new(AtomicBool::new(false));
-                let (tx, rx) = mpsc::unbounded_channel();
-                let progress = Progress {
-                    tx,
-                    wanted: Arc::clone(&wanted),
-                };
-                let partial = Partial {
-                    rx,
-                    data: Vec::new(),
-                    wanted,
-                };
-                (Some(progress), Some(partial))
+            // fully arrives; strict and whole-article reads never stream.
+            let (progress, partial) = self.partial_fetch(false, None);
+            let expect = Arc::new(Mutex::new(None));
+            let hole = Hole {
+                expect: ExpectPolicy::Head(Arc::clone(&expect)),
+                ..hole
             };
+            let gate = (self.consumed == 0 && !is_head)
+                .then(|| self.head_gate.clone())
+                .flatten();
+            let release_gate = ReleaseGate(is_head.then(|| demand.clone()).flatten());
             self.pending.push_back(Fetch {
-                task: tokio::spawn(async move {
+                gap_epoch: hole.gap_epoch,
+                checked: false,
+                task: FetchTask::Running(tokio::spawn(async move {
+                    let _release_gate = release_gate;
+                    if let Some(gate) = gate {
+                        let _ =
+                            tokio::time::timeout(HEAD_GATE_TIMEOUT, gate.wait_connected()).await;
+                    }
+                    // Waiting for publication must not hold memory needed to drain other readers.
+                    if let Some(access) = &hole.access {
+                        access(&layout.segments[index].message_id).await?;
+                    }
                     let leased = lease.is_some();
                     let permit = match lease {
                         Some(lease) => lease.acquire().await,
@@ -738,22 +1111,30 @@ impl SegmentReader {
                         Some(cache) => Source::Shared(cache),
                         None => Source::Direct,
                     };
-                    let (data, filled) = fetch(
+                    let (data, filled, from_provider) = fetch(
                         &client,
                         source,
                         &layout.segments[index],
                         Some(&probe),
                         progress,
                         &hole,
-                        strict.then_some(background),
+                        mode,
                     )
                     .await?;
-                    Ok(((data, permit, filled), started.elapsed()))
-                }),
+                    Ok(Completed::primary(
+                        (data, permit, filled),
+                        started,
+                        from_provider,
+                    ))
+                })),
+                failed: None,
                 started: Instant::now(),
+                expect,
                 waited: false,
                 partial,
                 urgent,
+                demand,
+                blocker,
                 wait,
             });
             self.next += 1;
@@ -768,102 +1149,174 @@ impl SegmentReader {
         // streaming them would hold a second copy of each body until it is read.
         for partial in self
             .pending
-            .iter()
+            .iter_mut()
             .take(STREAMED_FETCHES)
-            .filter_map(|fetch| fetch.partial.as_ref())
+            .filter_map(|fetch| fetch.partial.as_mut())
         {
             partial.wanted.store(true, Ordering::Relaxed);
         }
     }
 
     fn abort_all(&mut self) {
+        self.cancel_early();
         for (i, fetch) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             self.cancel(fetch, self.head + i);
         }
         self.drop_hedge();
         self.acquired = None;
+        self.head_gate = None;
         self.clear_head();
+    }
+
+    /// The head's error, or filler for a copy no provider has whole when a hedge left
+    /// the gap policy to the reader.
+    fn settle(&self, error: io::Error, gap_epoch: u64) -> io::Result<Fetched> {
+        let gap_error = provider_error(&error).filter(|e| !self.strict && is_gap(e));
+        let Some(gap_error) = gap_error else {
+            return Err(error);
+        };
+        let segment = &self.layout.segments[self.head];
+        let size = usize::try_from(segment.size).unwrap_or(usize::MAX);
+        Ok((
+            gap(segment, &self.hole(self.head, gap_epoch), size, gap_error),
+            None,
+            true,
+        ))
     }
 
     fn drop_hedge(&mut self) {
         if let Some(hedge) = self.hedge.take() {
             hedge.abort();
         }
+        self.recheck_at = None;
+        self.hedge_after = None;
     }
 
-    fn hedge_delay(&self) -> Duration {
-        let mut sorted: Vec<Duration> = self.latencies.iter().copied().collect();
-        sorted.sort_unstable();
-        sorted
-            .get(sorted.len() / 2)
-            .map_or(MIN_HEDGE_DELAY, |median| {
-                (*median * HEDGE_FACTOR).max(MIN_HEDGE_DELAY)
-            })
+    fn record_latency(&mut self, took: Duration) {
+        if self.latencies.len() == LATENCY_SAMPLES {
+            self.latencies.pop_front();
+        }
+        self.latencies.push_back(took);
+        let mut sorted = [Duration::ZERO; LATENCY_SAMPLES];
+        let len = self.latencies.len();
+        for (slot, &sample) in sorted.iter_mut().zip(self.latencies.iter()) {
+            *slot = sample;
+        }
+        let slice = &mut sorted[..len];
+        slice.sort_unstable();
+        self.cached_hedge_delay = slice.get(len / 2).map_or(MIN_HEDGE_DELAY, |median| {
+            (*median * HEDGE_FACTOR).max(MIN_HEDGE_DELAY)
+        });
     }
 
-    /// Replaces the head fetch with a new one that streams in and skips the budget, as a
-    /// fetch the reader waits on may.
-    fn refetch_head(&mut self) {
-        let (client, layout, cache, hole, index) = (
-            Arc::clone(&self.client),
-            Arc::clone(&self.layout),
-            self.cache.clone(),
-            self.hole(self.head),
-            self.head,
-        );
-        let wait = Some(Arc::new(Wait::default()));
-        let probe = self.probe(index, wait.clone(), false);
-        probe.step(Step::Queued);
-        let wanted = Arc::new(AtomicBool::new(true));
+    const fn hedge_delay(&self) -> Duration {
+        self.cached_hedge_delay
+    }
+
+    /// Partial-body progress channel for a fetch, or `(None, None)` when this reader
+    /// serves only whole verified articles. On a retry after bytes were already served,
+    /// streaming stops and the prior partial state stays for the divergence check.
+    fn partial_fetch(
+        &self,
+        armed: bool,
+        previous: Option<Partial>,
+    ) -> (Option<Progress>, Option<Partial>) {
+        if self.strict || self.delivery == ArticleDelivery::Whole {
+            return (None, None);
+        }
+        if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
+            // Compare the replacement with every byte already delivered before serving more.
+            old.stopped = true;
+            return (None, Some(old));
+        }
+        let wanted = Arc::new(AtomicBool::new(armed));
         let (tx, rx) = mpsc::unbounded_channel();
         let progress = Progress {
             tx,
             wanted: Arc::clone(&wanted),
         };
-        let task = tokio::spawn(async move {
-            probe.step(Step::Bypassed);
-            let started = Instant::now();
-            let source = match &cache {
-                Some(cache) => Source::Shared(cache),
-                None => Source::Direct,
-            };
-            let (data, filled) = fetch(
-                &client,
-                source,
-                &layout.segments[index],
-                Some(&probe),
-                Some(progress),
-                &hole,
-                None,
-            )
-            .await?;
-            Ok(((data, None, filled), started.elapsed()))
+        (Some(progress), Some(Partial::new(rx, wanted)))
+    }
+
+    /// Replace just the head, keeping read-ahead. A blocking retry skips the budget.
+    fn refetch_head(
+        &mut self,
+        cx: &mut Context<'_>,
+        index: usize,
+        previous: Option<Partial>,
+    ) -> Poll<io::Result<()>> {
+        self.head = index;
+        let gap_epoch = self.gap_epoch();
+        let client = Arc::clone(&self.client);
+        let layout = Arc::clone(&self.layout);
+        let cache = self.cache.clone();
+        let hole = self.hole(index, gap_epoch);
+        let wait = Some(Arc::new(Wait::default()));
+        let probe = self.probe(index, wait.clone(), false);
+        probe.step(Step::Queued);
+        let (progress, partial) = self.partial_fetch(true, previous);
+        let expect = Arc::new(Mutex::new(None));
+        let hole = Hole {
+            expect: ExpectPolicy::Head(Arc::clone(&expect)),
+            ..hole
+        };
+        let demand = Demand::read_ahead();
+        let blocker = demand.block();
+        let task = tokio::spawn({
+            let demand = demand.clone();
+            async move {
+                probe.step(Step::Bypassed);
+                let started = Instant::now();
+                let source = match &cache {
+                    Some(cache) => Source::Shared(cache),
+                    None => Source::Direct,
+                };
+                let (data, filled, from_provider) = fetch(
+                    &client,
+                    source,
+                    &layout.segments[index],
+                    Some(&probe),
+                    progress,
+                    &hole,
+                    Mode::Stream(demand),
+                )
+                .await?;
+                Ok(Completed::primary(
+                    (data, None, filled),
+                    started,
+                    from_provider,
+                ))
+            }
         });
         self.drop_hedge();
         self.recheck = None;
         if let Some(watch) = &self.watch {
             watch.set_head(Some((segment_id(index), wait.clone())));
         }
-        let head = self
-            .pending
-            .front_mut()
-            .expect("called with the failed head fetch still queued");
-        *head = Fetch {
-            task,
+        self.pending.push_front(Fetch {
+            gap_epoch,
+            task: FetchTask::Running(task),
+            checked: true,
+            failed: None,
             started: Instant::now(),
+            expect,
             waited: true,
-            partial: Some(Partial {
-                rx,
-                data: Vec::new(),
-                wanted,
-            }),
+            partial,
             urgent: None,
+            demand: Some(demand),
+            blocker: Some(blocker),
             wait,
-        };
+        });
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
-    /// The head segment, from its fetch or from a hedge that beat it.
+    /// Polls the head or its hedge. The caller removes the head once either wins.
     fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Fetched>> {
+        if self.early_target() == Some(self.head) {
+            self.reap_early(Some(cx));
+        }
+        let racing = self.early_target() == Some(self.head);
         let now = Instant::now();
         let head = self
             .pending
@@ -872,86 +1325,211 @@ impl SegmentReader {
         if let Some(urgent) = head.urgent.take() {
             urgent.notify_one();
         }
+        if head.blocker.is_none()
+            && let Some(demand) = &head.demand
+            && !head.task.is_finished()
+        {
+            head.blocker = Some(demand.block());
+        }
         let first = !head.waited;
-        if first && let Some(watch) = &self.watch {
-            watch.set_head(Some((segment_id(self.head), head.wait.clone())));
+        if first {
+            if let Some(trace) = &self.trace {
+                trace.record(Event::Demand {
+                    segment: segment_id(self.head),
+                });
+            }
+            if let Some(watch) = &self.watch {
+                watch.set_head(Some((segment_id(self.head), head.wait.clone())));
+            }
         }
         head.waited = true;
         let started = head.started;
-        let waiting_for_response = head
-            .wait
-            .as_ref()
-            .is_some_and(|wait| matches!(wait.view().stage, Stage::Pipeline | Stage::Reply));
-        if let Poll::Ready(result) = Pin::new(&mut head.task).poll(cx) {
-            // Read-ahead that failed while nobody waited gets one fetch on demand.
-            if first
-                && !self.strict
-                && let Ok(Err(error)) = &result
-                && is_transient(error)
-            {
-                self.refetch_head();
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            self.pending.pop_front();
-            self.drop_hedge();
-            self.clear_head();
-            let (fetched, took) = result.map_err(io::Error::other)??;
-            if !fetched.2 {
-                if self.latencies.len() == LATENCY_SAMPLES {
-                    self.latencies.pop_front();
-                }
-                self.latencies.push_back(took);
-            }
-            return Poll::Ready(Ok(fetched));
-        }
-        if self.strict {
-            return Poll::Pending;
-        }
+        let gap_epoch = head.gap_epoch;
+        let view = head.wait.as_ref().map(|wait| wait.view());
+
+        // Poll an active hedge first so a winning hedge is never aborted by a concurrent
+        // failure on the stalled head fetch.
         if let Some(hedge) = &mut self.hedge {
             match Pin::new(hedge).poll(cx) {
-                Poll::Ready(Ok(Ok((data, filled)))) => {
+                Poll::Ready(Ok(Ok((data, filled, _)))) => {
                     self.hedge = None;
-                    if let Some(head) = self.pending.pop_front() {
-                        head.task.abort();
-                    }
+                    self.recheck_at = None;
+                    self.hedge_after = None;
+                    head.task.abort();
                     self.clear_head();
                     self.note(Event::HedgeWon {
                         segment: segment_id(self.head),
                     });
                     return Poll::Ready(Ok((data, None, filled)));
                 }
-                // A failed hedge leaves the head fetch to finish on its own.
-                Poll::Ready(_) => self.hedge = None,
+                // A failed hedge leaves the head fetch to finish on its own (or lets the
+                // check below settle a head that already failed).
+                Poll::Ready(_) => {
+                    self.hedge = None;
+                    self.hedge_after = Some(now + self.hedge_delay());
+                }
                 Poll::Pending => {}
             }
+        }
+
+        // If the head already failed while a rescue hedge was running and no hedge
+        // remains (it failed, or a seek cancelled it), settle the deferred head error.
+        if self.hedge.is_none()
+            && !racing
+            && let Some((head_err, _)) =
+                self.pending.front_mut().and_then(|head| head.failed.take())
+        {
+            self.recheck_at = None;
+            self.hedge_after = None;
+            let settled = self.settle(head_err, gap_epoch);
+            self.clear_head();
+            return Poll::Ready(settled);
+        }
+
+        let head_failed = self
+            .pending
+            .front()
+            .expect("head checked above")
+            .failed
+            .is_some();
+        if !head_failed
+            && let Poll::Ready(result) = self
+                .pending
+                .front_mut()
+                .expect("head checked above")
+                .task
+                .poll(cx)
+        {
+            match result {
+                Ok(Completed { fetched, provider }) => {
+                    if racing {
+                        self.cancel_early();
+                    }
+                    self.drop_hedge();
+                    self.clear_head();
+                    if let Some((_, took)) = provider {
+                        self.record_latency(took);
+                    }
+                    return Poll::Ready(Ok(fetched));
+                }
+                Err(error) => {
+                    if self.hedge.is_some() || racing {
+                        // Keep the active rescue hedge running instead of failing now. The
+                        // failed copy serves no more bytes; what it served stays for the
+                        // hedge's comparison, and abandoning this fetch still reports a gap.
+                        let head = self.pending.front_mut().expect("head checked above");
+                        if let Some(partial) = head.partial.as_mut() {
+                            partial.stopped = true;
+                        }
+                        let retry = racing
+                            && first
+                            && is_transient(&error)
+                            && head.partial.as_ref().is_none_or(|p| p.served.is_empty());
+                        head.failed = Some((error, retry));
+                        return Poll::Pending;
+                    }
+                    self.drop_hedge();
+                    let settled = self.settle(error, gap_epoch);
+                    self.clear_head();
+                    return Poll::Ready(settled);
+                }
+            }
+        }
+        if self.strict || self.hedge.is_some() || racing {
             return Poll::Pending;
         }
-        let due = started + self.hedge_delay();
+        // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
+        let ineligible = view.is_none_or(|v| {
+            matches!(
+                v.stage,
+                Stage::Budget | Stage::Permit | Stage::Disk | Stage::Shared | Stage::Done
+            )
+        });
+        let delay = self.hedge_delay();
+        let total_elapsed = now.saturating_duration_since(started);
+        let raw_stalled_for = if ineligible {
+            Duration::ZERO
+        } else if let Some(v) = view
+            && v.stage == Stage::Transfer
+        {
+            // A body that stopped arriving. Quiet leaves out the download limit, and a
+            // joined fetch is as quiet as the fetch it follows.
+            v.quiet
+        } else {
+            view.map_or(Duration::ZERO, |v| v.elapsed)
+        };
+        // Bound by tokio clock elapsed since fetch creation so paused-clock tests stay
+        // deterministic regardless of host wall time.
+        let stalled_for = raw_stalled_for.min(total_elapsed);
+        let cooling = self.hedge_after.is_some_and(|after| now < after);
+        // A live provider sends a body in small, steady reads, so a body needs a longer
+        // silence than a reply before it is hedged on spare capacity alone.
+        let threshold = match view.map(|v| v.stage) {
+            Some(Stage::Transfer) => delay.max(MIN_TRANSFER_STALL),
+            _ => delay,
+        };
+        let is_due = !ineligible && !cooling && stalled_for >= threshold;
+        let can_use_spare = view
+            .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
+        let later_finished = self.pending.iter().skip(1).any(|f| f.task.is_finished());
+        let pacing = view.is_some_and(|v| v.pacing);
+        // Measure unpaced provider-wire time over the active provider attempt (`from`),
+        // excluding local gate/admission/budget/permit waits and local bandwidth pacing,
+        // while keeping paused-clock test determinism via `total_elapsed`.
+        let wire_elapsed = view
+            .map_or(Duration::ZERO, |v| v.wire_elapsed)
+            .min(total_elapsed);
+        // When a later segment in this window already finished on another connection, the
+        // provider is not uniformly slow: a head still on the wire past `delay` is a slow
+        // outlier, even if bytes are trickling in or it crossed multiple wire stages.
+        let slow_outlier =
+            later_finished && !ineligible && !cooling && !pacing && wire_elapsed >= delay;
         // With nothing behind the head (end of file) there is no later arrival to wait for.
-        let later =
-            self.pending.len() == 1 || self.pending.iter().skip(1).any(|f| f.task.is_finished());
-        if now >= due
-            && (later
-                || (waiting_for_response
-                    && self.client.can_hedge(
-                        u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
-                    )))
+        let later = self.pending.len() == 1 || later_finished;
+        let hint = HedgeHint {
+            provider: view.and_then(|v| v.provider),
+            connection: view.and_then(|v| v.connection),
+        };
+        if slow_outlier
+            || (is_due
+                && (later
+                    || (can_use_spare
+                        && self.client.can_hedge_for(
+                            &self.layout.segments[self.head].message_id,
+                            u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
+                            hint,
+                        ))))
         {
             let (client, layout, cache, hole, index) = (
                 Arc::clone(&self.client),
                 Arc::clone(&self.layout),
                 self.cache.clone(),
-                self.hole(self.head),
+                self.hole(self.head, gap_epoch),
                 self.head,
             );
+            let head_expect = *self
+                .pending
+                .front()
+                .expect("head checked above")
+                .expect
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let hole = Hole {
+                speculative: true,
+                expect: ExpectPolicy::Fixed(head_expect),
+                ..hole
+            };
+            self.cancel_early();
             tracing::debug!(segment = index, "hedging slow segment");
             self.note(Event::Hedge {
                 segment: segment_id(index),
             });
             let probe = self.probe(index, None, true);
             self.hedge = Some(tokio::spawn(async move {
-                let source = Source::Hedge(cache.as_ref());
+                let source = Source::Hedge {
+                    cache: cache.as_ref(),
+                    hint,
+                };
                 fetch(
                     &client,
                     source,
@@ -959,19 +1537,39 @@ impl SegmentReader {
                     Some(&probe),
                     None,
                     &hole,
-                    None,
+                    Mode::Stream(Demand::blocking()),
                 )
                 .await
             }));
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        let at = if now >= due { now + HEDGE_RECHECK } else { due };
+        let at = if let Some(after) = self.hedge_after.filter(|&after| now < after) {
+            after
+        } else if ineligible || is_due {
+            now + HEDGE_RECHECK
+        } else {
+            let wait_for = if later_finished && !pacing {
+                threshold
+                    .saturating_sub(stalled_for)
+                    .min(delay.saturating_sub(wire_elapsed))
+            } else {
+                threshold.saturating_sub(stalled_for)
+            };
+            now + wait_for
+        };
         let recheck = self
             .recheck
             .get_or_insert_with(|| Box::pin(sleep_until(at)));
-        recheck.as_mut().reset(at);
+        let should_reset = self
+            .recheck_at
+            .is_none_or(|prev| recheck.is_elapsed() || at + Duration::from_millis(5) < prev);
+        if should_reset {
+            recheck.as_mut().reset(at);
+            self.recheck_at = Some(at);
+        }
         if recheck.as_mut().poll(cx).is_ready() {
+            self.recheck_at = None;
             cx.waker().wake_by_ref();
         }
         Poll::Pending
@@ -984,108 +1582,285 @@ impl AsyncRead for SegmentReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.get_mut().read_into(cx, buf)
+        let cap = buf.remaining();
+        self.get_mut().poll_read_capped(cx, buf, cap)
     }
 }
 
 impl SegmentReader {
-    fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        if self.pos >= self.layout.len() || buf.remaining() == 0 {
+    /// Ensures the segment holding `index` is loaded in `self.current` or `self.previous`.
+    /// Returns `Poll::Pending` if the head fetch is still in flight.
+    fn poll_segment(&mut self, cx: &mut Context<'_>, index: usize) -> Poll<io::Result<()>> {
+        if self.buffered(index).is_some_and(|held| {
+            held.filler_epoch
+                .is_none_or(|epoch| self.continuing == Some(index) || self.gap_epoch() == epoch)
+        }) {
+            self.continuing = Some(index);
+            return Poll::Ready(Ok(()));
+        }
+        if let Some((held, _)) = self.current.take() {
+            // Its budget must not block the segment replacing it.
+            self.previous = Some(held);
+        }
+        self.align(index);
+        self.schedule(index);
+        // An early race may have deferred the error from the first demand.
+        let head = &self.pending[0];
+        let retry_on_demand = !head.waited || matches!(head.failed, Some((_, true)));
+        let Poll::Ready(result) = self.poll_head(cx) else {
+            return Poll::Pending;
+        };
+        let Fetch {
+            gap_epoch, partial, ..
+        } = self
+            .pending
+            .pop_front()
+            .expect("poll_head completed the queued head");
+        self.head += 1;
+        // Retry failed read-ahead once on demand, or a stale provider failure
+        // after a pin made a new local copy available to a waiting reader.
+        if let Err(error) = &result
+            && !self.strict
+            && (retry_on_demand || self.gap_epoch() != gap_epoch)
+            && is_transient(error)
+        {
+            return self.refetch_head(cx, index, partial);
+        }
+        // A failed segment is fetched again by the next read at this position.
+        let data = result?;
+        if let Some(gaps) = self.gaps.as_ref().filter(|_| !self.strict) {
+            if data.2 {
+                let layout = &self.layout;
+                let sizes = || layout.segments.iter().map(|s| s.size).collect();
+                let client = &self.client;
+                let may_repair = |i: usize| {
+                    layout.segments.get(i).is_some_and(|segment| {
+                        client.may_repair(match layout.omitted.get(&i) {
+                            Some(key) => RepairKey::Omitted(key),
+                            None => RepairKey::Article(&segment.message_id),
+                        })
+                    })
+                };
+                match gaps.filled(gap_epoch, index, sizes, may_repair) {
+                    Ok(true) => (),
+                    Ok(false) => return self.refetch_head(cx, index, partial),
+                    Err(error) => {
+                        if let Some(suppressed) = gaps.log() {
+                            tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
+                        }
+                        return Poll::Ready(Err(error));
+                    }
+                }
+            } else {
+                gaps.good();
+            }
+        }
+        let segment = segment_id(index);
+        if let Some((at, since)) = self.waiting.take()
+            && at == index
+        {
+            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.note(Event::Stall { segment, ns });
+        }
+        self.note(Event::Served { segment });
+        self.consumed = self.consumed.saturating_add(1);
+        let diverged = diverged(partial.as_ref(), &data);
+        let segment = Buffered {
+            index,
+            data: data.0,
+            filler_epoch: data.2.then_some(gap_epoch),
+        };
+        self.current = Some((segment, data.1));
+        self.continuing = Some(index);
+        self.schedule(index);
+        if diverged {
+            tracing::warn!(
+                segment = index,
+                reason = "a provider's copy differs from bytes already read",
+                "failing a read that would mix two copies of a segment"
+            );
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "segment bytes already read differ from the article",
+            )));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn buffered(&self, index: usize) -> Option<&Buffered> {
+        self.current
+            .iter()
+            .map(|(held, _)| held)
+            .chain(&self.previous)
+            .find(|held| held.index == index)
+    }
+
+    fn held_segment(&self, index: usize) -> &Bytes {
+        &self
+            .buffered(index)
+            .expect("poll_segment returned Ready(Ok(())) for this index")
+            .data
+    }
+
+    fn record_stall(&mut self, index: usize) {
+        if self.trace.is_some() && self.waiting.is_none_or(|(at, _)| at != index) {
+            // Sampled first so the summary finds it at or before the stall.
+            self.sampled = None;
+            self.sample();
+            self.waiting = Some((index, Instant::now()));
+            self.note(Event::Blocked {
+                segment: segment_id(index),
+            });
+        }
+    }
+
+    fn end_partial_stall(&mut self, index: usize) {
+        // Bytes reached the reader: the wait ends here, not when the body does.
+        // Release the blocking claim until the caller polls for more bytes and blocks again.
+        if let Some(head) = self.pending.front_mut() {
+            head.blocker = None;
+        }
+        if let Some((at, since)) = self.waiting.take()
+            && at == index
+        {
+            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.note(Event::Stall {
+                segment: segment_id(index),
+                ns,
+            });
+        }
+    }
+
+    /// Like [`AsyncRead::poll_read`], but copies at most `max` bytes into `buf` without
+    /// requiring the caller to shrink or zero-initialize `buf`.
+    pub fn poll_read_capped(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+        max: usize,
+    ) -> Poll<io::Result<()>> {
+        let cap = buf.remaining().min(max);
+        if self.pos >= self.layout.len() || cap == 0 {
             return Poll::Ready(Ok(()));
         }
         self.sample();
         let index = self.layout.locate(self.pos);
-        let data = match (&self.current, &self.previous) {
-            (Some((held, (data, _, _))), _) | (_, Some((held, data))) if *held == index => data,
-            _ => {
-                if let Some((held, (data, _, _))) = self.current.take() {
-                    // Its budget must not block the segment replacing it.
-                    self.previous = Some((held, data));
+        match self.poll_segment(cx, index) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if self.read_partial(cx, index, buf, cap) {
+                    self.end_partial_stall(index);
+                    self.after_read(index);
+                    return Poll::Ready(Ok(()));
                 }
-                self.align(index);
-                self.schedule(index);
-                let Poll::Ready(result) = self.poll_head(cx) else {
-                    if self.read_partial(cx, index, buf) {
-                        // Bytes reached the reader: the wait ends here, not when the body does.
-                        if let Some((at, since)) = self.waiting.take()
-                            && at == index
-                        {
-                            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            self.note(Event::Stall {
-                                segment: segment_id(index),
-                                ns,
-                            });
-                        }
-                        return Poll::Ready(Ok(()));
-                    }
-                    if self.trace.is_some() && self.waiting.is_none_or(|(at, _)| at != index) {
-                        // Sampled first so the summary finds it at or before the stall.
-                        self.sampled = None;
-                        self.sample();
-                        self.waiting = Some((index, Instant::now()));
-                    }
-                    return Poll::Pending;
-                };
-                self.head += 1;
-                self.consumed = self.consumed.saturating_add(1);
-                // A failed segment is fetched again by the next read at this position.
-                let data = result?;
-                if let Some(gaps) = self.gaps.as_ref().filter(|_| !self.strict) {
-                    if data.2 {
-                        let layout = &self.layout;
-                        let sizes = || layout.segments.iter().map(|s| s.size).collect();
-                        if let Err(error) = gaps.filled(index, sizes) {
-                            if let Some(suppressed) = gaps.log() {
-                                tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
-                            }
-                            return Poll::Ready(Err(error));
-                        }
-                    } else {
-                        gaps.good();
-                    }
-                }
-                let segment = segment_id(index);
-                if let Some((at, since)) = self.waiting.take()
-                    && at == index
-                {
-                    let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.note(Event::Stall { segment, ns });
-                }
-                self.note(Event::Served { segment });
-                self.current = Some((index, data));
-                self.schedule(index);
-                &self.current.as_ref().expect("held segment set above").1.0
+                self.record_stall(index);
+                return Poll::Pending;
             }
-        };
+        }
+        let data = self.held_segment(index);
         let offset = usize::try_from(self.pos - self.layout.start(index))
             .expect("offset lies within a segment held in memory");
-        let n = buf.remaining().min(data.len() - offset);
+        let n = cap.min(data.len() - offset);
         buf.put_slice(&data[offset..offset + n]);
         self.pos += n as u64;
+        self.after_read(index);
         Poll::Ready(Ok(()))
     }
 
+    /// Reads up to `max` bytes as a zero-copy [`Bytes`] slice directly from the held
+    /// segment (or a copied slice for in-flight partial reads). Returns `Ok(None)` at EOF.
+    pub fn poll_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        if self.pos >= self.layout.len() || max == 0 {
+            return Poll::Ready(Ok(None));
+        }
+        self.sample();
+        let index = self.layout.locate(self.pos);
+        match self.poll_segment(cx, index) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if let Some(chunk) = self.read_partial_chunk(cx, index, max) {
+                    self.end_partial_stall(index);
+                    self.after_read(index);
+                    return Poll::Ready(Ok(Some(chunk)));
+                }
+                self.record_stall(index);
+                return Poll::Pending;
+            }
+        }
+        let data = self.held_segment(index);
+        let offset = usize::try_from(self.pos - self.layout.start(index))
+            .expect("offset lies within a segment held in memory");
+        let n = max.min(data.len() - offset);
+        let slice = data.slice(offset..offset + n);
+        self.pos += n as u64;
+        self.after_read(index);
+        Poll::Ready(Ok(Some(slice)))
+    }
+
     /// Serves the head segment's bytes already received; `false` when none are new.
-    // ponytail: streamed bytes are served before the article's CRC is checked, so a
-    // corrupt copy that a later provider replaces leaves its prefix served (a fetch the
-    // reader streamed whole still finishes and reports a segment no provider has intact);
-    // buffer the head whole if that shows up in practice.
-    fn read_partial(&mut self, cx: &mut Context<'_>, index: usize, buf: &mut ReadBuf<'_>) -> bool {
+    /// Streamed bytes are served before the article's CRC is checked; a copy that fails
+    /// later stops the stream, and the whole body must start with what was served.
+    /// Callers with a persistent page cache (such as FUSE) disable this via
+    /// [`Self::with_whole_articles`].
+    fn read_partial(
+        &mut self,
+        cx: &mut Context<'_>,
+        index: usize,
+        buf: &mut ReadBuf<'_>,
+        cap: usize,
+    ) -> bool {
         let Some(partial) = self.pending.front_mut().and_then(|f| f.partial.as_mut()) else {
             return false;
         };
-        let data = partial.poll(cx);
+        let received = partial.poll(cx);
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let offset = usize::try_from(self.pos - self.layout.start(index))
             .expect("offset lies within a segment held in memory");
-        let available = data.len().min(size);
-        if available <= offset {
+        // The last byte waits for the whole article, so the reader cannot finish a
+        // segment whose copy may still fail and be replaced.
+        let available = received.min(size.saturating_sub(1));
+        let Some(body) = partial.body.as_ref().filter(|_| available > offset) else {
+            return false;
+        };
+        let n = cap.min(available - offset);
+        // Published bytes only grow, so the range polled above is still there.
+        let copied = body.with(|data| {
+            data.get(offset..offset + n)
+                .map(|bytes| buf.put_slice(bytes))
+                .is_some()
+        });
+        if !copied {
             return false;
         }
-        let n = buf.remaining().min(available - offset);
-        buf.put_slice(&data[offset..offset + n]);
+        partial.serve(offset..offset + n, self.trace.as_deref(), index);
         self.pos += n as u64;
         true
+    }
+
+    fn read_partial_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        index: usize,
+        cap: usize,
+    ) -> Option<Bytes> {
+        let partial = self.pending.front_mut().and_then(|f| f.partial.as_mut())?;
+        let received = partial.poll(cx);
+        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
+        let offset = usize::try_from(self.pos - self.layout.start(index))
+            .expect("offset lies within a segment held in memory");
+        let available = received.min(size.saturating_sub(1));
+        let body = partial.body.as_ref().filter(|_| available > offset)?;
+        let n = cap.min(available - offset);
+        let chunk = body.with(|data| data.get(offset..offset + n).map(Bytes::copy_from_slice))?;
+        partial.serve(offset..offset + n, self.trace.as_deref(), index);
+        self.pos += n as u64;
+        Some(chunk)
     }
 }
 
@@ -1096,9 +1871,33 @@ impl AsyncSeek for SegmentReader {
             SeekFrom::End(delta) => self.layout.len().checked_add_signed(delta),
             SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
         };
-        self.pos = pos.ok_or_else(|| {
+        let pos = pos.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
         })?;
+        if pos != self.pos {
+            self.early.last = None;
+            if let Some(target) = self.early_target()
+                && (pos >= self.layout.len() || self.layout.locate(pos) != target)
+            {
+                self.cancel_early();
+            }
+            self.continuing = None;
+            self.pos = pos;
+        }
+        // Release the head's blocking claim immediately if the seek leaves the head
+        // segment (including EOF), while keeping `head.demand` so seeking back re-promotes.
+        // Its hedge always waits in the blocking lane, so it stops too; seeking back
+        // starts a new one if the head is still slow.
+        let in_head = self.pos < self.layout.len()
+            && self.head < self.layout.segments.len()
+            && self.layout.locate(self.pos) == self.head;
+        if !in_head {
+            if let Some(head) = self.pending.front_mut() {
+                head.blocker = None;
+            }
+            self.drop_hedge();
+            self.recheck = None;
+        }
         Ok(())
     }
 
@@ -1113,47 +1912,112 @@ impl Drop for SegmentReader {
     }
 }
 
+/// Whether the reader took streamed bytes that `fetched` does not start with. Filler
+/// replaces only what is not yet read, so it never diverges.
+fn diverged(partial: Option<&Partial>, fetched: &Fetched) -> bool {
+    !fetched.2 && partial.is_some_and(|partial| !partial.served_from(&fetched.0))
+}
+
 /// Segment index as recorded in traces.
 fn segment_id(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
-/// A failure another request may not repeat: a dropped or stalled connection, or no
-/// provider free in time.
+/// A failure another request may not repeat: a dropped or stalled connection, no
+/// provider free in time, every provider over its download quota, or a SOCKS5 proxy
+/// or the provider behind it failing.
 fn is_transient(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<Arc<Error>>())
-        .is_some_and(|error| {
-            matches!(
-                **error,
-                Error::Closed | Error::Io(_) | Error::Timeout | Error::Unavailable
-            )
-        })
+    provider_error(error).is_some_and(|error| {
+        matches!(
+            *error,
+            Error::Closed
+                    | Error::Io(_)
+                    | Error::Timeout
+                    | Error::Unavailable
+                    | Error::QuotaExhausted
+                    // A SOCKS5 proxy or the provider behind it may answer on a retry.
+                    | Error::Proxy(_)
+                    | Error::Tunnel(_)
+                    // Repair storage may be back on the next read; never a gap.
+                    | Error::RepairUnavailable
+        )
+    })
 }
 
 /// Where [`fetch`] gets a body.
+#[derive(Clone, Copy)]
 enum Source<'a> {
     Direct,
     /// Through the cache, joining a fetch already in flight.
     Shared(&'a Arc<Cache>),
     /// From providers even when a fetch is in flight, keeping the result when cached.
-    Hedge(Option<&'a Arc<Cache>>),
+    Hedge {
+        cache: Option<&'a Arc<Cache>>,
+        hint: HedgeHint,
+    },
+}
+
+/// Placement expectation for a [`fetch`] call.
+enum ExpectPolicy {
+    /// Head fetch: resolves from the layout and current [`Gaps`] after admission/budget
+    /// waits, and publishes the active expectation so a later hedge matches it (including
+    /// after an untrusted as-posted retry drops the expectation to `None`).
+    Head(Arc<Mutex<Option<Expect>>>),
+    /// Fixed expectation, used by speculative hedges to mirror the active head request.
+    Fixed(Option<Expect>),
+}
+
+impl ExpectPolicy {
+    fn resolve(&self, segment: &Segment, gaps: Option<&Gaps>, index: usize) -> Option<Expect> {
+        match self {
+            Self::Head(slot) => {
+                // An untrusted layout's guess is checked until the file has shown it is wrong.
+                let expect = segment
+                    .expect
+                    .filter(|_| segment.trusted || gaps.is_none_or(|gaps| gaps.validates(index)));
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = expect;
+                expect
+            }
+            Self::Fixed(expect) => *expect,
+        }
+    }
+
+    fn set(&self, expect: Option<Expect>) {
+        if let Self::Head(slot) = self {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = expect;
+        }
+    }
 }
 
 /// Where a segment sits, should it need filling.
 struct Hole {
+    gap_epoch: u64,
     index: usize,
     /// File offset of the segment's first byte.
     at: u64,
     filler: Filler,
     report: Option<Report>,
+    access: Option<Access>,
     gaps: Option<Arc<Gaps>>,
+    omitted: Option<Omitted>,
+    item: Option<Arc<str>>,
+    /// A hedge racing a live fetch: a copy posted somewhere else fails the hedge instead
+    /// of playing as posted, and leaves the live fetch to finish.
+    speculative: bool,
+    /// Placement expectation resolved when this attempt begins fetching.
+    expect: ExpectPolicy,
 }
 
-/// Body sized exactly to the segment. Articles unusable on every provider are filled
-/// so playback continues and later offsets stay right, and reported with their layout
-/// index; `strict` fails instead.
+/// Playback stream fetch (with its permit [`Demand`]) or strict analysis read.
+enum Mode {
+    Stream(Demand),
+    Strict(Workload),
+}
+
+/// Body sized exactly to the segment, whether it was zero-filled, and whether it was
+/// fetched directly from a provider. Articles unusable on every provider are filled so
+/// playback continues and later offsets stay right, and reported with their layout
+/// index; `Mode::Strict` fails instead.
 async fn fetch(
     client: &Arc<Client>,
     source: Source<'_>,
@@ -1161,126 +2025,474 @@ async fn fetch(
     probe: Option<&Probe>,
     progress: Option<Progress>,
     hole: &Hole,
-    background: Option<Workload>,
-) -> io::Result<(Bytes, bool)> {
+    mode: Mode,
+) -> io::Result<(Bytes, bool, bool)> {
+    let strict = matches!(mode, Mode::Strict(_));
+    let warming = matches!(mode, Mode::Strict(Workload::Warm));
+    let priority = match mode {
+        Mode::Strict(workload) => Priority::Background(workload),
+        Mode::Stream(demand) => Priority::Stream(demand),
+    };
+    if let Some(access) = &hole.access {
+        access(&segment.message_id).await?;
+    }
     let size = usize::try_from(segment.size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
-    let (id, begin) = (&segment.message_id, segment.begin);
-    let strict = background.is_some();
-    let workload = background.unwrap_or(Workload::Stream);
-    let body = match source {
-        Source::Direct => client
-            .body_with(id, workload, probe, progress.as_ref(), begin)
-            .await
-            .map(|body| body.data)
-            .map_err(Arc::new),
-        Source::Shared(cache) if background == Some(Workload::Warm) => {
-            match cache.retained(client, id, begin, probe) {
-                Ok(Some(data)) => Ok(data),
-                Ok(None) => client
-                    .body_with(id, Workload::Warm, probe, None, begin)
-                    .await
-                    .map(|body| body.data)
-                    .map_err(Arc::new),
-                Err(error) => Err(error),
-            }
-        }
-        Source::Shared(cache) => {
-            cache
-                .body(client, id, workload, begin, probe, progress)
+    let id = &segment.message_id;
+    // Strict reads always enforce the layout, even if earlier playback stopped
+    // checking an untrusted guess. Only normal playback can retry without it.
+    let expect = if strict {
+        segment.expect
+    } else {
+        hole.expect
+            .resolve(segment, hole.gaps.as_deref(), hole.index)
+    };
+    let allow_unplaced = !strict && !segment.trusted && !hole.speculative;
+    let strict_prefix = strict
+        && !segment.trusted
+        && expect.is_some_and(|e| {
+            e.min_len != 0 && u64::from(e.min_len) == segment.size && e.max_len == u32::MAX
+        });
+    let repaired = match &hole.omitted {
+        Some(key) => client.repaired_omitted(key).await,
+        None if strict => client.repaired(id, expect).await,
+        None => {
+            let placed = segment.expect.filter(|_| segment.trusted);
+            client
+                .repaired(id, placed.map(|expect| Expect::at(expect.offset)))
                 .await
         }
-        Source::Hedge(Some(cache)) => cache.hedge(client, id, begin, probe).await,
-        Source::Hedge(None) => client
-            .hedge(id, probe, begin)
-            .await
-            .map(|body| body.data)
-            .map_err(Arc::new),
     };
+    // A damaged local repair must not hide a provider's copy. Its error is reported only
+    // when no provider has the article, and it skips the gap filler: a repair existed.
+    let (repaired, mut local) = match repaired {
+        Ok(repaired) => (repaired, None),
+        Err(error) => (None, Some(io::Error::other(Arc::new(error)))),
+    };
+    // A repair that misses an untrusted guess is a copy as posted: a provider copy that
+    // fits is preferred, and the repair plays when no provider has one.
+    let mut as_posted = None;
+    if let Some(mut body) = repaired {
+        if strict_prefix {
+            body.data.truncate(size);
+        }
+        if body.data.len() == size {
+            if let Some(gaps) = &hole.gaps {
+                gaps.repaired(hole.index);
+            }
+            return Ok((body.data, false, false));
+        }
+        if !segment.trusted && !strict {
+            as_posted = Some(body.data);
+        }
+        local = Some(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "repair size differs from layout",
+        ));
+    }
+    if local.is_none()
+        && !strict
+        && !hole.speculative
+        && hole.gaps.as_ref().is_some_and(|g| g.is_hole(hole.index))
+    {
+        return Ok((hole.filler.fill(hole.at, size).into(), true, false));
+    }
+    let body = if id.is_empty() {
+        Err(Arc::new(Error::NotFound))
+    } else {
+        let resend = progress.clone();
+        let body = request(client, source, id, &priority, expect, probe, progress).await;
+        match body {
+            Ok((mut data, from_provider)) if strict_prefix => {
+                data.truncate(size);
+                Ok((data, false, from_provider))
+            }
+            // No provider has a copy that fits an untrusted guess: play one as posted.
+            Err(error) if allow_unplaced => match &*error {
+                Error::Placement(placement) => {
+                    unresolved(segment, hole, expect, placement);
+                    hole.expect.set(None);
+                    request(client, source, id, &priority, None, probe, resend)
+                        .await
+                        .map(|(data, from_provider)| (data, true, from_provider))
+                }
+                _ => Err(error),
+            },
+            body => body.map(|(data, from_provider)| (data, false, from_provider)),
+        }
+    };
+    if let Some(local) = local {
+        // A wrong-size cache entry must not stand in for a provider's copy of a repair.
+        // It is asked again as the copy was found: a copy that fit nowhere, without
+        // the layout's guess.
+        let body = match body {
+            Ok((data, explained, from_provider)) if !from_provider && data.len() != size => {
+                // Stop following the completed cache flight before starting a direct
+                // provider re-fetch so hedging observes the new request's wait state.
+                if let Some(wait) = probe.and_then(|p| p.wait.as_ref()) {
+                    wait.leave();
+                }
+                let expect = expect.filter(|_| !explained);
+                hole.expect.set(expect);
+                match priority
+                    .provider_body(client, id, probe, None, expect)
+                    .await
+                {
+                    // As above: no copy fits an untrusted guess, so play one as posted.
+                    Err(Error::Placement(placement)) if allow_unplaced => {
+                        unresolved(segment, hole, expect, &placement);
+                        hole.expect.set(None);
+                        priority
+                            .provider_body(client, id, probe, None, None)
+                            .await
+                            .map(|body| (body.data, true, true))
+                            .map_err(Arc::new)
+                    }
+                    body => body
+                        .map(|body| (body.data, explained, true))
+                        .map_err(Arc::new),
+                }
+            }
+            body => body,
+        };
+        let (data, explained, from_provider) = match body.map_err(io::Error::other) {
+            Ok(body) => body,
+            // A provider outage stays transient, so read-ahead still refetches.
+            Err(error) if is_transient(&error) => return Err(error),
+            Err(error) => match as_posted {
+                Some(data) if !hole.speculative => {
+                    if let Some(gaps) = &hole.gaps {
+                        gaps.repaired(hole.index);
+                    }
+                    // Warns, throttled, that the repair is aligned to the layout.
+                    return sized(&data, segment, size, hole, strict)
+                        .map(|(bytes, filled)| (bytes, filled, false));
+                }
+                Some(_) => return Err(error),
+                None => return Err(local),
+            },
+        };
+        if data.len() == size {
+            // A later read whose repair is gone must ask providers, not fill.
+            if let Some(gaps) = &hole.gaps {
+                gaps.served(hole.index);
+            }
+            return Ok((data, false, from_provider));
+        }
+        if !strict && (explained || expect.is_some()) {
+            if let Some(gaps) = &hole.gaps {
+                gaps.served(hole.index);
+            }
+            return Ok((resized(&data, size), false, from_provider));
+        }
+        return sized(&data, segment, size, hole, strict)
+            .map(|(bytes, filled)| (bytes, filled, from_provider));
+    }
     match body {
-        Ok(data) if data.len() == size => Ok((data, false)),
-        Ok(_) if strict => {
-            if background == Some(Workload::Warm)
-                && let Some(report) = &hole.report
-            {
-                report(hole.index, Fault::Corrupt);
-            }
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decoded size differs from layout",
-            ))
+        Ok((data, _, from_provider)) if data.len() == size => Ok((data, false, from_provider)),
+        // The copy fits the layout's guess (the end of untrusted data needs only the bytes
+        // a reader uses), or it was named above as fitting nowhere.
+        Ok((data, explained, from_provider)) if !strict && (explained || expect.is_some()) => {
+            Ok((resized(&data, size), false, from_provider))
         }
-        Ok(data) => {
-            if let Some(suppressed) = hole.gaps.as_ref().map_or(Some(0), |gaps| gaps.log()) {
-                tracing::warn!(
-                    message_id = %segment.message_id,
-                    size,
-                    decoded = data.len(),
-                    reason = "decoded size differs from layout",
-                    suppressed,
-                    "aligning segment to layout size"
-                );
-            }
-            // ponytail: with a known `begin` a wrong part already failed over; a size
-            // that still disagrees is padded or cut with a warning.
-            let mut data = data.to_vec();
-            data.resize(size, 0);
-            Ok((data.into(), false))
-        }
-        Err(error)
-            if !strict
-                && matches!(
-                    *error,
-                    Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_)
-                ) =>
-        {
-            let suppressed = hole.gaps.as_ref().map_or(Some(0), |gaps| {
-                gaps.found(hole.index);
-                gaps.log()
-            });
-            if let Some(suppressed) = suppressed {
-                tracing::warn!(
-                    message_id = %segment.message_id,
-                    size,
-                    reason = %error,
-                    suppressed,
-                    "filling unavailable segment"
-                );
-            }
-            if let Some(report) = &hole.report {
-                let fault = match *error {
-                    Error::NotFound => Fault::Missing,
-                    _ => Fault::Corrupt,
-                };
-                report(hole.index, fault);
-            }
-            Ok((hole.filler.fill(hole.at, size).into(), true))
-        }
+        Ok((data, _, from_provider)) => sized(&data, segment, size, hole, strict)
+            .map(|(bytes, filled)| (bytes, filled, from_provider)),
         Err(error) => {
-            if background == Some(Workload::Warm)
+            if warming
                 && matches!(
                     *error,
                     Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_)
                 )
-                && let Some(report) = &hole.report
             {
-                report(
-                    hole.index,
-                    if matches!(*error, Error::NotFound) {
-                        Fault::Missing
-                    } else {
-                        Fault::Corrupt
-                    },
-                );
+                report_fault(hole, &error);
             }
             Err(io::Error::other(error))
         }
     }
 }
 
+/// An article no provider has whole, which playback fills instead of failing.
+const fn is_gap(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_) | Error::Placement(_)
+    )
+}
+
+/// Records, warns about and reports segment `hole` as a gap, and returns its filler.
+fn gap(segment: &Segment, hole: &Hole, size: usize, error: &Error) -> Bytes {
+    let suppressed = if let Some(gaps) = &hole.gaps {
+        if !gaps.found(hole.index, hole.gap_epoch) {
+            return hole.filler.fill(hole.at, size).into();
+        }
+        gaps.log()
+    } else {
+        Some(0)
+    };
+    if let Some(suppressed) = suppressed {
+        tracing::warn!(
+            message_id = %segment.message_id,
+            size,
+            reason = %error,
+            suppressed,
+            "filling unavailable segment"
+        );
+    }
+    report_fault(hole, error);
+    hole.filler.fill(hole.at, size).into()
+}
+
+fn report_fault(hole: &Hole, error: &Error) {
+    if let Some(report) = &hole.report {
+        let fault = match error {
+            Error::NotFound => Fault::Missing,
+            _ => Fault::Corrupt,
+        };
+        report(hole.index, fault);
+    }
+}
+
+/// The [`Error`] inside a failed [`fetch`], when it came from a provider.
+fn provider_error(error: &io::Error) -> Option<&Error> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Arc<Error>>())
+        .map(AsRef::as_ref)
+}
+
+/// A body from `source` and whether it came directly from a provider; `expect` as in
+/// [`Client::body_with`].
+async fn request(
+    client: &Arc<Client>,
+    source: Source<'_>,
+    id: &str,
+    priority: &Priority,
+    expect: Option<Expect>,
+    probe: Option<&Probe>,
+    progress: Option<Progress>,
+) -> Result<(Bytes, bool), Arc<Error>> {
+    match source {
+        Source::Direct => priority
+            .provider_body(client, id, probe, progress.as_ref(), expect)
+            .await
+            .map(|body| (body.data, true))
+            .map_err(Arc::new),
+        Source::Shared(cache) => {
+            cache
+                .body(client, id, priority, expect, probe, progress)
+                .await
+        }
+        Source::Hedge {
+            cache: Some(cache),
+            hint,
+        } => cache.hedge(client, id, expect, probe, hint).await,
+        Source::Hedge { cache: None, hint } => client
+            .provider_hedge_with(id, probe, None, expect, hint)
+            .await
+            .map(|body| (body.data, true))
+            .map_err(Arc::new),
+    }
+}
+
+/// No provider has a copy of an untrusted segment posted where the layout guesses: the
+/// guess or every provider is wrong. Remembered for the file so it is asked once.
+fn unresolved(segment: &Segment, hole: &Hole, expect: Option<Expect>, placement: &Placement) {
+    let paused = hole
+        .gaps
+        .as_ref()
+        .is_some_and(|gaps| gaps.unresolved(hole.index));
+    let expect = expect.unwrap_or(Expect::at(0));
+    // Analysis reads share no file state; playback names the file once a minute.
+    if let Some(suppressed) = hole.gaps.as_ref().and_then(|gaps| gaps.log()) {
+        tracing::warn!(
+            item = hole.item.as_deref(),
+            segment = hole.index,
+            expected_offset = expect.offset,
+            expected_min_len = expect.min_len,
+            expected_max_len = expect.max_len,
+            offset = placement.offset,
+            len = placement.len,
+            decoded = placement.decoded,
+            file_size = placement.file_size,
+            part = placement.part,
+            total = placement.total,
+            layout_offset = hole.at,
+            basis = "untrusted",
+            provider = placement.provider,
+            providers = placement.providers,
+            agree = placement.agree,
+            size = segment.size,
+            reason = "no provider has a copy posted where the layout guesses",
+            suppressed,
+            "playing a segment as posted"
+        );
+    }
+    if paused {
+        tracing::warn!(
+            item = hole.item.as_deref(),
+            reason = "segments disagree with the file's untrusted layout",
+            "no longer checking where this file's segments are posted until it is idle"
+        );
+    }
+}
+
+/// A provider body whose size disagrees with the layout: strict reads fail, playback aligns it.
+fn sized(
+    data: &[u8],
+    segment: &Segment,
+    size: usize,
+    hole: &Hole,
+    strict: bool,
+) -> io::Result<(Bytes, bool)> {
+    if strict {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "decoded size differs from layout",
+        ));
+    }
+    if let Some(suppressed) = hole.gaps.as_ref().map_or(Some(0), |gaps| gaps.log()) {
+        tracing::warn!(
+            message_id = %segment.message_id,
+            size,
+            decoded = data.len(),
+            reason = "decoded size differs from layout",
+            suppressed,
+            "aligning segment to layout size"
+        );
+    }
+    // ponytail: a size that still disagrees without an expectation is padded or cut
+    // with a warning.
+    Ok((resized(data, size), false))
+}
+
+/// `data` padded with zeros or cut to `size`.
+fn resized(data: &[u8], size: usize) -> Bytes {
+    let mut data = data.to_vec();
+    data.resize(size, 0);
+    data.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pin_completion_supersedes_queued_filler_and_late_gap_reports() {
+        use futures_util::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let gaps = Arc::new(Gaps::default());
+        let cache = Arc::new(Cache::new(true, 1024));
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: "pin@test".into(),
+            size: 3,
+            expect: None,
+            trusted: true,
+        }]));
+        let open = || {
+            SegmentReader::new(Arc::new(Client::new([])), Arc::clone(&layout), 1)
+                .with_cache(Arc::clone(&cache))
+                .with_gaps(Arc::clone(&gaps))
+        };
+        let mut data = [0xff; 3];
+        let mut waiting = open();
+        assert!(waiting.read(&mut data).now_or_never().is_none());
+        // Complete this already blocking request with a timeout after the pin.
+        waiting.pending[0].task.abort();
+        let mut paused = open();
+        let delayed = paused.hole(0, paused.gap_epoch());
+        let _ = gap(&layout.segments[0], &delayed, 3, &Error::NotFound);
+        let mut held = open();
+        held.read_exact(&mut data[..1]).await.unwrap();
+        assert_eq!(data[0], 0);
+        paused.align(0);
+        paused.schedule(0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !paused.pending[0].task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        cache.insert(
+            "pin@test",
+            &infinidysk_nntp::Body {
+                data: Bytes::from_static(b"abc"),
+                offset: 0,
+                file_size: 3,
+                part: None,
+                total: None,
+                announced: 3,
+            },
+        );
+        gaps.clear_playback_gaps();
+        held.read_exact(&mut data[1..]).await.unwrap();
+        assert_eq!(data, [0; 3], "finish the segment with the same copy");
+        held.rewind().await.unwrap();
+        held.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"abc");
+        waiting.pending[0].task = FetchTask::Running(tokio::spawn(async {
+            Err(io::Error::other(Arc::new(Error::Timeout)))
+        }));
+        waiting.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"abc");
+        paused.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"abc");
+        let _ = gap(&layout.segments[0], &delayed, 3, &Error::NotFound);
+        open().read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"abc");
+    }
+
+    #[test]
+    fn a_proxy_or_tunnel_failure_is_fetched_again() {
+        let wrap = |error: Error| io::Error::other(Arc::new(error));
+        assert!(is_transient(&wrap(Error::Proxy(
+            "did not answer in time".into()
+        ))));
+        assert!(is_transient(&wrap(Error::Tunnel(4))));
+        assert!(is_transient(&wrap(Error::QuotaExhausted)));
+        assert!(is_transient(&wrap(Error::RepairUnavailable)));
+        assert!(!is_gap(&Error::RepairUnavailable));
+        assert!(!is_transient(&wrap(Error::NotFound)));
+    }
+
+    #[test]
+    fn a_budget_above_4_gb_keeps_its_full_capacity_but_caps_one_lease() {
+        let budget = Budget::new(8_000_000_000);
+        assert_eq!(budget.capacity(), 8_000_000_000);
+        assert_eq!(budget.available(), 8_000_000_000);
+        assert_eq!(budget.max_lease(), u32::MAX);
+        assert_eq!(Budget::new(2_000_000_000).max_lease(), 2_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn held_budget_counts_completed_leases_not_bytes_reserved_for_a_waiter() {
+        fn lease(budget: &Budget, bytes: u32) -> Lease {
+            Lease {
+                budget: budget.clone(),
+                bytes,
+                previous: None,
+                acquired: oneshot::channel().0,
+                urgent: Arc::new(Notify::new()),
+                watch: None,
+            }
+        }
+        let budget = Budget::new(100);
+        let first = lease(&budget, 60).acquire().await.unwrap();
+        let waiter = tokio::spawn(lease(&budget, 80).acquire());
+        while budget.waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Tokio reserves the free 40 bytes for the waiter, but nothing holds them yet.
+        assert_eq!(budget.available(), 0);
+        assert_eq!(budget.held(), 60);
+
+        drop(first);
+        let second = waiter.await.unwrap().unwrap();
+        assert_eq!(budget.held(), 80);
+        drop(second);
+        assert_eq!(budget.held(), 0);
+        assert_eq!(budget.available(), 100);
+    }
 
     #[test]
     fn fills_whole_ts_packets_inside_the_gap_only() {
@@ -1299,5 +2511,605 @@ mod tests {
         assert_eq!(m2ts[..4], [0; 4]);
         assert_eq!(m2ts[4..8], TS_NULL_HEADER);
         assert_eq!(m2ts[196..200], TS_NULL_HEADER);
+    }
+
+    /// Bytes the head fetch's decoder has published, read without polling the reader.
+    fn published(reader: &SegmentReader) -> usize {
+        let partial = reader.pending.front().and_then(|f| f.partial.as_ref());
+        partial.and_then(|p| p.body.as_ref()).map_or(0, |b| b.len())
+    }
+
+    #[tokio::test]
+    async fn closing_a_reader_mid_segment_releases_the_memory_of_its_fetch() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use tokio::io::AsyncReadExt;
+
+        const SIZE: usize = 256 * 1024;
+        let corpus = Corpus::generate(1025, 2, SIZE);
+        // Half the first article, a pause for the reader to see only that much, then the
+        // rest of its data lines. Its trailer is held.
+        let server = LoopbackServer::start_stalling_midway(
+            corpus.articles.clone(),
+            0,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        let (arrival, _release) = server.hold_trailer(&corpus.articles[0].message_id);
+        // Longer than the test, so a fetch left running keeps its lease.
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let layout = Layout::new(
+            corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    message_id: a.message_id.clone(),
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: false,
+                })
+                .collect(),
+        );
+        let budget = Budget::new(4 * SIZE);
+        let mut reader =
+            SegmentReader::new(Arc::new(client), Arc::new(layout), 1).with_budget(budget.clone());
+
+        let mut head = vec![0; 1000];
+        reader.read_exact(&mut head).await.unwrap();
+        assert_eq!(head, corpus.data[..1000]);
+        // Every data line is decoded and published, but the reader never polled for it.
+        arrival.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while published(&reader) < SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            published(&reader),
+            SIZE,
+            "the decoder published every data line"
+        );
+        drop(reader);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while budget.available() < 4 * SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            budget.available(),
+            4 * SIZE,
+            "the abandoned fetch still holds memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_chunk_is_zero_copy_and_releases_budget_when_reader_drops() {
+        use infinidysk_nntp::{Body, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use tokio::io::AsyncSeekExt;
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(77, 2, SIZE);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Arc::new(Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(4)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let layout = Arc::new(Layout::new(
+            corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    message_id: a.message_id.clone(),
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: true,
+                })
+                .collect(),
+        ));
+        // Each of quick_cache's 4 shards gets weight_capacity / 4, so 8 * SIZE easily fits SIZE.
+        let cache = Arc::new(Cache::new(true, (8 * SIZE) as u64));
+        let budget = Budget::new(4 * SIZE);
+
+        // Pre-insert a completed segment 0 so we know its exact backing buffer address.
+        let backing = Bytes::from(corpus.data[..SIZE].to_vec());
+        let base_ptr = backing.as_ptr();
+        cache.insert(
+            &corpus.articles[0].message_id,
+            &Body {
+                data: backing,
+                offset: 0,
+                file_size: (2 * SIZE) as u64,
+                part: Some(1),
+                total: Some(2),
+                announced: SIZE as u64,
+            },
+        );
+        assert_eq!(cache.stats().memory_items, 1);
+
+        // Strict mode serves no partial bodies, so every chunk is a slice of a whole segment.
+        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
+            .with_strict()
+            .with_budget(budget.clone())
+            .with_cache(Arc::clone(&cache));
+        let first = std::future::poll_fn(|cx| reader.poll_chunk(cx, 16 * 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        let second = std::future::poll_fn(|cx| reader.poll_chunk(cx, 16 * 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), &corpus.data[..16 * 1024]);
+        assert_eq!(second.as_ref(), &corpus.data[16 * 1024..32 * 1024]);
+        // Both chunks must point directly into segment 0's backing buffer at their exact offsets.
+        assert_eq!(
+            first.as_ptr(),
+            base_ptr,
+            "first chunk must slice segment 0's backing buffer without copying"
+        );
+        assert_eq!(
+            second.as_ptr(),
+            base_ptr.wrapping_add(16 * 1024),
+            "second chunk must slice segment 0's backing buffer at offset 16 KiB"
+        );
+        assert_eq!(
+            cache.stats().memory_hits,
+            1,
+            "segment 0 served from completed cache"
+        );
+        // Seek to segment 1, read a chunk, then drop the reader to verify Budget release.
+        reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
+        let third = std::future::poll_fn(|cx| reader.poll_chunk(cx, 16 * 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.as_ref(), &corpus.data[SIZE..SIZE + 16 * 1024]);
+        drop(reader);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while budget.available() < 4 * SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(budget.available(), 4 * SIZE);
+        // Clearing the cache leaves in-flight Bytes slices valid and intact.
+        cache
+            .configure(&CacheConfig {
+                memory_enabled: false,
+                memory_bytes: 0,
+                disk: None,
+            })
+            .await;
+        assert_eq!(cache.stats().memory_items, 0);
+        assert_eq!(first.as_ref(), &corpus.data[..16 * 1024]);
+        assert_eq!(second.as_ref(), &corpus.data[16 * 1024..32 * 1024]);
+    }
+
+    #[tokio::test]
+    async fn partial_read_releases_head_blocker_until_caller_polls_again() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use std::task::{Context, Waker};
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(1025, 1, SIZE);
+        // Sends the first half of segment 0 immediately, then pauses before the second half.
+        let server = LoopbackServer::start_stalling_midway(
+            corpus.articles.clone(),
+            0,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(4)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let layout = Layout::new(vec![Segment {
+            message_id: corpus.articles[0].message_id.clone(),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]);
+        let mut reader = SegmentReader::new(Arc::new(client), Arc::new(layout), 0);
+
+        // Read the first chunk via `poll_chunk`: partial bytes arrive while the rest of the
+        // body is stalled, so `head.blocker` must be released until the caller polls again.
+        let first = std::future::poll_fn(|cx| reader.poll_chunk(cx, 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), &corpus.data[..1024]);
+        let demand = reader
+            .pending
+            .front()
+            .and_then(|head| head.demand.clone())
+            .expect("head fetch should still be in flight");
+        assert!(
+            !demand.is_blocking(),
+            "receiving partial bytes via poll_chunk must release head.blocker"
+        );
+
+        // Read the next slice via `poll_read_capped`: also releases `head.blocker`.
+        let mut buf = [0u8; 1024];
+        std::future::poll_fn(|cx| {
+            let mut read_buf = ReadBuf::new(&mut buf);
+            reader.poll_read_capped(cx, &mut read_buf, 1024)
+        })
+        .await
+        .unwrap();
+        assert_eq!(buf.as_ref(), &corpus.data[1024..2048]);
+        assert!(
+            !demand.is_blocking(),
+            "receiving partial bytes via poll_read_capped must release head.blocker"
+        );
+
+        // Drain the first half already published, then poll once more for the stalled second
+        // half: `Poll::Pending` must restore and retain `head.blocker`.
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match reader.poll_chunk(&mut cx, 4096) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    assert!(!chunk.is_empty());
+                    assert!(!demand.is_blocking());
+                }
+                Poll::Pending => break,
+                other @ Poll::Ready(_) => {
+                    panic!("expected partial bytes or Pending, got {other:?}")
+                }
+            }
+        }
+        assert!(
+            demand.is_blocking(),
+            "blocking on Pending after a partial read must restore and retain head.blocker"
+        );
+    }
+
+    #[tokio::test]
+    async fn seeking_away_and_back_after_head_fails_under_hedge_does_not_hang() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(1025, 1, SIZE);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fail_head = Arc::new(Notify::new());
+        let trigger = Arc::clone(&fail_head);
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let head_task = tokio::spawn(async move {
+                let (read, mut write) = first.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(_)) = lines.next_line().await {
+                    trigger.notified().await;
+                    let _ = write.write_all(b"430 no such article\r\n").await;
+                    let _ = write.flush().await;
+                }
+            });
+            let (second, _) = listener.accept().await.unwrap();
+            let hedge_task = tokio::spawn(async move {
+                let (read, mut write) = second.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(_)) = lines.next_line().await {
+                    fail_head.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+            let _ = tokio::join!(head_task, hedge_task);
+        });
+
+        let pool = Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(6),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 2,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(60),
+                min_connections: 0,
+            },
+            Downloads::new(8),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([Provider {
+            pool,
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: corpus.articles[0].message_id.clone(),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report: Report = Arc::new(move |index, fault| {
+            let _ = tx.send((index, fault));
+        });
+        let mut reader = SegmentReader::new(client, layout, 1)
+            .with_prewarm(false)
+            .with_report(report);
+
+        // Drive `poll_read` directly until `poll_head` has observed the head's 430 and
+        // deferred it into `head.failed` while the hedge is still active.
+        let mut scratch = [0u8; 64];
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            std::future::poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(&mut scratch);
+                match Pin::new(&mut reader).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(res) => panic!("read completed before seek: {res:?}"),
+                    Poll::Pending => {
+                        if reader.hedge.is_some()
+                            && reader.pending.front().is_some_and(|f| f.failed.is_some())
+                        {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("head should fail and defer error while hedge is active");
+
+        // Seeking away drops the active hedge; seeking back must settle `head.failed`.
+        reader.seek(SeekFrom::End(0)).await.unwrap();
+        assert!(reader.hedge.is_none());
+        assert!(reader.pending.front().is_some_and(|f| f.failed.is_some()));
+        reader.seek(SeekFrom::Start(0)).await.unwrap();
+
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut out))
+            .await
+            .expect("seek-back after head failed under hedge must not hang")
+            .unwrap();
+        assert_eq!(out, vec![0u8; SIZE]);
+        let reported = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert_eq!(reported.unwrap(), Some((0, Fault::Missing)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_missing_read_ahead_segment_is_reported_when_the_reader_drops() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use tokio::io::AsyncReadExt;
+
+        const SIZE: usize = 16 * 1024;
+        let corpus = Corpus::generate(1025, 4, SIZE);
+        let mut served = corpus.articles.clone();
+        served.remove(1);
+        let server = LoopbackServer::start(served).await.unwrap();
+        let pool = Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 4,
+                pipeline_depth: 4,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            },
+            Downloads::new(32),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([Provider {
+            pool,
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let layout = Arc::new(Layout::new(
+            corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    message_id: a.message_id.clone(),
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: false,
+                })
+                .collect(),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report: Report = Arc::new(move |index, fault| {
+            let _ = tx.send((index, fault));
+        });
+        let mut reader = SegmentReader::new(client, layout, 8).with_report(report);
+
+        // Read segment 0; read-ahead fetches segment 1, which is missing.
+        let mut first = vec![0; SIZE];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, corpus.data[..SIZE]);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !reader.pending.front().is_some_and(|f| f.task.is_finished()) {
+            assert!(Instant::now() < deadline, "read-ahead task did not finish");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Dropping before playback reaches segment 1 must still report the missing article.
+        drop(reader);
+        assert_eq!(rx.try_recv(), Ok((1, Fault::Missing)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_head_under_a_hedge_is_reported_when_abandoned() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(1025, 1, SIZE);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fail_head = Arc::new(Notify::new());
+        let trigger = Arc::clone(&fail_head);
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let head_task = tokio::spawn(async move {
+                let (read, mut write) = first.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(_)) = lines.next_line().await {
+                    trigger.notified().await;
+                    let _ = write.write_all(b"430 no such article\r\n").await;
+                    let _ = write.flush().await;
+                }
+            });
+            let (second, _) = listener.accept().await.unwrap();
+            let hedge_task = tokio::spawn(async move {
+                let (read, mut write) = second.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(_)) = lines.next_line().await {
+                    fail_head.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+            let _ = tokio::join!(head_task, hedge_task);
+        });
+
+        let pool = Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(6),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 2,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(60),
+                min_connections: 0,
+            },
+            Downloads::new(8),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([Provider {
+            pool,
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: corpus.articles[0].message_id.clone(),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report: Report = Arc::new(move |index, fault| {
+            let _ = tx.send((index, fault));
+        });
+        let mut reader = SegmentReader::new(client, layout, 1)
+            .with_prewarm(false)
+            .with_report(report);
+
+        let mut scratch = [0u8; 64];
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            std::future::poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(&mut scratch);
+                match Pin::new(&mut reader).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(res) => panic!("read completed before drop: {res:?}"),
+                    Poll::Pending => {
+                        if reader.hedge.is_some()
+                            && reader.pending.front().is_some_and(|f| f.failed.is_some())
+                        {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("head should fail and defer error while hedge is active");
+
+        // Abandoning the reader while the hedge is still pending must report the head's 430.
+        drop(reader);
+        assert_eq!(rx.try_recv(), Ok((0, Fault::Missing)));
+        server.abort();
     }
 }

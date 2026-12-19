@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronRight } from "lucide-react";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -49,9 +50,9 @@ function RepairRecords({ rows }: { rows: Repair[] }) {
             <Table className="border-t">
               <TableHeader>
                 <TableRow>
-                  <TableHead className="pl-4">Evidence</TableHead>
-                  <TableHead className="hidden sm:table-cell">Original source</TableHead>
-                  <TableHead className="w-32 pr-4 text-right">Checked</TableHead>
+                  <TableHead className="pl-4">{i18n.t("legacy_repairs.evidence")}</TableHead>
+                  <TableHead className="hidden sm:table-cell">{i18n.t("legacy_repairs.original_source")}</TableHead>
+                  <TableHead className="w-32 pr-4 text-right">{i18n.t("legacy_repairs.checked")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -90,8 +91,8 @@ export function LegacyRepairs() {
   return (
     <section className="mb-6 space-y-3" aria-labelledby="legacy-repairs-heading">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h2 id="legacy-repairs-heading" className="font-medium">Repairs carried over from 1.x</h2>
-        {query.data?.length === 128 && <p className="text-xs text-muted-foreground">Showing the latest 128 records</p>}
+        <h2 id="legacy-repairs-heading" className="font-medium">{i18n.t("legacy_repairs.repairs_carried_over_from_1_x")}</h2>
+        {query.data?.length === 128 && <p className="text-xs text-muted-foreground">{i18n.t("legacy_repairs.showing_the_latest_128_records")}</p>}
       </div>
       {query.isPending ? <Loading /> : query.isError ? <Failure error={query.error} /> : <RepairRecords rows={query.data} />}
     </section>

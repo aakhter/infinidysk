@@ -3,6 +3,7 @@ import {
   DndContext,
   type DragEndEvent,
   KeyboardSensor,
+  type UniqueIdentifier,
   PointerSensor,
   pointerWithin,
   rectIntersection,
@@ -13,7 +14,20 @@ import {
 } from "@dnd-kit/core";
 import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, Ellipsis, Gauge, GripVertical, Info, Loader2, Pencil, Plus, RotateCcw, Trash2, Zap } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowDownToLine,
+  ArrowUp,
+  Ellipsis,
+  Gauge,
+  GripVertical,
+  Info,
+  Loader2,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Trash2,
+} from "lucide-react";
 import {
   type CSSProperties,
   type FormEvent,
@@ -21,12 +35,14 @@ import {
   type ReactNode,
   type RefObject,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
-import { type Settings, useCatalog, useSaveSettings, useSettings } from "../settings";
+import { useCatalog, usePatchSettings, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -53,8 +69,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ago } from "../format";
+import { ago, bytes, duration, gigabytes, mbps, monthDay } from "../format";
+import type { MessageKey } from "../i18n";
 import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
+import { active, speedConnections, speedDepth } from "../speed-test";
+import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
 import { ProviderTestDialog, type TestTarget, useProviderTests } from "./provider-test-dialog";
 
@@ -64,10 +83,6 @@ type ConnectionStatus = Schemas["ProviderStatus"];
 
 const USAGE = ["provider-usage"];
 const STATUS = ["provider-status"];
-
-/** Decimal gigabytes, as providers sell quotas. */
-const gb = (n: number) => `${(n / 1e9).toFixed(n < 1e10 ? 2 : 1)} GB`;
-const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 
 /** The level under the pointer; keyboard drags have no pointer and fall back to overlap. */
 const collision: CollisionDetection = (args) => {
@@ -107,9 +122,10 @@ function lanesOf(ordered: Provider[], colors: Map<string, string>): Lane[] {
 }
 
 export function Providers({ title, description }: { title: string; description: string }) {
+  const { t } = useTranslation();
   const settings = useSettings();
   const catalog = useCatalog();
-  const save = useSaveSettings();
+  const save = usePatchSettings();
   const [editing, setEditing] = useState<Provider | null>(null);
   const tests = useProviderTests();
   const [testing, setTesting] = useState<TestTarget | null>(null);
@@ -117,6 +133,10 @@ export function Providers({ title, description }: { title: string; description: 
   const [removing, setRemoving] = useState<Provider | null>(null);
   const [dragging, setDragging] = useState(false);
   const rows = useRef(new Map<string, HTMLElement>());
+  // A move from a row menu remounts the row in its new level; focus follows it to the new row's menu button.
+  const moving = useRef<string | null>(null);
+  // A drag starts over its own level; announcing that would replace "Picked up …" in the live region.
+  const pickedUp = useRef(false);
   const usage = useQuery({
     queryKey: USAGE,
     queryFn: () => body(api.GET("/api/v1/provider-usage")),
@@ -128,6 +148,18 @@ export function Providers({ title, description }: { title: string; description: 
     refetchInterval: 5_000,
   });
   const queryClient = useQueryClient();
+  // A test spends quota and leases connections: read both again once the job it ran in ends.
+  const job = tests.data?.job;
+  const ran = useRef<string | null>(null);
+  useEffect(() => {
+    if (!job) return;
+    if (active(job.state)) ran.current = job.id;
+    else if (ran.current === job.id) {
+      ran.current = null;
+      void queryClient.invalidateQueries({ queryKey: USAGE });
+      void queryClient.invalidateQueries({ queryKey: STATUS });
+    }
+  }, [job, queryClient]);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor),
@@ -143,7 +175,7 @@ export function Providers({ title, description }: { title: string; description: 
   const view = settings.data;
   const locked = view.locked.some((path) => path === "providers" || path.startsWith("providers."));
   // Show the pending save at once, so a drop does not snap back while it saves.
-  const providers = (save.isPending ? save.variables?.providers : undefined) ?? view.settings.providers;
+  const providers = (save.isPending ? save.variables?.changes.providers : undefined) ?? view.settings.providers;
   const levels = levelsOf(providers);
   const backbones = new Map(catalog.data.backbones.map((b) => [b.id, b.name]));
   // Hue by catalog position, so a backbone keeps its color across visits.
@@ -152,30 +184,98 @@ export function Providers({ title, description }: { title: string; description: 
   );
   const lanes = lanesOf(levels.flat(), colors);
   const existing = editing !== null && providers.some((p) => p.id === editing.id);
-  const busy = tests.data?.job?.state === "running";
+  const busy = active(job?.state);
   const speeds = tests.data?.speeds ?? {};
   const add = () => {
     save.reset();
     setEditing(blankProvider(levels.length));
   };
 
-  const store = (next: Provider[], after?: () => void) => {
-    const doc: Settings = { ...view.settings, providers: compact(next) };
-    save.mutate(doc, {
+  const store = (next: Provider[], after?: () => void, settled?: () => void) => {
+    // Only the list, on the revision it was read at: a stale page must not revert the
+    // proxy or any other setting saved elsewhere.
+    save.mutate({ revision: view.revision, changes: { providers: compact(next) } }, {
       onSuccess: () => {
         void queryClient.invalidateQueries({ queryKey: STATUS });
         after?.();
       },
+      onSettled: settled,
     });
   };
+  /**
+   * After a menu move saves or fails, a failed save puts the row back in its old level and remounts it, which drops
+   * the focus its menu button had. Give focus to the row's menu button again, but only when focus was lost: the user
+   * may have moved on while the save ran.
+   */
+  const keepFocus = (id: UniqueIdentifier) => () =>
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active && active !== document.body && active.isConnected) return;
+      rows.current.get(String(id))?.querySelector<HTMLElement>("[data-row-menu]")?.focus();
+    });
+  const nameOf = (id: UniqueIdentifier) => providers.find((p) => p.id === id)?.name ?? "";
+  const levelOf = (id: UniqueIdentifier) => levels.findIndex((level) => level.some((p) => p.id === id));
+  /** The level a drop on `over` moves provider `id` to, or null when it stays where it is. */
+  const targetOf = (id: UniqueIdentifier, over: UniqueIdentifier | undefined): number | null => {
+    if (over === undefined) return null;
+    const from = levelOf(id);
+    const to = over === "new" ? levels.length : Number(over);
+    // Alone on the last level, a new level is the same level.
+    const alone = from === levels.length - 1 && levels[from]?.length === 1;
+    return from < 0 || to === from || (to === levels.length && alone) ? null : to;
+  };
+  /** The list after moving a provider to level `target` (`levels.length` is a new level). */
+  const moved = (id: UniqueIdentifier, target: number) =>
+    // On compacted priorities, so level index and priority agree. Compacting again closes any gap the move leaves.
+    compact(compact(providers).map((p) => (p.id === id ? { ...p, priority: target } : p)));
+  /** Moves a provider to level `target` and saves at once, like a drop. */
+  const move = (id: UniqueIdentifier, target: number, settled?: () => void) =>
+    store(moved(id, target), undefined, settled);
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     setDragging(false);
-    if (!over) return;
-    const target = over.id === "new" ? levels.length : Number(over.id);
-    const moved = providers.find((p) => p.id === active.id);
-    if (!moved || moved.priority === target) return;
-    // Compacting closes any gap the move leaves behind.
-    store(providers.map((p) => (p.id === moved.id ? { ...p, priority: target } : p)));
+    const target = targetOf(active.id, over?.id);
+    if (target !== null) move(active.id, target);
+  };
+  // Screen readers hear provider and level names; a cancel never sounds like a save.
+  const stays = (id: UniqueIdentifier, cancelled: boolean) => {
+    const name = nameOf(id);
+    const level = levelOf(id);
+    if (cancelled)
+      return level === 0
+        ? t("providers.dnd.cancelled_primary", { name })
+        : t("providers.dnd.cancelled_fallback", { name, level });
+    return level === 0 ? t("providers.dnd.stays_primary", { name }) : t("providers.dnd.stays_fallback", { name, level });
+  };
+  const accessibility = {
+    screenReaderInstructions: { draggable: t("providers.dnd.instructions") },
+    announcements: {
+      onDragStart: ({ active }: { active: { id: UniqueIdentifier } }) => {
+        pickedUp.current = true;
+        const name = nameOf(active.id);
+        const level = levelOf(active.id);
+        return level === 0 ? t("providers.dnd.start_primary", { name }) : t("providers.dnd.start_fallback", { name, level });
+      },
+      onDragOver: ({ active, over }: { active: { id: UniqueIdentifier }; over: { id: UniqueIdentifier } | null }) => {
+        const name = nameOf(active.id);
+        const first = pickedUp.current;
+        pickedUp.current = false;
+        if (first && over && String(over.id) === String(levelOf(active.id))) return undefined;
+        if (!over) return t("providers.dnd.over_none", { name });
+        if (over.id === "new") return t("providers.dnd.over_new", { name });
+        const level = Number(over.id);
+        return level === 0 ? t("providers.dnd.over_primary", { name }) : t("providers.dnd.over_fallback", { name, level });
+      },
+      onDragEnd: ({ active, over }: { active: { id: UniqueIdentifier }; over: { id: UniqueIdentifier } | null }) => {
+        const name = nameOf(active.id);
+        const target = targetOf(active.id, over?.id);
+        if (target === null) return stays(active.id, false);
+        if (target === levels.length) return t("providers.dnd.moved_new", { name });
+        // The level it lands on once the move closes gaps: the last provider of Primary dropped on Fallback 1 is Primary.
+        const level = moved(active.id, target).find((p) => p.id === active.id)?.priority ?? target;
+        return level === 0 ? t("providers.dnd.moved_primary", { name }) : t("providers.dnd.moved_fallback", { name, level });
+      },
+      onDragCancel: ({ active }: { active: { id: UniqueIdentifier } }) => stays(active.id, true),
+    },
   };
   const onSave = (provider: Provider) => {
     const next = existing ? providers.map((p) => (p.id === provider.id ? provider : p)) : [...providers, provider];
@@ -188,59 +288,48 @@ export function Providers({ title, description }: { title: string; description: 
       description={description}
       actions={
         <>
-          {busy ? (
-            <Button variant="outline" onClick={() => setTesting({ id: null, view: true })}>
-              <Loader2 className="animate-spin" />
-              Test running
-            </Button>
-          ) : (
-            <Button
-              variant="outline"
-              disabled={locked || !providers.some((p) => p.enabled)}
-              onClick={() => setTesting({ id: null })}
-            >
-              <Zap />
-              Auto-tune pipeline
+          {job && (
+            <Button variant="outline" onClick={() => setTesting({ view: true, job: job.id })}>
+              {busy ? <Loader2 className="animate-spin" /> : <Gauge />}
+              {busy ? t("providers.test_running") : t("providers.last_test")}
             </Button>
           )}
           <Button disabled={locked} onClick={add}>
             <Plus />
-            Add provider
+            {t("providers.add")}
           </Button>
         </>
       }
     >
       <p className="text-muted-foreground">
-        Providers on one level share the load; the next level only fetches articles the levels above it miss.{" "}
-        <InfoTip label="About backbones">
-          Providers on the same backbone store the same articles, so a miss on one counts for all.
-        </InfoTip>
+        {t("providers.intro")} <InfoTip label={t("providers.backbones.label")}>{t("providers.backbones.tip")}</InfoTip>
       </p>
       {locked && (
         <Alert>
           <Info />
-          <AlertDescription>Providers are set by environment variables and cannot be changed here.</AlertDescription>
+          <AlertDescription>{t("providers.locked")}</AlertDescription>
         </Alert>
       )}
       {save.isError && editing === null && <Failure error={save.error} />}
 
       {providers.length === 0 ? (
         <Empty
-          title="No providers yet"
+          title={t("providers.empty.title")}
           action={
             !locked && (
               <Button variant="outline" onClick={add}>
                 <Plus />
-                Add provider
+                {t("providers.add")}
               </Button>
             )
           }
         >
-          Add a Usenet provider to start importing and streaming.
+          {t("providers.empty.description")}
         </Empty>
       ) : (
         <DndContext
           sensors={sensors}
+          accessibility={accessibility}
           collisionDetection={collision}
           onDragStart={() => setDragging(true)}
           onDragCancel={() => setDragging(false)}
@@ -255,10 +344,10 @@ export function Providers({ title, description }: { title: string; description: 
                 {i > 0 && (
                   <div className="text-muted-foreground flex items-center gap-1.5 py-1.5 pl-4 text-xs">
                     <ArrowDown className="size-3.5" />
-                    Articles still missing
+                    {t("providers.level.still_missing")}
                   </div>
                 )}
-                <Level id={String(i)} title={i === 0 ? "Primary" : `Fallback ${i}`} disabled={locked}>
+                <Level id={String(i)} title={i === 0 ? t("providers.level.primary") : t("providers.level.fallback", { level: i })} disabled={locked || save.isPending}>
                   {level.map((p) => {
                     const twin = levels
                       .slice(0, i)
@@ -276,16 +365,17 @@ export function Providers({ title, description }: { title: string; description: 
                         usage={usage.data?.providers[p.id]}
                         status={status.data?.find((s) => s.id === p.id)}
                         disabled={locked}
+                        saving={save.isPending}
                       >
                         <IconButton
-                          label={`Speed test ${p.name}`}
+                          label={t("providers.row.speed_test", { name: p.name })}
                           disabled={busy}
-                          onClick={() => setTesting({ id: p.id, name: p.name })}
+                          onClick={() => setTesting({ view: false, id: p.id, name: p.name, enabled: p.enabled })}
                         >
                           <Gauge />
                         </IconButton>
                         <IconButton
-                          label={`Edit ${p.name}`}
+                          label={t("providers.row.edit", { name: p.name })}
                           disabled={locked}
                           onClick={() => {
                             save.reset();
@@ -297,22 +387,70 @@ export function Providers({ title, description }: { title: string; description: 
                         {(p.quota || !locked) && (
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
-                              <IconButton label={`More actions for ${p.name}`}>
+                              <IconButton data-row-menu label={t("common.more_actions", { name: p.name })}>
                                 <Ellipsis />
                               </IconButton>
                             </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
+                            <DropdownMenuContent
+                              align="end"
+                              onCloseAutoFocus={(event) => {
+                                if (moving.current !== p.id) return;
+                                moving.current = null;
+                                const next = rows.current.get(p.id)?.querySelector<HTMLElement>("[data-row-menu]");
+                                if (!next) return;
+                                event.preventDefault();
+                                next.focus();
+                              }}
+                            >
+                              {/* The same moves as drag and drop, without dragging. */}
+                              {!locked && i > 0 && (
+                                <DropdownMenuItem
+                                  disabled={save.isPending}
+                                  onSelect={() => {
+                                    moving.current = p.id;
+                                    move(p.id, i - 1, keepFocus(p.id));
+                                  }}
+                                >
+                                  <ArrowUp />
+                                  {t("providers.row.move_up")}
+                                </DropdownMenuItem>
+                              )}
+                              {!locked && i < levels.length - 1 && (
+                                <DropdownMenuItem
+                                  disabled={save.isPending}
+                                  onSelect={() => {
+                                    moving.current = p.id;
+                                    move(p.id, i + 1, keepFocus(p.id));
+                                  }}
+                                >
+                                  <ArrowDown />
+                                  {t("providers.row.move_down")}
+                                </DropdownMenuItem>
+                              )}
+                              {!locked && (i < levels.length - 1 || level.length > 1) && (
+                                <DropdownMenuItem
+                                  disabled={save.isPending}
+                                  onSelect={() => {
+                                    moving.current = p.id;
+                                    move(p.id, levels.length, keepFocus(p.id));
+                                  }}
+                                >
+                                  <ArrowDownToLine />
+                                  {t("providers.row.move_new")}
+                                </DropdownMenuItem>
+                              )}
+                              {!locked && (levels.length > 1 || level.length > 1) && <DropdownMenuSeparator />}
                               {p.quota && (
                                 <DropdownMenuItem onSelect={() => setResetting(p)}>
                                   <RotateCcw />
-                                  Reset usage
+                                  {t("providers.reset.action")}
                                 </DropdownMenuItem>
                               )}
                               {p.quota && !locked && <DropdownMenuSeparator />}
                               {!locked && (
                                 <DropdownMenuItem variant="destructive" onSelect={() => setRemoving(p)}>
                                   <Trash2 />
-                                  Remove
+                                  {t("common.remove")}
                                 </DropdownMenuItem>
                               )}
                             </DropdownMenuContent>
@@ -329,6 +467,10 @@ export function Providers({ title, description }: { title: string; description: 
           </div>
         </DndContext>
       )}
+      <ProviderProxy
+        view={view}
+        locked={(path) => view.locked.some((l) => l === path || path.startsWith(`${l}.`) || l.startsWith(`${path}.`))}
+      />
 
       <ProviderSheet
         provider={editing}
@@ -344,16 +486,16 @@ export function Providers({ title, description }: { title: string; description: 
       <AlertDialog open={removing !== null} onOpenChange={(open) => !open && setRemoving(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Remove {removing?.name}?</AlertDialogTitle>
-            <AlertDialogDescription>Imports and playback stop using this provider right away.</AlertDialogDescription>
+            <AlertDialogTitle>{t("providers.remove.title", { name: removing?.name })}</AlertDialogTitle>
+            <AlertDialogDescription>{t("providers.remove.description")}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
               onClick={() => removing && store(providers.filter((x) => x.id !== removing.id))}
             >
-              Remove
+              {t("common.remove")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -364,6 +506,7 @@ export function Providers({ title, description }: { title: string; description: 
 
 /** Starts a provider's usage over, optionally from an amount already used and with today as the reset day. */
 function ResetUsageDialog({ provider, locked, onClose }: { provider: Provider | null; locked: boolean; onClose: () => void }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const [used, setUsed] = useState("");
   const [today, setToday] = useState(false);
@@ -392,26 +535,27 @@ function ResetUsageDialog({ provider, locked, onClose }: { provider: Provider | 
       <DialogContent className="sm:max-w-md">
         <form className="space-y-4" onSubmit={submit}>
           <DialogHeader>
-            <DialogTitle>Reset usage of {provider?.name}</DialogTitle>
-            <DialogDescription>Usage starts over from now. A provider that hit its quota is used again right away.</DialogDescription>
+            <DialogTitle>{t("providers.reset.title", { name: provider?.name })}</DialogTitle>
+            <DialogDescription>{t("providers.reset.description")}</DialogDescription>
           </DialogHeader>
-          <Field id="used" label="Already used (GB)" hint="Data used elsewhere this period, if any.">
+          <Field id="used" label={t("providers.reset.used")} hint={t("providers.reset.used_hint")}>
+            {/* A number. i18next-instrument-ignore-next-line */}
             <Input id="used" type="number" min={0} step="any" placeholder="0" value={used} onChange={(e) => setUsed(e.target.value)} />
           </Field>
           {monthly && !locked && (
             <div className="flex items-center gap-3">
               <Switch id="today" checked={today} onCheckedChange={setToday} />
-              <Label htmlFor="today">Make today the monthly reset day</Label>
+              <Label htmlFor="today">{t("providers.reset.today")}</Label>
             </div>
           )}
           {reset.isError && <Failure error={reset.error} />}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button disabled={reset.isPending}>
               {reset.isPending && <Loader2 className="animate-spin" />}
-              Reset usage
+              {t("providers.reset.action")}
             </Button>
           </DialogFooter>
         </form>
@@ -421,6 +565,7 @@ function ResetUsageDialog({ provider, locked, onClose }: { provider: Provider | 
 }
 
 function UsageLine({ usage }: { usage: Usage }) {
+  const { t } = useTranslation();
   const share = usage.cap ? Math.min(1, usage.used / usage.cap) : 0;
   return (
     <div className="mt-1.5 flex items-center gap-2 text-xs">
@@ -433,10 +578,12 @@ function UsageLine({ usage }: { usage: Usage }) {
         </div>
       )}
       <span className="text-muted-foreground truncate tabular-nums">
-        {usage.cap != null ? `${gb(usage.used)} of ${gb(usage.cap)}` : `${gb(usage.used)} since ${day(usage.since)}`}
-        {usage.resets_at != null && usage.cap != null && ` · resets ${day(usage.resets_at)}`}
+        {usage.cap != null
+          ? t("providers.usage.of_cap", { used: gigabytes(usage.used), cap: gigabytes(usage.cap) })
+          : t("providers.usage.since", { used: bytes(usage.used), date: monthDay(usage.since) })}
+        {usage.resets_at != null && usage.cap != null && ` · ${t("providers.usage.resets", { date: monthDay(usage.resets_at) })}`}
       </span>
-      {usage.exhausted && <Badge variant="destructive">Quota used up</Badge>}
+      {usage.exhausted && <Badge variant="destructive">{t("providers.usage.exhausted")}</Badge>}
     </div>
   );
 }
@@ -508,6 +655,7 @@ function Lanes({ lanes, rows, hidden }: { lanes: Lane[]; rows: RefObject<Map<str
 }
 
 function NewLevel() {
+  const { t } = useTranslation();
   const { setNodeRef, isOver } = useDroppable({ id: "new" });
   return (
     <div
@@ -517,31 +665,98 @@ function NewLevel() {
         isOver ? "border-primary text-primary bg-primary/5" : "text-muted-foreground",
       )}
     >
-      Drop here to make a new fallback level
+      {t("providers.level.drop_new")}
     </div>
   );
 }
 
-const connection: Record<ConnectionStatus["state"], { tone: Tone; label: string; hint: string }> = {
-  connected: { tone: "success", label: "Connected", hint: "Logged in; the last connection opened fine." },
-  waiting: { tone: "muted", label: "Not connected yet", hint: "Nothing has needed this provider since it was saved." },
-  paused: { tone: "warning", label: "Paused", hint: "Requests failed, so this provider rests before the next try." },
-  failing: { tone: "destructive", label: "Can't connect", hint: "No connection could be opened; the reason is below." },
+const connectionTones: Record<ConnectionStatus["state"], Tone> = {
+  connected: "success",
+  waiting: "muted",
+  paused: "warning",
+  failing: "destructive",
+  login_rejected: "destructive",
 };
 
-function ConnectionState({ status }: { status: ConnectionStatus }) {
-  const { tone, label, hint } = connection[status.state];
-  const wait = status.open_for_ms != null ? ` · ${Math.ceil(status.open_for_ms / 1000)} s` : "";
+const connectionLabels: Record<ConnectionStatus["state"], MessageKey> = {
+  connected: "providers.connection.connected",
+  waiting: "providers.connection.waiting",
+  paused: "providers.connection.paused",
+  failing: "providers.connection.failing",
+  login_rejected: "providers.connection.login_rejected",
+};
+
+const connectionHints: Record<ConnectionStatus["state"], MessageKey> = {
+  connected: "providers.connection_hint.connected",
+  waiting: "providers.connection_hint.waiting",
+  paused: "providers.connection_hint.paused",
+  failing: "providers.connection_hint.failing",
+  login_rejected: "providers.connection_hint.login_rejected",
+};
+
+/** The status, and its meaning in an `InfoTip`, which opens on tap and focus too. */
+function ConnectionState({ name, status }: { name: string; status: ConnectionStatus }) {
+  const { t } = useTranslation();
+  const tone = connectionTones[status.state];
+  const label = t(connectionLabels[status.state]);
+  const hint = t(connectionHints[status.state]);
+  const left = status.open_for_ms ?? status.retry_in_ms;
+  const wait = left != null ? ` · ${duration(Math.ceil(left / 1000))}` : "";
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span tabIndex={0} className="text-xs">
-          <Status tone={tone}>{`${label}${wait}`}</Status>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent>{hint}</TooltipContent>
-    </Tooltip>
+    <span className="inline-flex items-center gap-1.5 text-xs">
+      <Status tone={tone}>{`${label}${wait}`}</Status>
+      <InfoTip label={t("providers.connection.about", { name })}>{hint}</InfoTip>
+    </span>
   );
+}
+
+/** Tries a login now instead of at the next automatic try; a refused one keeps waiting. */
+function RetryLogin({ provider }: { provider: Provider }) {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const retry = useMutation({
+    mutationFn: () => body(api.POST("/api/v1/providers/{id}/retry", { params: { path: { id: provider.id } } })),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: STATUS }),
+  });
+  // The status line shows a refused login's reason; only a failed request needs its own.
+  const failed = retry.isError ? retry.error.message : null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-1">
+      <Button size="xs" variant="outline" disabled={retry.isPending} onClick={() => retry.mutate()}>
+        {retry.isPending ? <Loader2 className="animate-spin" /> : <RotateCcw />}
+        {retry.isPending ? t("providers.retry_login.pending") : t("providers.retry_login.action")}
+      </Button>
+      {failed && (
+        <span role="alert" lang="en" className="text-destructive text-xs">
+          {failed}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/**
+ * What a stored speed covered, when it differs from the provider now: the connections that delivered data, those kept
+ * for playback and the configured limit when they cover fewer than configured or the limit changed, another depth, the
+ * download limit it ran under or ignored, and repeated test articles. An older record without counts says nothing.
+ */
+function SpeedDetails({ speed, provider }: { speed: Schemas["Speed"]; provider: Provider }) {
+  const { t } = useTranslation();
+  const connections = speedConnections(speed, provider.max_connections);
+  const depth = speedDepth(speed, provider.pipeline_depth);
+  const repeats = speed.repeats ?? 0;
+  const reserved = connections?.reserved ?? 0;
+  const parts = [
+    connections && t("providers.row.speed_productive", { count: connections.productive }),
+    reserved > 0 && t("providers.row.speed_reserved", { count: reserved }),
+    connections && t("providers.row.speed_configured", { count: connections.configured }),
+    depth != null && t("providers.row.speed_depth", { depth }),
+    speed.limit_mb_per_s != null && t("providers.row.speed_limit", { rate: mbps(speed.limit_mb_per_s, 0) }),
+    speed.ignore_download_limit === true && t("providers.row.speed_limit_ignored"),
+    repeats > 0 && t("providers.row.speed_repeats", { count: repeats }),
+  ].filter(Boolean);
+  // Separate details, joined as everywhere else (DESIGN.md › Copywriting).
+  return parts.length > 0 ? ` · ${parts.join(" · ")}` : null;
 }
 
 function Row({
@@ -554,6 +769,7 @@ function Row({
   usage,
   status,
   disabled,
+  saving,
   children,
 }: {
   provider: Provider;
@@ -566,10 +782,14 @@ function Row({
   usage: Usage | undefined;
   /** Absent for disabled providers. */
   status: ConnectionStatus | undefined;
+  /** Locked settings: no handle at all. */
   disabled: boolean;
+  /** A save is pending: the handle stays (it may hold focus after a keyboard drop) but cannot drag, so no move saves on a stale revision. */
+  saving: boolean;
   children: ReactNode;
 }) {
-  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: provider.id, disabled });
+  const { t } = useTranslation();
+  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: provider.id, disabled: disabled || saving });
   const track = useCallback(
     (el: HTMLElement | null) => {
       setNodeRef(el);
@@ -588,26 +808,27 @@ function Row({
       )}
     >
       {!disabled && (
-        <Tooltip>
+        // Closed while dragging, so the tip does not cover the row it moves with.
+        <Tooltip open={isDragging ? false : undefined}>
           <TooltipTrigger asChild>
             <button
               type="button"
-              className="text-muted-foreground/60 hover:text-foreground -m-1.5 cursor-grab touch-none p-1.5 active:cursor-grabbing"
-              aria-label={`Move ${provider.name}`}
+              className="text-muted-foreground hover:text-foreground -m-1.5 cursor-grab touch-none p-1.5 active:cursor-grabbing aria-disabled:cursor-default"
+              aria-label={t("providers.row.move", { name: provider.name })}
               {...attributes}
               {...listeners}
             >
               <GripVertical className="size-4" />
             </button>
           </TooltipTrigger>
-          <TooltipContent>Drag to another level</TooltipContent>
+          <TooltipContent>{t("providers.row.drag")}</TooltipContent>
         </Tooltip>
       )}
       <div className={cn("min-w-0 flex-1", !provider.enabled && "opacity-60")}>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           {/* Badges wrap below a long name instead of squeezing it. */}
           <span className="max-w-full shrink-0 truncate font-medium">{provider.name}</span>
-          {!provider.enabled && <Badge variant="outline">Disabled</Badge>}
+          {!provider.enabled && <Badge variant="outline">{t("common.disabled")}</Badge>}
           {backbone && (
             <Badge variant="secondary">
               {/* A bar like its lane, so it never reads as a status dot. */}
@@ -615,29 +836,48 @@ function Row({
               {backbone}
             </Badge>
           )}
-          {provider.enabled && status && <ConnectionState status={status} />}
+          {provider.enabled && status && <ConnectionState name={provider.name} status={status} />}
         </div>
-        <div className="text-muted-foreground truncate font-mono text-xs">
+        <div className="text-muted-foreground font-mono text-xs wrap-anywhere sm:truncate">
           {provider.username && `${provider.username}@`}
           {provider.hostname}:{provider.port}
         </div>
-        <div className="text-muted-foreground truncate text-xs">
-          {provider.max_connections} connections · depth {provider.pipeline_depth}
-          {provider.tls ? "" : " · no TLS"}
-          {speed && (
-            <span title={`Last speed test ${ago(speed.at)}`}>
-              {" · "}
-              <span className="text-foreground tabular-nums">{speed.mb_per_s.toFixed(1)} MB/s</span> {ago(speed.at)}
-            </span>
-          )}
+        <div className="text-muted-foreground text-xs sm:truncate">
+          {t("providers.connections_depth", { count: provider.max_connections, depth: provider.pipeline_depth })}
+          {provider.tls ? "" : ` · ${t("providers.row.no_tls")}`}
         </div>
-        {twin && (
+        {speed && (
           <div className="text-muted-foreground text-xs">
-            Same backbone as {twin}: covers its outages, not its missing articles
+            <span title={t("providers.row.speed_title", { when: ago(speed.at) })}>
+              <Trans
+                i18nKey={
+                  speed.route === "socks5"
+                    ? "providers.row.speed_socks5"
+                    : speed.route
+                      ? "providers.row.speed_direct"
+                      : "providers.row.speed"
+                }
+                values={{ rate: mbps(speed.mb_per_s), when: ago(speed.at) }}
+                components={{ rate: <span className="text-foreground tabular-nums" /> }}
+              />
+            </span>
+            <SpeedDetails speed={speed} provider={provider} />
           </div>
         )}
-        {provider.enabled && status?.state === "failing" && status.error && (
-          <div className="text-destructive text-xs">{status.error}</div>
+        {twin && (
+          <div className="text-muted-foreground text-xs">
+            {t("providers.row.twin", { name: twin })}
+          </div>
+        )}
+        {provider.enabled && (status?.state === "failing" || status?.state === "login_rejected") && (
+          <>
+            {status.error && (
+              <div lang="en" className="text-destructive text-xs">
+                {status.error}
+              </div>
+            )}
+            <RetryLogin provider={provider} />
+          </>
         )}
         {usage && <UsageLine usage={usage} />}
       </div>

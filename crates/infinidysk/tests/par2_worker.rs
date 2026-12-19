@@ -1,5 +1,5 @@
 //! Durable automatic local repair against real SQLite, NNTP and the shared VFS.
-use infinidysk::repair::worker::{Settings, Worker};
+use infinidysk::repair::fork_worker::{Settings, Worker};
 use infinidysk_core::{
     BlobId, FileMeta, ItemId, ItemKind, NzbFile, Par2Proof, Segment, Segments, blob,
 };
@@ -7,7 +7,7 @@ use infinidysk_db::{Db, HealthState, Item, Recheck};
 use infinidysk_health::{Health, Settings as HealthSettings, UnownedAction};
 use infinidysk_native_cache::repair::{Error as StoreError, Revision, Store};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_par2::repair::RecoverySet;
+use infinidysk_par2::fork_repair::RecoverySet;
 use infinidysk_stream::{Budget, Cache};
 use infinidysk_testkit::{LoopbackServer, post};
 use infinidysk_vfs::{Delivery, Origin, Vfs};
@@ -96,6 +96,7 @@ async fn setup_with_damage(
             target = Some(FileMeta::Nzb(NzbFile {
                 segments,
                 proof: imported_proof.then(|| Par2Proof {
+                    set_id: None,
                     file_length: desc.length,
                     file_md5: desc.hash,
                     md5_16k: desc.hash_16k,
@@ -200,7 +201,7 @@ async fn setup_with_damage(
         backbone: None,
     }]));
     let store = Store::open(&path.join("repair")).await.expect("store");
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     if let Some(fail) = witness {
         assert!(store.set_witness(Arc::new(move |_, _| {
             let fail = fail.clone();
@@ -214,9 +215,9 @@ async fn setup_with_damage(
         })));
     }
     let cache = Arc::new(Cache::new(true, 4 << 20));
-    client.set_sink(Box::new({
+    client.set_revision_sink(Box::new({
         let cache = cache.clone();
-        move |id, _, body, _, stamp| cache.insert_revision(id, stamp, body.data.clone())
+        move |id, _, body, _, stamp| cache.insert_revision(id, stamp, body)
     }));
     let vfs = Arc::new(
         Vfs::new(

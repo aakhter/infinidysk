@@ -1051,7 +1051,7 @@ fn group(rows: &[Row<'_>]) -> Vec<Group> {
         })
         .collect()
 }
-#[utoipa::path(get,operation_id="plex_library_browser",path="/api/v1/plex/servers/{id}/browse",params(("id"=String,Path),Browse),responses((status=200,body=Page)))]
+#[utoipa::path(get,operation_id="plex_library_browser", tag = "library", summary = "Browse a Plex library",path="/api/v1/plex/servers/{id}/browse",params(("id"=String,Path),Browse),responses((status=200,body=Page)))]
 pub async fn browse(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<String>,
@@ -1243,7 +1243,7 @@ pub struct Resolve {
     pub snapshot: String,
     pub key: String,
 }
-#[utoipa::path(post,operation_id="plex_library_resolve",path="/api/v1/plex/servers/{id}/browse/resolve",params(("id"=String,Path)),request_body=Resolve,responses((status=200,body=LibraryFile)))]
+#[utoipa::path(post,operation_id="plex_library_resolve", tag = "library", summary = "Find imported files for Plex library entries",path="/api/v1/plex/servers/{id}/browse/resolve",params(("id"=String,Path)),request_body=Resolve,responses((status=200,body=LibraryFile)))]
 pub async fn resolve(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<String>,
@@ -1343,7 +1343,7 @@ pub async fn resolve(
     }))
 }
 
-#[utoipa::path(get,operation_id="plex_library_artwork",path="/api/v1/plex/servers/{id}/artwork/{key}",params(("id"=String,Path),("key"=String,Path)),responses((status=200,description="Plex artwork"),(status=204,description="No artwork")))]
+#[utoipa::path(get,operation_id="plex_library_artwork", tag = "library", summary = "Read Plex library artwork",path="/api/v1/plex/servers/{id}/artwork/{key}",params(("id"=String,Path),("key"=String,Path)),responses((status=200,description="Plex artwork"),(status=204,description="No artwork")))]
 pub async fn artwork(
     State(admin): State<Arc<Admin>>,
     Path((id, key)): Path<(String, String)>,

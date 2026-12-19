@@ -159,7 +159,7 @@ impl Health {
         Ok(retired)
     }
     async fn retire_legacy_source(&self, row: &LegacyRepairHold) -> Result<bool, Error> {
-        use infinidysk_core::{FileMeta, ItemId};
+        use infinidysk_core::ItemId;
         use infinidysk_nntp::RepairRevision;
         use sha2::{Digest as _, Sha256};
         let maintenance = self.db.write_permit().await;
@@ -224,10 +224,7 @@ impl Health {
         {
             return Ok(false);
         }
-        let runs = match &meta {
-            FileMeta::Nzb(f) => vec![&f.segments],
-            FileMeta::Multipart(f) => f.parts.iter().map(|p| &p.segments).collect(),
-        };
+        let runs = meta.segment_lists();
         if runs.iter().any(|r| {
             r.items
                 .iter()

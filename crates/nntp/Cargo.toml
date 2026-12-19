@@ -1,3 +1,5 @@
+
+
 [package]
 name = "infinidysk-nntp"
 description = "NNTP client for streaming yEnc article bodies from Usenet providers"
@@ -11,12 +13,13 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 infinidysk-core.workspace = true
-infinidysk-yenc.workspace = true
+simd-yenc.workspace = true
+nix = { workspace = true, features = ["dir", "fs"] }
+sha2.workspace = true
 rustls.workspace = true
 socket2.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
@@ -27,7 +30,8 @@ toml.workspace = true
 
 [dev-dependencies]
 infinidysk-testkit.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

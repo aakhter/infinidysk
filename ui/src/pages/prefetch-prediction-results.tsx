@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { FileLink } from "../file-link";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
@@ -107,12 +108,12 @@ export function PredictionResults({
     </select>
   );
   return (
-    <section aria-label="Prediction results" className="space-y-3">
+    <section aria-label={i18n.t("prefetch_prediction_results.prediction_results")} className="space-y-3">
       <div className="flex flex-wrap gap-2 rounded-lg border bg-card p-3">
         <Input
           type="search"
-          aria-label="Search predictions"
-          placeholder="Search predicted files…"
+          aria-label={i18n.t("prefetch_prediction_results.search_predictions")}
+          placeholder={i18n.t("prefetch_prediction_results.search_predicted_files")}
           className="min-w-40 flex-1"
           value={search}
           onChange={(e) => {
@@ -156,9 +157,7 @@ export function PredictionResults({
             coverage.refresh();
           }}
           disabled={coverage.pending}
-        >
-          Check cache coverage
-        </Button>
+        >{i18n.t("prefetch_prediction_results.check_cache_coverage")}{" "}</Button>
         <Button
           size="sm"
           variant="ghost"
@@ -169,9 +168,7 @@ export function PredictionResults({
             setFilter("all");
             setPage(0);
           }}
-        >
-          Clear filters
-        </Button>
+        >{i18n.t("prefetch_prediction_results.clear_filters")}{" "}</Button>
       </div>
       <div className="flex flex-wrap gap-2">
         {Object.entries(labels).map(([key, label]) => (
@@ -195,11 +192,8 @@ export function PredictionResults({
         ))}
       </div>
       {coverage.pending && (
-        <p role="status" className="text-xs text-muted-foreground">
-          Checking current coverage · {coverage.results.size} of{" "}
-          {coverage.total} files. A completed warming attempt does not guarantee
-          current coverage.
-        </p>
+        <p role="status" className="text-xs text-muted-foreground">{i18n.t("prefetch_prediction_results.checking_current_coverage")}{" "}{coverage.results.size}{" "}{i18n.t("prefetch_prediction_results.of")}{" "}
+          {coverage.total}{" "}{i18n.t("prefetch_prediction_results.files_a_completed_warming_attempt_does_not")}{" "}</p>
       )}
       <div className="overflow-hidden rounded-lg border bg-card">
         {filtered.slice(safePage * 25, (safePage + 1) * 25).map((g) => {
@@ -259,14 +253,12 @@ export function PredictionResults({
           );
         })}
         {!filtered.length && (
-          <div className="p-8 text-center text-sm text-muted-foreground">
-            No predictions match these filters.
-          </div>
+          <div className="p-8 text-center text-sm text-muted-foreground">{i18n.t("prefetch_prediction_results.no_predictions_match_these_filters")}{" "}</div>
         )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <p>
-          {filtered.length} predicted files · Page {safePage + 1} of{" "}
+          {filtered.length}{" "}{i18n.t("prefetch_prediction_results.predicted_files_page")}{" "}{safePage + 1}{" "}{i18n.t("prefetch_prediction_results.of")}{" "}
           {Math.max(1, Math.ceil(filtered.length / 25))}
         </p>
         <div className="flex gap-2">
@@ -275,17 +267,13 @@ export function PredictionResults({
             variant="outline"
             disabled={!safePage}
             onClick={() => setPage(safePage - 1)}
-          >
-            Previous predictions
-          </Button>
+          >{i18n.t("prefetch_prediction_results.previous_predictions")}{" "}</Button>
           <Button
             size="sm"
             variant="outline"
             disabled={(safePage + 1) * 25 >= filtered.length}
             onClick={() => setPage(safePage + 1)}
-          >
-            Next predictions
-          </Button>
+          >{i18n.t("prefetch_prediction_results.next_predictions")}{" "}</Button>
         </div>
       </div>
     </section>

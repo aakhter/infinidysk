@@ -231,7 +231,7 @@ The design system for the web UI in `ui/`. Agents read it before adding or chang
 3. Roles, patterns, copy and accessibility rules follow the [Supabase Design System](https://supabase.com/design-system) used by Supabase Studio, translated to this stack. Names in parentheses, like (`FormItemLayout`), are the Supabase source; use the repo building block named next to them.
 4. Values come from this file, not from Supabase. Studio uses 26px buttons, 24px page titles and 16px table cell padding; this UI uses the sizes below. Do not "correct" them toward Supabase.
 
-**Stack.** React 19 and Vite, shadcn/ui (`radix-nova` style) on Tailwind CSS v4, Radix primitives, lucide-react, sonner, TanStack Query, React Router. There is no form library, chart library or Markdown renderer; the patterns below say what to use instead.
+**Stack.** React 19 and Vite, shadcn/ui (`radix-nova` style) on Tailwind CSS v4, Radix primitives, lucide-react, sonner, TanStack Query, React Router, i18next with react-i18next. There is no form library, chart library or Markdown renderer; the patterns below say what to use instead.
 
 ## Overview
 
@@ -264,7 +264,7 @@ The palette is the one already implemented in the app; keep it. It comes from th
 | Divider | `border` | Every 1px divider (`border`, `border-b`, `divide-y` default to it) |
 | Control outline | `input` | Inputs, selects, tag inputs, outline toggles, switch off-track |
 | Accent | `primary` | Main action, links, selection, in-progress state, health checks series |
-| Focus | `ring` | Focus rings (`ring-ring/50`, `outline-ring/50`) |
+| Focus | `ring` | Focus rings (`border-ring` with `ring-ring/50`; the base `outline-ring`) |
 | Status | `success`, `warning`, `destructive`; `success-text`, `warning-text` | Healthy or completed; degraded or needs a look; failed, blocking or destructive. The `-text` pair is for status-colored text |
 | Data | `chart-playback`, `chart-imports`, `stall-*`, backbone hues | Chart series and categories (Data palettes) |
 | Shell | `sidebar`, `sidebar-foreground`, `sidebar-accent`, `sidebar-accent-foreground`, `sidebar-primary`, `sidebar-border`, `sidebar-ring` | Sidebar and mobile top bar |
@@ -303,7 +303,7 @@ Charts reuse the theme tokens, and two categorical sets have fixed colors of the
 | Imports (workload), provider throughput | `chart-imports` |
 | Stalls, missing articles | `warning` |
 | Errors, failures, outages | `destructive` |
-| Rescue reasons, in order | `warning`, `destructive`, `chart-imports`, `primary`, `muted-foreground` |
+| Rescue reasons, by reason (never by rank) | not found `warning`, timed out `destructive`, corrupt `chart-imports`, network `primary`, every other reason `muted-foreground` |
 
 Stall causes on trace timelines (`causes` in `pages/traces.tsx`):
 
@@ -337,7 +337,7 @@ WCAG 2 ratios computed from the oklch values (sRGB):
 | `success` | 3.9:1 | 7.7:1 | No; use `success-text`. Icons, dots, borders |
 | `warning` | 2.9:1 | 9.4:1 | No; use `warning-text`. Icons only beside a label in light |
 | `success-text` | 5.5:1 (4.7:1 on its `/15` tint) | 7.7:1 | Yes |
-| `warning-text` | 5.8:1 (5.3:1 on `muted`, 4.8:1 on its `/15` tint over `sidebar`) | 9.4:1 | Yes |
+| `warning-text` | 5.8:1 (5.3:1 on `muted`; on its `/10` tint, 5.0:1 over `sidebar` and 4.6:1 over `sidebar-accent`) | 9.4:1 | Yes |
 | `destructive` | 4.7:1 (4.0:1 on its `/10` tint) | 6.1:1 (4.8:1 on its `/20` tint) | Yes, except on its own tint in light |
 | `chart-imports`, `chart-playback` on `card` | 4.2:1, 3.4:1 | 6.0:1, 7.8:1 | Chart marks |
 | Stall causes, backbone hues on `card` | 2.4–4.0:1 | 4.6–7.8:1 | Chart marks, always labelled |
@@ -402,7 +402,7 @@ Fonts: **Geist Variable** for UI text and **Geist Mono Variable** for technical 
 
 ### App shell
 
-- From `lg` (1024px): a 224px sidebar (`w-56 bg-sidebar border-r`), sticky at full height. Top to bottom: the 48px brand row (`border-b px-4`; the wordmark is lowercase `infinidysk` with `dysk` in `text-primary`, as on the docs site), primary nav (scrolls when the window is short), and a footer (`border-t p-2`) with the live status block, the account menu and the version link.
+- From `lg` (1024px): a 224px sidebar (`w-56 bg-sidebar border-r`), sticky at full height. Top to bottom: the 48px brand row (`border-b px-4`; the wordmark is lowercase `infinidysk` with `dysk` in `text-primary`, as on the docs site), primary nav (scrolls when the window is short), and a footer (`border-t p-2`) with the live status block, the account menu and the version link. On an unreleased build the version link shows the build name (`edge-20261203.1530`) in mono, with an outline badge for its channel (`Edge`, `Nightly`) after the wordmark.
 - Below `lg`: a sticky 48px top bar (`bg-sidebar border-b z-30`) with the brand and a menu button; the menu opens inline below it with the same nav, status, account and version, and scrolls within the viewport.
 - The live maintenance row shows the job title above a wrapping step label, with a non-shrinking count or percentage at the right. Neither label is truncated.
 - Main column: `mx-auto w-full max-w-6xl px-4 py-6 lg:px-8 lg:py-8`. App-wide banners (library conversion) render at the top of main; each page renders inside an error boundary keyed by route.
@@ -413,7 +413,7 @@ Fonts: **Geist Variable** for UI text and **Geist Mono Variable** for technical 
 
 1. **Back link**, detail routes only (`/system/traces/:id`): `← System` above the header (`mb-3 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground`, `ArrowLeft size-3.5`). Top-level pages need no breadcrumbs; the sidebar shows where you are. Add breadcrumbs only if routes get deeper than two levels.
 2. **`PageHeader`** (`ui/src/ui.tsx`): title, optional one-line description, page actions on the right, wrapping on narrow screens, `mb-6`. Skip the description when the page explains itself (Supabase: header meta is optional).
-3. **Page notices**: `Alert`s right below the header (`mb-6`): restart required, queue paused, import report.
+3. **Page notices**: `Alert`s right below the header (`mb-6`): restart required, queue paused, import report, update available.
 4. **Content** stacked with `space-y-6`. When a page has several sections, each gets a header: `h2` panel title, caption description, actions on the right (Supabase `PageSectionTitle`, `PageSectionDescription`, `PageSectionAside`).
 
 ### Width
@@ -517,19 +517,21 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | State label | Badge states, `StatusCode` | `Status`, `CheckStatus` |
 | Metadata tag | `Badge` | `Badge` |
 | Help icon | `InfoTooltip` | `InfoTip` |
-| Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled); `Dialog` for richer confirmations |
+| Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled; `variant="default"` for a confirmation that deletes nothing); `Dialog` for richer confirmations |
 | Typed confirmation | `TextConfirmDialog` | `TextConfirmDialog` (`ui/src/ui.tsx`) |
-| Table row actions | Row action buttons + overflow menu | `RowActions` (`ui/src/ui.tsx`): up to two inline icon buttons, the rest in a "More actions" menu with destructive items last |
-| Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider and Arr editors |
+| Table row actions | Row action buttons + overflow menu | `RowActions` (`ui/src/ui.tsx`): up to two inline icon buttons, the rest in a "More actions" menu with destructive items last; `confirm` asks with a `ConfirmDialog`, `destructive` marks an action that opens its own confirmation dialog |
+| Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider, Arr and notification destination editors; a plain `Sheet` for read-only detail views (Explorer file details). An action that opens its own dialog (Play) closes the sheet first |
 | Toast | Sonner | `toast` from `sonner`; `<Toaster position="bottom-right">` |
-| Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows) |
+| Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows); `pageWithin` moves to the last page when the current one empties |
+| Row selection | Data table row selection | `SelectionBar`, `PageCheckbox` (`ui/src/ui.tsx`), `Checkbox` per row; the page keeps the selected ids in a `Set` (Health › Needs action) |
 | Segmented control | `ToggleGroup` (segmented) | `ToggleGroup type="single"` |
 | Copy and reveal a value | Data Input | `SecretField` (`pages/settings.tsx`) |
-| Repeated values | `SingleValueFieldArray`, `MultiSelect` | `TextList`, `TagInput` (`pages/settings.tsx`) |
+| Repeated values | `SingleValueFieldArray`, `MultiSelect` | `TextList` (`ui.tsx`), `TagInput` (`components/ui/tag-input.tsx`) |
 | Navigation | `Sidebar`, `InnerSideMenu` | `Nav` (`layout.tsx`), `CategoryNav` (`pages/settings.tsx`) |
 | Skip link | `SkipToContent` | The first child of the shell (`layout.tsx`) |
 | Browser title | Page titles | `useTitle`; `PageHeader` sets it from `title` or `tab` (`ui/src/ui.tsx`) |
 | Formatting | — | `bytes`, `ago`, `stamp`, `day`, `duration` (`ui/src/format.ts`) |
+| Translated text | — | `useTranslation` and `Trans` (react-i18next); `MessageKey` for IDs in tables (`ui/src/i18n.ts`); see Copywriting › Translations |
 
 ### Buttons
 
@@ -584,6 +586,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 - Segmented control (Supabase Toggle Group › Segmented): never empty (ignore deselection), filters get an explicit "All", `aria-label` names the axis. One look app-wide: `variant="outline"`, selected item `bg-primary/15 text-primary`. Swapping whole panels is navigation or tabs; persisted settings use a switch or option cards.
 - Option cards: `bg-card rounded-lg border p-3 text-left`, title `font-medium`, blurb `text-xs text-muted-foreground`, selected `border-primary ring-1 ring-primary`, hover `bg-accent/60`. One Tab stop with arrow keys between options (Accessibility).
+- `Switch`: the off track (`input`) is 1.4:1 on a light card, so the off thumb carries the 3:1: `muted-foreground` in light, `foreground` in dark. `Slider`: a `muted` track with an inset `ring-muted-foreground/80` (3:1 on cards in both themes) that the `primary` range covers.
 
 ### Panels and cards
 
@@ -602,9 +605,9 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 (Supabase: [Badge](https://supabase.com/design-system/docs/components/badge), Status Codes)
 
-- `Status`: an 8px dot and a label (`gap-2`, no wrap), toned per Colors › Status. Extra detail follows a middle dot in muted text ("Failed · Replacement requested", `CheckStatus`). In table state columns pass `compact`: below `sm` the label drops to `text-xs` with a tighter gap but always shows, and the column head goes `sr-only`.
+- `Status`: an 8px dot and a label (`gap-2`, no wrap), toned per Colors › Status. Extra detail follows a middle dot in muted text ("Failed · Replacement requested", `CheckStatus`). `CheckStatus` passes `wrap`, so the detail wraps under the label in narrow columns instead of widening them; its tables are `table-fixed`. In table state columns pass `compact`: below `sm` the label drops to `text-xs` with a tighter gap but always shows, and the column head goes `sr-only`. The one exception is a column that is a dot wide on phones next to row buttons (Explorer's Health): it also passes `dot`, so below `sm` only the dot shows and the label stays `sr-only`; the row's details show the state in words.
 - `Badge` (`h-5 rounded-full text-xs font-medium`): static qualifiers of one or two words (Set by environment, Dry run, Backup, Custom, Removed). `outline` for neutral qualifiers, `secondary` for quiet categories, `destructive` for blocking problems (Quota used up). Badges stand out by design, so use them sparingly; never restyle them at the call site (case, radius, size) and never use them for live state (that is `Status`).
-- Nav counters: `min-w-5 rounded-full px-1.5 text-xs leading-5 tabular-nums`; neutral `bg-foreground/10 text-muted-foreground`, needs action `bg-warning/15 text-warning-text`. The pill is `aria-hidden` and `sr-only` text inside the link states the meaning ("Health, 3 need action"); an `aria-label` on a plain `span` is not announced.
+- Nav counters: `min-w-5 rounded-full px-1.5 text-xs leading-5 tabular-nums`; neutral `bg-foreground/10 text-muted-foreground`, needs action `bg-warning/10 text-warning-text` (`/15` drops below 4.5:1 on the active nav row). The pill is `aria-hidden` and `sr-only` text inside the link states the meaning ("Health, 3 need action"); an `aria-label` on a plain `span` is not announced.
 
 ### Alerts
 
@@ -618,19 +621,22 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 ### Tooltips
 
 - Tooltip: inverted (`bg-foreground text-background`), `text-xs`, `rounded-md px-3 py-1.5 max-w-xs`, no delay.
-- `InfoTip`: an `Info` icon (`size-3.5 text-muted-foreground`) with an enlarged hit area that opens on hover, focus and tap. Content: one sentence that explains why (Copywriting).
+- `InfoTip`: an `Info` icon (`size-3.5 text-muted-foreground`) with an enlarged hit area that opens on hover, focus and tap. Content: one sentence that explains why (Copywriting). Beside a field label it goes in the `aside` of `Field` or `Toggle`, never inside the `<Label>`, so its name does not join the control's name.
 - Icon-only buttons carry a tooltip with the same text as their `aria-label`.
 - `title` attributes only repeat what is visible (a full timestamp, the full value of a truncated name). Anything users need must be reachable by keyboard and touch.
+- Rules that take more than one sentence (limits, waits, when a job stops) go in a collapsed "How it works" disclosure under the item's description, one rule per list item, never in the `InfoTip` (Settings › Maintenance job cards).
 
 ### Menus
 
 - Dropdown and select content: `bg-popover rounded-lg ring-1 ring-foreground/10 shadow-md p-1`; items `rounded-md px-1.5 py-1 text-sm` with `bg-accent` on focus; destructive items `variant="destructive"`; labels and separators to group.
 - Overflow menus for extra row or panel actions: a ghost `icon-sm` trigger with `Ellipsis` and an `aria-label` (Supabase Table › Multiple actions).
-- The account menu holds the theme choice (System, Light, Dark) and Sign out.
+- The account menu holds the theme choice (System, Light, Dark), the language choice (Same as the browser, then each language the UI ships) and Sign out. Its trigger shows the user name, or without one why no sign-in is needed: "Authentication off" when `auth.mode` is `disabled`, "No sign-in on LAN" when it is `local` (Settings › Access: except on the local network) (read from the settings, since the auth status does not say which), with a muted `ChevronsUpDown` at the end, and its accessible name adds "theme and language", because the visible name alone does not say what the menu holds.
 
 ### Dialogs
 
 - `Dialog`: `bg-popover rounded-xl ring-1 ring-foreground/10 p-4`, close button top right. Header: title and description. Footer: `border-t bg-muted/50`, buttons right-aligned with the primary last; stacked below `sm` with the primary on top.
+- Dialogs, alert dialogs and sheets return focus on close to the element that had it when they opened, or to the menu trigger when that element was a menu item (`useReturnFocus` in the primitives). An action that removes its own trigger moves focus to a stable element instead (the save bar's Discard focuses the category heading).
+- Dialog content is one `minmax(0,1fr)` grid column, so long unbroken text wraps instead of widening the dialog.
 - Widths: `sm:max-w-sm` (default, confirmations); `sm:max-w-md` or `sm:max-w-lg` (short forms); `sm:max-w-2xl` or `sm:max-w-3xl` (previews, reports, lists); `sm:max-w-5xl` (player). The body scrolls within `100dvh - 2rem`.
 - Which dialog to use: UI Patterns › Modality.
 
@@ -669,17 +675,23 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Generate key | `KeyRound` | Error | `CircleAlert` |
 | Test connection | `PlugZap` | Pending | `Loader2` (spinning) |
 | Speed test | `Gauge` | Drag handle | `GripVertical` |
+| Mark all as seen | `CheckCheck` | | |
 
 ### Provider priority editor
 
 The signature control of the Providers settings (`AGENTS.md`: cascade routing is always on; priority levels are pools).
 
 - Levels stack top to bottom ("Primary", "Fallback 1", …) with an "Articles still missing" arrow between them; providers in one level form a pool.
-- Rows move between levels by drag and drop (`GripVertical` handle, whose tooltip carries the drag hint) and by keyboard; a new level can be added at the end.
-- Row actions are Speed test and Edit plus an overflow menu (Reset usage when the provider has a quota, then Remove with confirmation); backbone lanes on the right show providers that share a backbone. A disabled provider shows an outline `Disabled` badge on a muted row.
-- Each enabled row shows its connection `Status` after the name (Connected, Not connected yet, Paused, Can't connect), with the reason in `text-destructive text-xs` under the address when it can't connect. The backbone badge marks its lane color with a short vertical bar, never a dot, so it does not read as status.
+- Rows move between levels by drag and drop (`GripVertical` handle, whose tooltip carries the drag hint) and by keyboard; a new level can be added at the end. Screen readers hear translated announcements that name the provider and the level ("Picked up … from Primary", "Moved … to Fallback 1"); a cancel says the provider stays where it was, never that it was dropped.
+- Row actions are Speed test and Edit plus an overflow menu (Move to level above, Move to level below and Move to a new level, the same moves as a drag; then Reset usage when the provider has a quota, then Remove with confirmation); backbone lanes on the right show providers that share a backbone. A disabled provider shows an outline `Disabled` badge on a muted row.
+- Each enabled row shows its connection `Status` after the name (Connected, Not connected yet, Paused, Can't connect, Login rejected), with the time to the next try after a middle dot and an `InfoTip` that explains the state (it opens on tap; the status itself is not a Tab stop), and the reason in `text-destructive text-xs` under the address when it can't connect or the login was rejected. Under the reason, an outline `xs` "Retry login" button tries a login now; it changes no settings. The backbone badge marks its lane color with a short vertical bar, never a dot, so it does not read as status.
 - The provider sheet has Test connection under the password. Adding a provider or changing its login checks the login first; a failure stays in the sheet with "Add anyway" / "Save anyway".
-- Auto-tune and Speed test open a dialog that explains what runs and the quota it uses before anything starts.
+- Speed test opens a dialog that explains what runs and the quota it uses before anything starts; enabled and disabled providers both test. It records a speed and changes no settings; the user sets pipeline depth (1–16) in the provider sheet. Nothing starts until Start.
+  - Before Start, refresh the preview. Show the route, download limit, tightest remaining quota and estimated download. Leave the estimate unknown without a comparable recent speed on this route, after raising or removing a previous limit, or when the user ignores the limit. Require a budget in decimal MB. Show the exact byte count and explain why the test can stop below the budget. Offer “Ignore the download limit for this test” when a limit is set and “Spend block quota” when the provider or a likely sibling has a block quota. Both start unchecked. Clear them on a new preview revision or provider change. Send the preview revision on Start.
+  - Follow only the job ID returned by Start. Show its phase and progress through warm-up and measurement. Show a live rate during measurement and a verified rate when done. Show “–” during warm-up, cleanup and stopping, and for cancelled or failed jobs. Closing stops that job even if Start has yet to return. Stop keeps the dialog open.
+  - Show downloaded bytes against the budget, depth, route, limit and connection counts (Configured, Open at peak, Kept for playback, Tested, Delivered data). Show “–” until each count is known. Report a limit refusal without inferring the account ceiling. Show stalls, repeats, longest silence, timing percentiles, warnings, the reason and whether the speed was stored. Mark server reasons and details with `lang="en"`.
+  - Use an `InfoTip` to explain each figure. Speed covers the measured window. Downloaded bytes include setup and cleanup. A connection stalls after a second without data while requests wait. Status wait starts at the head of the queue and can be zero for a buffered reply. Body wait excludes limiter pauses and decoding.
+  - The section header shows “Test running” during a job and “Last speed test” afterward. Both reopen that job. A stored speed gets a muted line under connections and depth. When fewer connections delivered data or the limit changed, show “8 productive · 2 reserved for playback · 10 configured”. Omit unknown counts on older records. Include a different depth, an active or ignored download limit and repeated articles when applicable.
 
 ## UI Patterns
 
@@ -753,7 +765,8 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - **Row navigation**: when opening the item is the only action, the whole row is the target: `tabIndex={0}`, Enter and Space open it, Ctrl or Cmd-click opens a new tab, focus shows an inset outline (Accessibility), and a trailing `ChevronRight` hints at it. Any other actions in such a row go into an overflow menu that stops event propagation.
 - **Sorting**: sortable heads are buttons with an arrow (`ArrowUp`, `ArrowDown`, `ChevronsUpDown` when unsorted) (Supabase `TableHeadSort`). Lists without heads, such as the tree view, use a Sort select and an order button.
 - **Narrow screens**: hide tertiary columns with `hidden sm:table-cell`, `md:table-cell` or `xl:table-cell` on both head and cells; keep name, state and actions. The name cell takes the slack (`w-full max-w-0` with a `truncate` name and the full name in `title`); secondary lines under a name or value may wrap (`whitespace-normal`), and badges beside a name wrap below it (`flex flex-wrap`). Fold a hidden column into a muted line under the name when it matters on phones. Wide tables also hide columns up to `xl` and `2xl` so they fit at 1280px. The panel scrolls sideways as a last resort.
-- **Paging**: `Pager` below the panel, right-aligned ("Page N", Previous, Next as `outline sm`), hidden when everything fits; 50 rows per page, fetching one extra row to learn whether there is a next page.
+- **Paging**: `Pager` below the panel, right-aligned ("Page N", Previous, Next as `outline sm`), hidden when everything fits; 50 rows per page. When the endpoint returns a total, Next shows while `offset + 50 < total`; otherwise the page fetches one extra row to learn whether there is a next page. A page that fails to load keeps Previous, so the user can go back.
+- **Bulk selection**: a checkbox column first (`w-8`); the head checkbox selects or clears the rows on this page and shows a dash when only some are selected. Selected rows set `data-state="selected"`. The selection is a set of ids that survives paging; it is never a filter. The toolbar is a `SelectionBar`: with nothing selected it shows the count ("93 files · showing 1–50"); with a selection, "N selected", a link "Select all N" once the whole page is selected (it reads every id from the server in one answer, never page by page, so a file that leaves the list meanwhile cannot push another out of the selection), and "Clear selection"; the bulk actions sit at the right as `outline sm` buttons with icons, disabled with no selection, and the toolbar wraps on phones. It is not sticky. A bulk action acts on the ids the user confirmed, never on "everything that matches now": the server checks each file in the same write and reports what it skipped. After the action, a result line above the toolbar says what was done and what was skipped and why, and stays until the next action, also when the list is empty; files a failed request left stay selected for a retry (unless the user changed the selection while it ran: their edit wins), and the toolbar stays while anything is selected, also when no rows are left. A request the server rejected (a 4xx answer) did nothing; one without an answer may have done some of its work, and the result line says so. When what an action leads to depends on a setting and the settings have not loaded, its confirmation says what happens either way, and an action that runs without a dialog asks first; it also asks whenever the setting allows a delete. After Previous or Next, the old rows stay on screen until the new page arrives: meanwhile their checkboxes and row actions are disabled and the count reads "loading page N", so nothing acts on rows the pager does not name. A confirmation that may delete files, by the setting or because the setting is unknown, uses the destructive variant.
 - **Feeds** on dashboards (Overview › Recent reads) show 10 rows; below the panel, right-aligned, a muted "10 of N", a ghost Show fewer once expanded, and an `outline sm` Show more that adds 10. System › Logs works the same in steps of 50, and shows only the time below `sm` (full timestamp on hover).
 
 ### Empty states
@@ -787,7 +800,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 
 - Repeat the verb: the title and confirm button echo the button that opened the dialog (Remove → "Remove this provider?" → Remove).
 - Keep it simple: no subtitles or extra callouts unless needed.
-- `AlertDialog`: clicking outside does nothing; Escape and Cancel back out; the description is one paragraph without lists or inputs (otherwise use `Dialog`). Destructive confirms use `variant="destructive"`; Cancel is always there.
+- `AlertDialog`: clicking outside does nothing; Escape and Cancel back out; the description is one paragraph without lists or inputs (otherwise use `Dialog`). Destructive confirms use `variant="destructive"`; a confirmation that deletes nothing (back up, compact) uses the default variant (`ConfirmButton confirmVariant="default"`). Cancel is always there.
 - When the action can fail and the user should retry from the dialog, keep it open with a pending confirm button and show the error inside (Supabase async Alert Dialog). Otherwise close it and report with a toast.
 - Forms in dialogs follow Forms › Forms in dialogs.
 - Don't stack modals, except a confirmation over the form that opened it. Use the smallest width that fits (Components › Dialogs).
@@ -800,12 +813,13 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - Counters beside nav items show work waiting for the user (jobs in the queue, files that need action). An item can carry a neutral and a needs-action counter side by side (Queue: jobs, then downloads that need you in the Arr).
 - Overview opens with a needs-attention list when something does (files that need action, downloads that need you in an Arr, providers with an open circuit, a paused queue, the mount down): one row per problem with a `Status` and a link to where it is fixed. It renders nothing when all is well.
 - Overview activity plots average download speed per bucket as bars stacked by workload, Playback at the bottom. The header shows what was downloaded and served, each with its fastest 2 s rate; the legend above the plot gives each workload's total and toggles it. Errors draw in a lane under the bars.
-- The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack, and turns `warning` when an update is available.
+- The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack. When an update is available it gets a `warning-text` border and an "Update available" line with `CircleArrowUp` in `text-warning-text` (light `warning` is below 3:1 on the sidebar, and an icon needs a label beside it).
+- The live status block puts each value beside its label, or under it whole when it does not fit; a value never breaks mid-phrase.
 - Sub-navigation changes the URL (Supabase NavMenu): settings categories are `/settings/:category`; search and filters worth sharing live in the query string (`/explorer?search=`). Segmented controls only switch view state.
 - Detail routes start with a back link (Layout › Page anatomy).
 - Browser titles (Supabase page titles): most specific first, separated by ` | `, ending in `infinidysk`: `Queue | infinidysk`, `Providers | Settings | infinidysk`, `<file name> | Trace | System | infinidysk`. Set them in one shared helper, never ad hoc.
 - Skip link: the first focusable element is "Skip to content", hidden until focused, pointing at `<main id="main" tabIndex={-1}>`; the sidebar stays outside `main`. `main` is a focus target, not a control, so it carries `outline-none`.
-- Mobile: the top bar's menu button sets `aria-expanded`; the menu closes on navigation.
+- Mobile: the top bar's menu button (`icon-lg` with a 44px hit area) sets `aria-expanded`; the menu closes on navigation and on Escape, which returns focus to the button.
 
 ### Feedback and errors
 
@@ -851,7 +865,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - Single technical values in text or tables: `font-mono`.
 - Blocks (reports, raw errors, support output): `pre` with `bg-muted/50 rounded-md border p-3 font-mono text-xs whitespace-pre-wrap`, scrolling inside (`max-h-[60vh] overflow-auto`). Offer Copy or Download when users will paste it elsewhere; confirm only after the clipboard write succeeds.
 - Commands users run must work as shown: no pseudo-code, no `$` prompt.
-- Logs: `bg-card divide-y rounded-lg border font-mono text-xs`, one entry per row (`px-3 py-1.5`): time (muted, tabular), level (uppercase; `warning` for warnings, `destructive` for errors), message, muted context. A filter input and a level segmented control sit above.
+- Logs: `bg-card divide-y rounded-lg border font-mono text-xs`, one entry per row (`px-3 py-1.5`): time (muted, tabular, one width for all rows so the columns line up), level (uppercase; `warning` for warnings, `destructive` for errors), message, muted context. A filter input and a level segmented control sit above.
 - Markdown isn't rendered today; if it is needed, add one shared renderer with GitHub-flavored defaults.
 - Release notes (System › version card › View release notes): the server parses `CHANGELOG.md` into releases, so no markdown renderer is involved. A `sm:max-w-2xl` dialog lists them newest first: the version in mono as an `h3` linking to its GitHub compare view, an outline `Installed` badge on the running one and the date as a caption; each section under a meta-label heading (breaking changes add a `TriangleAlert` in `text-warning-text`); changes as a bulleted list with muted markers, the scope as a muted mono caption before the text, and issue and commit links after it as muted mono captions.
 
@@ -868,6 +882,37 @@ Sign-in, first-run setup and the upgrade-failed screen sit outside the app shell
 - The title stays the same across states; loading, error and success render inside the same card.
 - Field errors under the field; a failed submission below the action with the input kept, focus returned to the field to fix, and API errors rewritten as "what failed, then the fix"; a blocked state as an `Alert` in the card.
 - Username fields turn off autocapitalize, autocorrect and spellcheck; usernames are case-sensitive.
+
+### API browser
+
+The optional API browser at `/api/v1/docs` is Scalar's own page, not part of this design system. It keeps Scalar's look and the app shell does not wrap it. It follows the light or dark choice stored by the web UI and hides Scalar's own theme switch. The app links to it with an `outline` button and `ExternalLink`, in a new tab: from the System page header and from Settings › Access › Admin API, only while `GET /api/v1/status` reports `api_docs`.
+
+### PAR2 work
+
+- File details keep **Check availability**, **Repair with PAR2** and **Repair via Arr** as separate actions. Availability explains STAT requests and bounded body spot checks; never imply full byte integrity. Repair explains that full source sets may be read.
+- Queued work is pending, not success. Show its state and reason, decoded provider bytes, saved bytes, verified scope and duration. Announce updates in a polite status region; keep focus in place.
+- Reconstruction also shows completed provider reads and missing results, so missing articles remain visible progress when no body bytes arrive. Counts include repeated reads and cached misses; they are not a completion percentage or unique-article total.
+- Disable duplicate requests while pending. Offer cancellation with an accurate “Cancellation requested” response; accepted publication may still finish.
+- PAR2 status lives in Health, not Overview. Health lists pending jobs and the latest twenty results, with saved repair storage use. Each job identifies its file or source set, phase/reason, attempts, retry time, live provider/saved bytes and elapsed time. Allow cancellation from this list. Poll while a job or its FUSE refresh is pending. A saved repair waiting for refresh cannot be cancelled or requested again from the file actions. When repair cleanup pauses to protect an unreadable rollback database, show a warning `Alert` (`TriangleAlert` in `text-warning-text`) naming the affected saved database path, the server reason in `font-mono text-xs` (`lang="en"`), and how to resolve it without automatic deletion, linking to Settings → Database or Settings → Backups only when that screen manages the copy. Hide the list when the experiment is disabled and no jobs, cleanup pause or repair bucket data exist; otherwise link to Settings → Experiments to enable it.
+- File details show the saved repairs the file reads now, from the local catalog, apart from the job lines: a past job is never coverage. Count repaired articles on disk only, on disk and in the bucket, only in the bucket and only at an earlier bucket, then failed copies, articles whose mapping is unknown and current problems (`TriangleAlert` sentences that wrap). Saved PAR2 sets list their index state and recovery packets against the target, apart from what the file depends on. Without bucket data or saved sets, say only how many repaired articles are saved on disk. Never imply that saved repairs make the file readable or repairable.
+- Health shows a repair bucket panel only while a bucket is bound or references to one remain. Its `Status` is the live connection from `GET /api/v1/health/par2/bucket`, not the saved mode: experiment off, access off, not connected, reconnect needed, connecting, uploads on, uploads paused, write test needed (reads work, uploads cannot resume until a test of the saved settings), unavailable (with the reason, in the catalog's words) and settings point elsewhere. Each state that needs a step names it in a muted line. Repaired articles kept only in a bucket that cannot be read now come first; a connecting or unknown state makes no such claim. **Pause uploads** and **Resume uploads** are `outline` `sm` buttons shown only while connected; a failure shows below them with `role="alert"`. Label the counts as referenced storage (the provider may bill more): objects and decimal bytes per kind, pending uploads, failed copies, bucket-only articles with the NZB sources they come from (never “files”), references left at an earlier bucket and the last check. Never show an endpoint, key or identifier.
+- The bucket status is one query (`['par2', 'bucket']`) for every view. It refreshes every 30 seconds while reads can change the counters, including when uploads are paused. It refreshes more often while connecting, while unavailable, while uploads run and some wait, or while a detach runs. During uploads the PAR2 overview refreshes too, even with PAR2 repair off. Polling stops when the experiment or access is off.
+- Settings › Health offers **Detach bucket** (`outline` `sm`, below the bucket's state) while a destination is bound, connected or not. Its `Dialog` first rereads the estimate, the repair storage use and the normal repair storage size, and keeps the confirm disabled until they arrive: how many repaired articles come back, the bytes they download, the local size they add and what repair storage grows to, that uploads, eviction and recovery collection pause, and the saved PAR2 indexes and recovery packets that stay in the bucket. Past the normal size a checkbox must consent before the UI sends `expand_repairs`; an unknown current size offers the checkbox without assuming the repairs fit. A refusal (409) shows inside the dialog, which rereads the counts before a retry. The running detach, its stop (warning `Alert` with the server reason in `lang="en"` and **Detach again**) and its end come from the bucket status, so they survive a reload; Health hides **Resume uploads** while it runs. After the end, bucket storage still reads as on in the saved settings. Only a detach this tab started, on a page without unsaved changes, saves `par2_bucket.enabled = false` by itself; otherwise **Turn off bucket storage** does, disabled while the page has unsaved changes and replaced by a note when an environment variable sets it. A visit never writes, and nothing rebinds without a new test and save.
+- Stats ends with a repair bucket card, apart from the provider tables and the time window: complete object downloads (checks included), acknowledged uploads, the last success since this connection started, uploads waiting, then the referenced storage by kind and the bucket-only articles. It is hidden while the experiment is off or no bucket was ever bound.
+- A backup restore that writes more repair files than the normal repair storage first asks to expand it (`ConfirmDialog` with the size, the excess and the normal size), then for the typed word; only then does the UI send `expand_repairs`. An unknown repair size never consents: the restore dialog says to verify first, and a failed restore of that backup offers Verify backup.
+- PAR2 limits are policy, not settings, and there is no library-wide scan; scheduled health checks cover the library.
+- **Fetch recovery data** is a Maintenance job card like the others, shown only while the server lists the job. Its download budget per run (decimal MB) sits in the card and stays editable whatever the job's availability; the server's `unavailable_reason` names missing prerequisites. Only an explicit **Dry run** makes an estimate: **Run now** and turning on **Run daily** wait until a report carries one, and their confirmations show it (with its age), sizes left unknown, the budget, provider and bucket costs, and that saved data cannot guarantee a later repair. Never call the job a repair. Reports say what was saved, downloaded and skipped (a skip is not a failed import), and that a stopped run keeps its partial results; there is no file list or review.
+- Reuse existing outline buttons, confirmation dialogs and settings experiments. Actions and status rows wrap on mobile. Keep unknown per-job progress indeterminate; do not invent a percentage.
+
+### Updates
+
+- System › version card has an "Updates" line: an outline badge for how this install gets a newer version (`In-app`, `Container image`, `Package manager`, `By hand`) and an `InfoTip` with the reason.
+- A release on offer is a page notice on System (`Alert` with `CircleArrowUp`): "infinidysk 2.1.0 is available", the version without its `v`. An install that cannot update itself shows the server's reason and the release link, and no button.
+- `Update` (`outline`, `sm`) starts the download without a dialog, because nothing is interrupted yet. Progress shows inside the notice: the numbers as text above the bar ("Downloading 9.2 MB of 15.9 MB"); the verify and check steps have no total and stay indeterminate.
+- When the download is ready, a `Dialog` (`sm:max-w-md`) asks "Install 2.1.0 and restart?" and names open streams and running imports, as the restart dialog does. Closed, the notice keeps an `Install` action. The confirm button reads "Install and restart", then "Restarting…" until the new process answers.
+- A version that changes the database adds a warning `Alert` to the dialog: infinidysk cannot go back by itself, then the age of the newest backup with a link to Backups, "You have no backup.", or on PostgreSQL "Take a database dump first." The confirm button stays enabled. Without a database change the dialog says the previous version comes back by itself.
+- A download that failed, and an update that was put back, replace the offer with a `destructive` `Alert`: what happened in plain words, the server's detail below in `font-mono text-xs`, then `Try again` (only where the install can update itself) and `Dismiss`. The dismissal is kept in the browser.
+- A finished update is a toast ("Updated to 2.1.0"); the new-build notice reloads the page.
 
 ## Copywriting
 
@@ -898,13 +943,76 @@ Voice: direct (say what it does), action-oriented (what happens, not what we bui
   - **infinidysk** is always lowercase, even at the start of a sentence.
   - **Arr** and **Arrs** for Sonarr, Radarr, Lidarr, Chaptarr, Whisparr and the rest; "Arr instance".
   - **SABnzbd**, **WebDAV**, **NZB**/**NZBs**, **STRM file**, **PAR2**, **yEnc**, **Usenet**, provider, backbone, mount, library.
+  - **Needs action** for a file automatic repair gave up on (`action_needed`): the state label, the Health page list and its counters. "Needs attention" names only the Overview list of every open problem.
   - **Unowned** (no Arr imported it) and **unlinked** (no symlink or STRM file points to it and it's no longer in the download history). Never "orphan".
   - **Sign in**, **Sign out** in the UI; "login" only in code and routes.
 - Numbers and units:
   - Decimal units: KB, MB, GB and TB are 10³ to 10¹² bytes; rates in MB/s; never MiB, GiB or Mbit (`AGENTS.md`). A space before the unit ("1.4 TB", "63 MB/s"), none before % ("80%").
-  - Format with `ui/src/format.ts`: `bytes()` sizes, `ago()` relative times, `stamp()` full timestamps (tooltips), `day()` dates, `duration()` durations. Counts with `toLocaleString()`; plurals spelled out ("1 file open", "3 jobs").
+  - Format with `ui/src/format.ts`, the one place that decides the locale: `num()` counts, with digit grouping ("1,234 files"); `fixed()` a measured value before a unit, without grouping ("1234.5 s"); `bytes()` sizes, `ago()` relative times, `stamp()` full timestamps (tooltips), `day()` dates, `duration()` durations. Never call `toFixed`, `toLocaleString` or `Intl` in a page. A text with a count is a plural message, never an appended "s" ("1 file open", "3 files open"; see Translations).
   - Missing value "–" (en dash); truncation and pending labels "…" (one character); join details with " · "; curly quotes (“ ” ’).
 - Never write media titles in examples, placeholders, fixtures or docs (use `<release-name>`), and never name competing projects (`AGENTS.md`).
+- UI text is a message in the English catalog, not a string in the component (Translations).
+
+### Translations
+
+English is the source. Its text lives in one catalog, `ui/src/locales/en/translation.json`, and a component names a message by its ID: `t("layout.account.sign_out")`. Every other language is one more catalog, `ui/src/locales/<tag>/translation.json`, which the browser loads only when that language is in use. The library is i18next with react-i18next, set up in `ui/src/i18n.ts`; `i18next-cli` runs the checks. The conversion is in progress: `lint.ignore` in `ui/i18next.config.ts` lists the files that still hold English text, and a conversion deletes its files from that list.
+
+**Messages**
+
+- In a component: `const { t } = useTranslation()`, then `t("area.name")`. The call holds no English text. Outside a component (a toast in a module-level function): `i18n.t()` from `ui/src/i18n.ts`. `format.ts` holds no text and never calls it: a helper returns the parts, and the caller builds the message (`bucketTime()` returns the date, the caller writes "Week of {{date}}").
+- One message is one whole sentence or label, with a placeholder for each part that varies: `"More actions for {{name}}"`. Never join fragments with `+`, `{" "}` or a template literal; other languages order the words differently.
+- Never insert a translated noun or label into another sentence. Write one message per case, the way `TextList` takes "Trusted proxy 2", "Remove trusted proxy 2" and "Add proxy" as three messages.
+- Never change the case of translated text in code (`toLowerCase()`, `toUpperCase()`). The CSS `uppercase` of a meta-label is fine.
+- A text with a count is a plural message: the forms `_one` and `_other` in English, called with `count` (`t("layout.now.files_open", { count })`). Write both forms even when they read the same, because other languages differ. Never append an "s" and never branch on `=== 1`. The message formats the count: `"files_open_other": "{{count, number}} files open"`, and the call passes the plain number.
+- A message with two counts that each need their own plural form is two plural messages, both named for that sentence: the second count's message holds its own preposition (`"in {{count, number}} folders"`, not a bare noun, because the case after it differs by language), and the code passes its result into the first as a placeholder: `t("explorer.details.contents_files_in_folders", { count: files, in_folders: t("explorer.details.contents_in_folders", { count: folders }) })`. Not i18next nesting (`$t(…)`): the check reports a key used only there as unused.
+- Every plural form shows the count, because `_one` is not "exactly one": some languages use it for 21 too, and others use `_other` for 1. Text for exactly one item that names no count ("Remove this file?", "Remove file", "It was selected again.") is its own message, picked with `n === 1`: `one ? t("…title_single") : t("…title", { count })`.
+- A number in a message takes the `number` format: `{{count, number}}`, `"Page {{page, number}}"`. `ui/src/i18n.ts` binds that format to `num()`, so the message groups digits like the rest of the page. A number outside a message calls `num()` directly (`{num(busy)} / {num(max)}`). A measured value (size, rate, duration, percent) is formatted by its `format.ts` helper first and enters the message as text: `t(key, { size: bytes(n) })`. `format.ts` never imports `i18n.ts`.
+- A text with an element inside is one message with named tags, shown by `<Trans>`: `"Type <code>{{expected}}</code> to confirm"` with `components={{ code: <span className="font-mono" /> }}`. A tag the component does not name shows as text, so a catalog cannot add markup or links.
+- A lookup table at module level holds message IDs, typed `MessageKey`, and the component calls `t()` when it renders. Never call `t()` at module level.
+- Unit symbols (KB, MB, GB, TB, MB/s) are the same in every language and are not messages.
+- Not translated: the product name; technical values (paths, hosts, keys, IDs, versions); text the server writes (error messages, reasons, steps, log lines), which shows as it arrives inside an element with `lang="en"`, so a screen reader reads it as English on a translated page; and text that leaves the page for a maintainer to read (exported diagnostics, a support pack), which stays English.
+
+**Keys**
+
+- Nested JSON, sorted by key. The first level is the area: `common`, or the page or feature the text belongs to (`layout`, `health`, `queue`, `settings`, …). Then an optional group (a component, a table, a dialog), then the message: `layout.new_build.title`, `health.state.healthy`.
+- Names are `snake_case` and say what the message is for, not what it says in English.
+- A name ends in `_zero`, `_one`, `_two`, `_few`, `_many` or `_other` only when it is a plural form.
+- A `common` key is reused only where the meaning is the same ("Cancel" in every dialog). The same English text with another meaning gets its own key: `health.state.healthy` and `health.check.healthy` both read "Healthy".
+- Never build a key at runtime. Every key is a string literal: in a `t()` call, in `<Trans i18nKey>` or in a table. A table is a flat `Record<…, MessageKey>` read as `t(table[id])`, or an array of rows read in a `.map()`; the check can follow these two. It reports a key it cannot follow as unused. Then name the key in a comment, which the check reads: `// t("area.name")`.
+- Placeholders are `{{snake_case}}`, and a number takes the `number` format (`{{page, number}}`). `{{count, number}}` is the number that picks the plural form.
+
+**Changing English text**
+
+- A wording fix keeps the key.
+- A changed fact, number, action or consequence gets a new key, and the old key goes. Every other language then shows the new English text until someone translates it. When in doubt, use a new key: English text on a translated page is safe, a stale translation of what gets deleted is not.
+- A rename that keeps the meaning: `npx i18next-cli rename-key <old> <new>`.
+
+**Other languages**
+
+- A feature never waits for a translation. A missing or empty translation shows the English text, for each message and for each plural form on its own.
+- A feature PR adds, changes and removes keys in the English catalog only. It never touches the catalog of another language. Translations come in their own PRs, read by a person fluent in the language.
+- The language is the user's stored choice, else the first browser language the UI ships (`languages` in `ui/src/i18n.ts`), else English. A change of language reloads the page.
+- The choice is the Language radio group in the account menu, below Theme. "Same as the browser" comes first, with the `Languages` icon, names the language it gives in its own language ("Same as the browser (Deutsch)"), and removes the stored choice. Then each language, named in its own language ("English", "Deutsch"): a language name is not a message, and its item carries the `lang` attribute of that language. The choice is stored in this browser only (`localStorage` key `language`), like the theme. There is no Settings page for it. `cimode` stays a console-only option.
+- No country flags, in the picker or anywhere else. A flag means a country, not a language, and the UI uses lucide icons and palette colors only.
+- Numbers follow the language shown: a catalog that fails to load leaves English text and English numbers. `ui/src/i18n.ts` calls `setLocale()` in `ui/src/format.ts` before the app renders. English keeps counts and dates in the browser's locale and sizes with a decimal point. Another language uses one tag for counts, dates and sizes: the first browser language with the same base language (`de-CH` for a Swiss browser), else the language's own tag. A typed decimal value is read with `typedNumber()`, so it takes the same separator the page shows.
+- To add a language: write `ui/src/locales/<tag>/translation.json` on the current English keys, add `{ tag, name }` to `languages` in `ui/src/i18n.ts` (the name in the language itself), and find a person fluent in the language to review it and later translation PRs. That reviewer is listed in `.github/CODEOWNERS` for the language's folder. `locales` in `ui/i18next.config.ts` stays `["en"]`: CI checks the English catalog only, because a feature never waits for a translation.
+- Left-to-right languages only: the layout uses physical sides.
+
+**The joke language**
+
+"English (Straya)" (`en-AU-x-straya`) is plain English with some everyday Australian slang, for fun. Its tag is private-use, so it never matches a real `en-AU` browser, and its counts and dates always use `en-AU`.
+
+- Opt-in only. Its entry in `languages` has `optIn: true`: the picker lists it after the real languages, and the browser language never chooses it.
+- Partial on purpose. Its catalog holds only the messages it restyles; every other message shows plain English through the fallback.
+- Never restyled: confirmations of destructive actions, errors, warnings, settings labels and hints, anything that says what will be removed or lost, and the page names in the sidebar.
+- The project rules still apply: `infinidysk` lowercase, *unowned* and *unlinked*, decimal units, no media titles, no names of competing projects. The voice rules in Copywriting do not apply to it.
+
+**Checks**
+
+- `tsc` (part of `npm run build`) fails on a key that is not in the English catalog.
+- `npm run i18n` runs in CI after the build and writes nothing. `i18next-cli extract --ci --dry-run` fails when code uses a key the catalog lacks, when the catalog holds a key no code uses, and when the keys are not sorted. `i18next-cli lint` fails on text outside the catalog in the converted files, and on a `t()` call whose values do not match the placeholders. Text that is right as it is (the product name, a technical placeholder) takes the comment `i18next-instrument-ignore-next-line`, with the reason.
+- `npx i18next-cli extract` without the flags sorts the catalog and removes unused keys. It also adds a key the catalog lacks, with the ID as its text, so read its diff.
+- To see what is not converted, run `localStorage.setItem("language", "cimode")` in the browser console and reload. Converted text shows its ID; text that still reads English is not converted, or comes from the server. `localStorage.removeItem("language")` undoes it.
 
 ## Accessibility
 
@@ -915,7 +1023,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 **Focus**
 
 - Native elements first (`button`, `a href`, inputs). `tabIndex={0}` only on custom interactive elements, with Enter and Space handlers.
-- One focus style, tinted by `ring`: controls use the primitives' `focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50`; everything else inherits `outline-ring/50` from the base layer. Variants never change the focus color.
+- One focus style, tinted by `ring`: controls use the primitives' `focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50`; everything else inherits the base layer's `:focus-visible` outline (2px full-strength `ring`, 2px offset). `ring-ring/50` alone is 2.2:1, so a custom ring also needs `border-ring` or the base outline. Variants never change the focus color.
 - `:focus-visible`, not `:focus`. Never `outline-none` or `outline-hidden` without a visible replacement.
 - Interactive table rows use an inset outline (`focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring`), never `ring-*`: box-shadow doesn't reliably paint on `<tr>`, notably in Safari.
 - Don't animate focus indicators; prefer `transition-colors` to `transition-all` on custom focusable elements.
@@ -938,6 +1046,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - Icon-only buttons and columns without a visible head get an `aria-label` or `sr-only` text.
 - Visual-only values need a text equivalent: counters `sr-only` text, progress bars `role="progressbar"` with `aria-valuenow`, charts the same numbers as text nearby.
 - Errors that appear after an action use `role="alert"` (a `destructive` `Alert` already does).
+- A test result that succeeds (Test connection, Test proxy, Send test message) appears inside an always-mounted `role="status"` element, so it is announced; its failure uses `role="alert"`.
 - `Field` links its hint and error to the control inside it (`aria-describedby`, `aria-invalid`) through `FieldContext`; `Input`, `SelectTrigger`, `Switch` and `Slider` read it.
 
 **Contrast, text and motion**
@@ -1038,6 +1147,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Sentence case everywhere except page names in navigation; verbs on buttons; page descriptions without a trailing period.
 - [ ] None of: `\b(Please|please|Sorry|Oops|successfully)\b`, `!"` in UI strings, `(?i)orphan`, `\b(KiB|MiB|GiB|TiB|Mbps|Mbit|Gbit)\b`, "Log in" or "Logout" in UI copy.
 - [ ] Terms, numbers and formats per Copywriting.
+- [ ] Text per Copywriting › Translations: whole messages, plural messages for counts, no key built at runtime, no case change in code; `npm run i18n` passes.
 
 **Accessibility**
 

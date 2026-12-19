@@ -707,10 +707,21 @@ async fn large_chunked_entries_resume_in_bounded_batches_without_early_credit() 
     }
     age(&writer).await;
     let before = allocated(&writer).await;
-    maintain(&writer, &cache).await.unwrap();
+    let batch = || async {
+        writer
+            .maintain_with_timeout(
+                Maintenance {
+                    cache: cache.clone(),
+                },
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+    };
+    batch().await;
     assert_eq!(counts(&writer, &cache).await, (0, 1, 1));
     assert_eq!(allocated(&writer).await, before);
-    maintain(&writer, &cache).await.unwrap();
+    batch().await;
     assert_eq!(counts(&writer, &cache).await, (0, 0, 0));
     assert_eq!(allocated(&writer).await, 0);
 }

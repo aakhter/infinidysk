@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Expose the head-only control and observation mode to stall-bench.
+bench = []
+
 [dependencies]
 bytes.workspace = true
 crc32fast.workspace = true
@@ -25,6 +29,7 @@ uuid.workspace = true
 infinidysk-native-cache.workspace = true
 infinidysk-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
+tokio-util.workspace = true
 
 [lints]
 workspace = true

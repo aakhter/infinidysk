@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router";
 import { api, body } from "../api/client";
@@ -44,11 +45,11 @@ export function CachePage() {
   return (
     <>
       <PageHeader
-        title="Native Cache"
-        description="Storage, cached files and eviction history."
+        title={i18n.t("cache_page.native_cache")}
+        description={i18n.t("cache_page.storage_cached_files_and_eviction_history")}
       >
         <Button variant="outline" asChild>
-          <Link to="/settings/native-cache">Cache settings</Link>
+          <Link to="/settings/native-cache">{i18n.t("cache_page.cache_settings")}</Link>
         </Button>
       </PageHeader>
       <div className="space-y-5">
@@ -62,9 +63,7 @@ export function CachePage() {
                   : "Eviction disabled"}
               </Badge>
             )}
-            <span className="text-xs text-muted-foreground">
-              Existing cache payloads stay in place.
-            </span>
+            <span className="text-xs text-muted-foreground">{i18n.t("cache_page.existing_cache_payloads_stay_in_place")}{" "}</span>
           </div>
           <Button
             type="button"
@@ -74,9 +73,7 @@ export function CachePage() {
               void status.refetch();
               if (hasOriginal) void overview.refetch();
             }}
-          >
-            Refresh cache
-          </Button>
+          >{i18n.t("cache_page.refresh_cache")}{" "}</Button>
         </div>
         {settings.error && <Failure error={settings.error} />}{" "}
         {status.error && <Failure error={status.error} />}{" "}
@@ -84,14 +81,11 @@ export function CachePage() {
           <Failure error={new Error(status.data.reason)} />
         )}{" "}
         {status.data?.recovery_mode && (
-          <p role="status" className="text-sm text-warning-text">
-            Cache recovery is holding writes and eviction. Existing records
-            remain available for inspection.
-          </p>
+          <p role="status" className="text-sm text-warning-text">{i18n.t("cache_page.cache_recovery_is_holding_writes_and_eviction")}{" "}</p>
         )}
         <nav
           role="tablist"
-          aria-label="Native cache views"
+          aria-label={i18n.t("cache_page.native_cache_views")}
           className="flex flex-wrap gap-1 border-b pb-2"
         >
           {[
@@ -132,9 +126,7 @@ export function CachePage() {
                   {hasOriginal && <OriginalCacheBrowser />}
                   {settings.data.settings.native_cache.folders.length > 0 && (
                     <details className="rounded-lg border p-4">
-                      <summary className="cursor-pointer text-sm font-medium">
-                        Additional cache stores
-                      </summary>
+                      <summary className="cursor-pointer text-sm font-medium">{i18n.t("cache_page.additional_cache_stores")}{" "}</summary>
                       <div className="mt-4">
                         <NativeCacheBrowser
                           folders={settings.data.settings.native_cache.folders}
@@ -144,9 +136,7 @@ export function CachePage() {
                   )}
                   {!hasOriginal &&
                     !settings.data.settings.native_cache.folders.length && (
-                      <p className="text-sm text-muted-foreground">
-                        No cache folders are configured.
-                      </p>
+                      <p className="text-sm text-muted-foreground">{i18n.t("cache_page.no_cache_folders_are_configured")}{" "}</p>
                     )}
                 </>
               )}
@@ -155,12 +145,8 @@ export function CachePage() {
               )}
               {chosen === "diagnostics" && (
                 <div className="space-y-3">
-                  <h2 className="text-lg font-medium">Storage diagnostics</h2>
-                  <p className="text-sm text-muted-foreground">
-                    Check storage identity, permission and free space without
-                    downloading media. File hash checks are available from Files
-                    → Ranges.
-                  </p>
+                  <h2 className="text-lg font-medium">{i18n.t("cache_page.storage_diagnostics")}</h2>
+                  <p className="text-sm text-muted-foreground">{i18n.t("cache_page.check_storage_identity_permission_and_free_space")}{" "}</p>
                   <NativeCacheTools showHistory={false} />
                 </div>
               )}

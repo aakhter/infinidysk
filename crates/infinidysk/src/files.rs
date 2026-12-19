@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media, name::fold};
 use infinidysk_db::{
     FileQuery, FileRow, FileSort, HealthState, HistoryEntry, Item, JobStatus, ProbeOutcome,
 };
@@ -105,11 +105,13 @@ pub enum Storage {
 
 #[derive(Serialize, ToSchema)]
 pub struct FileEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pin_state: Option<crate::pins::api::PinState>,
     name: String,
     path: String,
     kind: EntryKind,
     /// The `/content` item behind this entry.
-    item_id: Option<Uuid>,
+    pub(crate) item_id: Option<Uuid>,
     storage: Option<Storage>,
     /// Files only.
     size: Option<u64>,
@@ -153,6 +155,7 @@ fn storage(kind: ItemKind) -> Option<Storage> {
 fn item_entry(item: &Item, path: String, kind: EntryKind) -> FileEntry {
     let dir = item.kind == ItemKind::Directory;
     FileEntry {
+        pin_state: None,
         name: item.name.clone(),
         category: category(&item.path),
         path,
@@ -200,6 +203,7 @@ fn node_entry(node: &Node, parent: &str) -> FileEntry {
             ..item_entry(item, path, kind)
         },
         _ => FileEntry {
+            pin_state: None,
             name: node.name(),
             path,
             size: (node.kind() == Kind::File).then(|| node.size()),
@@ -279,10 +283,13 @@ pub async fn get_files(
         offset: i64::try_from(offset).unwrap_or(i64::MAX),
     };
     let (rows, total) = admin.vfs.db().files(&query).await?;
-    Ok(Json(FilePage {
-        entries: rows.into_iter().map(row_entry).collect(),
-        total,
-    }))
+    let entries = rows.into_iter().map(row_entry).collect();
+    Ok(page_with_pins(&admin, entries, total).await)
+}
+
+async fn page_with_pins(admin: &Admin, mut entries: Vec<FileEntry>, total: u64) -> Json<FilePage> {
+    admin.pins.annotate(&mut entries).await;
+    Json(FilePage { entries, total })
 }
 
 /// Directories outside `/content` are small or synthetic: list them whole, filter by
@@ -298,7 +305,7 @@ async fn list_vfs(
     let Some(node) = node.filter(|n| n.kind() == Kind::Dir) else {
         return Err(Fail::NotFound);
     };
-    let search = q.search.as_deref().map(|s| s.trim().to_lowercase());
+    let search = q.search.as_deref().map(|s| fold(s.trim()));
     let mut nodes: Vec<Node> = admin
         .vfs
         .list(&node)
@@ -308,22 +315,20 @@ async fn list_vfs(
         .filter(|n| {
             search
                 .as_deref()
-                .is_none_or(|s| n.name().to_lowercase().contains(s))
+                .is_none_or(|s| fold(&n.name()).contains(s))
         })
         .collect();
-    nodes.sort_by_key(|n| (n.kind() != Kind::Dir, n.name().to_lowercase()));
+    nodes.sort_by_key(|n| (n.kind() != Kind::Dir, fold(&n.name())));
     if q.order == Some(SortOrder::Desc) {
         nodes.reverse();
     }
-    Ok(Json(FilePage {
-        total: nodes.len() as u64,
-        entries: nodes
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .map(|n| node_entry(n, path))
-            .collect(),
-    }))
+    let entries = nodes
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|n| node_entry(n, path))
+        .collect();
+    Ok(page_with_pins(admin, entries, nodes.len() as u64).await)
 }
 
 #[derive(Serialize, ToSchema)]
@@ -495,11 +500,7 @@ pub async fn get_file(
 ) -> Result<Json<FileDetails>, Fail> {
     let item = item(&admin, id).await?;
     let db = admin.vfs.db();
-    let status = db
-        .health(item.id)
-        .await?
-        .map(|(_, s)| s)
-        .unwrap_or_default();
+    let status = db.health(item.id).await?.map_or_default(|(_, s)| s);
     let (last_check, next_check) = (status.last_check, status.next_check);
     let checks = db.item_checks(item.id, CHECKS).await?;
     let job = job_of(&admin, &item).await?;
@@ -528,12 +529,13 @@ pub async fn get_file(
     } else {
         EntryKind::File
     };
-    let entry = FileEntry {
+    let mut entry = FileEntry {
         health: checks.first().cloned().map(Into::into),
         last_check,
         next_check,
         ..item_entry(&item, item.path.clone(), kind)
     };
+    admin.pins.annotate(std::slice::from_mut(&mut entry)).await;
     let media = if item.meta_blob.is_some() && media::is_analyzable(&item.name) {
         let probe = db.media_probe(item.id).await?;
         Some(MediaView {
@@ -625,10 +627,7 @@ pub async fn get_file(
 }
 
 fn segment_stats(meta: &FileMeta) -> SegmentStats {
-    let lists: Vec<_> = match meta {
-        FileMeta::Nzb(f) => vec![&f.segments],
-        FileMeta::Multipart(f) => f.parts.iter().map(|p| &p.segments).collect(),
-    };
+    let lists = meta.segment_lists();
     SegmentStats {
         segments: lists.iter().map(|s| s.items.len() as u64).sum(),
         missing: lists.iter().map(|s| s.missing.len() as u64).sum(),
@@ -637,7 +636,7 @@ fn segment_stats(meta: &FileMeta) -> SegmentStats {
     }
 }
 
-/// Queues a health check ahead of schedule; a file needing attention starts over as
+/// Queues a health check ahead of schedule; a file that needs action starts over as
 /// unchecked. The result lands in `checks`.
 #[utoipa::path(post, path = "/api/v1/files/{id}/check", tag = "files",
     params(("id" = Uuid, Path)),
@@ -654,7 +653,8 @@ pub async fn post_check(
 }
 
 /// Starts a repair now, whatever the checks found: the Arr that imported the file is
-/// asked for a replacement and the file is hidden meanwhile. The repair budget applies.
+/// asked for a replacement and the file is hidden meanwhile. The file's repair budget
+/// applies; the per-media replacement limit allows this one request past it.
 #[utoipa::path(post, path = "/api/v1/files/{id}/repair", tag = "files",
     params(("id" = Uuid, Path)),
     responses((status = 202), (status = 400, body = ApiError), (status = 404, body = ApiError)))]
@@ -767,6 +767,8 @@ pub struct RemovalPreview {
     job: Option<JobView>,
     /// Why it may not be removed; `null` when it may.
     kept: Option<Kept>,
+    /// For a file in a folder below a category: that folder, which may be removed instead.
+    folder: Option<Uuid>,
 }
 
 /// Why a folder stays.
@@ -812,8 +814,17 @@ pub async fn get_removal(
         links: links(&admin, &item, job.as_ref()),
         job: job.map(Into::into),
         kept,
+        folder: containing_folder(&item),
         path: item.path,
     }))
+}
+
+/// The folder a file sits in, when that folder is below a category (`/content/<category>/<folder>/…`).
+fn containing_folder(item: &Item) -> Option<Uuid> {
+    let below_category = item.path.split('/').filter(|p| !p.is_empty()).count() >= 4;
+    item.parent
+        .filter(|_| item.kind != ItemKind::Directory && below_category)
+        .map(|parent| parent.0)
 }
 
 /// `/content/<category>`.
@@ -848,12 +859,16 @@ pub struct RemoveQuery {
     /// Also forget the download in history.
     #[serde(default)]
     forget_history: bool,
+    /// The file count the caller confirmed. When set, the item is removed only if it still
+    /// holds that many files; otherwise the request fails with 409.
+    files: Option<u64>,
 }
 
 /// Removes an item and everything under it.
 #[utoipa::path(delete, path = "/api/v1/files/{id}", tag = "files",
     params(("id" = Uuid, Path), RemoveQuery),
-    responses((status = 204), (status = 400, body = ApiError), (status = 404, body = ApiError)))]
+    responses((status = 204), (status = 400, body = ApiError), (status = 404, body = ApiError),
+        (status = 409, body = ApiError)))]
 pub async fn delete_file(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
@@ -872,6 +887,12 @@ pub async fn delete_file(
     if is_category(&item) {
         if !db.delete_without_files(item.id).await? {
             return Err(Fail::Bad(Kept::NotEmpty.reason().to_owned()));
+        }
+    } else if let Some(files) = q.files {
+        if !db.delete_item_holding(item.id, files).await? {
+            return Err(Fail::Conflict(
+                "the number of files changed; check what this removes and confirm again".to_owned(),
+            ));
         }
     } else {
         db.delete_item(item.id).await?;

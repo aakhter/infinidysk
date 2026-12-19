@@ -5,6 +5,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use infinidysk_core::{
@@ -22,6 +23,7 @@ const ARTICLE: usize = 4096;
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs /dev/fuse and root for cross-UID checks"]
+#[allow(clippy::significant_drop_tightening)] // Capture the session before changing bytes; apply consumes it afterward.
 async fn reads_the_tree_through_the_kernel() {
     kernel(false).await;
 }
@@ -32,6 +34,10 @@ async fn reads_the_tree_through_native_cache() {
     kernel(true).await;
 }
 
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "the fixture keeps its handles alive through the assertions"
+)]
 async fn kernel(native: bool) {
     assert!(
         nix::unistd::geteuid().is_root(),
@@ -64,6 +70,43 @@ async fn kernel(native: bool) {
         priority: 0,
         backbone: None,
     }]));
+    let repaired = Arc::new(AtomicBool::new(false));
+    client.set_repairs(Box::new({
+        let repaired = Arc::clone(&repaired);
+        let file_size = data.len() as u64;
+        let bodies: std::collections::HashMap<_, _> = articles
+            .iter()
+            .enumerate()
+            .map(|(index, article)| {
+                let start = index * ARTICLE;
+                let data: Vec<u8> = data[start..(start + ARTICLE).min(data.len())]
+                    .iter()
+                    .map(|byte| byte ^ 0x80)
+                    .collect();
+                (
+                    article.message_id.clone(),
+                    infinidysk_nntp::Body {
+                        announced: data.len() as u64,
+                        data: data.into(),
+                        offset: start as u64,
+                        file_size,
+                        part: None,
+                        total: None,
+                    },
+                )
+            })
+            .collect();
+        move |key| {
+            if !repaired.load(Ordering::SeqCst) {
+                return None;
+            }
+            let infinidysk_nntp::RepairKey::Article(id) = key else {
+                return None;
+            };
+            let body = bodies.get(id)?.clone();
+            Some(Box::pin(async move { Ok(Some(body)) }))
+        }
+    }));
 
     let tmp = std::env::temp_dir().join(format!("infinidysk-fuse-{}", ItemId::new()));
     std::fs::create_dir_all(&tmp).unwrap();
@@ -146,6 +189,7 @@ async fn kernel(native: bool) {
             1 << 20,
             &mount_str,
         )
+        .with_repair_publisher()
         .with_native_cache(cache.clone()),
     );
     let mount_probe = vfs.mount_probe();
@@ -153,8 +197,10 @@ async fn kernel(native: bool) {
         until: Instant::now() + Duration::from_secs(600),
         capacity: 10_000,
     }));
+    let invalidator = Arc::new(infinidysk_mount::Invalidator::default());
     let task = tokio::spawn(run(
         Arc::clone(&vfs),
+        Arc::clone(&invalidator),
         Config {
             mount_dir: mount.clone(),
             uid: 1234,
@@ -169,6 +215,7 @@ async fn kernel(native: bool) {
     ));
 
     let rt = tokio::runtime::Handle::current();
+    let read_vfs = Arc::clone(&vfs);
     let checks = tokio::task::spawn_blocking(move || {
         let readme = mount.join("README");
         for _ in 0..100 {
@@ -202,6 +249,30 @@ async fn kernel(native: bool) {
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.len(), data.len() as u64);
         assert_eq!(std::os::unix::fs::MetadataExt::uid(&meta), 1234);
+        // No bytes of this inode have been read. A READ admitted after the writer
+        // must reply before invalidation, which can wait for outstanding READs.
+        let uncached = std::fs::File::open(&path).unwrap();
+        let fence = read_vfs.read_fence(file.id);
+        let mut writers = [rt.block_on(fence.write())];
+        let publication = invalidator.prepare(&mut writers).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let reading = std::thread::spawn(move || {
+            let result = std::os::unix::fs::FileExt::read_at(&uncached, &mut [0; 1], 0);
+            sent.send(result).unwrap();
+        });
+        let reply = received.recv_timeout(Duration::from_secs(2));
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), publication.apply())
+                .await
+                .expect("publication cannot deadlock a READ")
+                .unwrap();
+        });
+        drop(writers);
+        let error = reply
+            .expect("uncached READ must finish while the writer is held")
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(nix::libc::EIO));
+        reading.join().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), data, "whole file");
         let mut f = std::fs::File::open(&path).unwrap();
         f.seek(SeekFrom::Start(4090)).unwrap();
@@ -298,6 +369,28 @@ async fn kernel(native: bool) {
         );
         assert!(std::fs::remove_dir(mount.join("completed-symlinks/tv")).is_err());
 
+        // Both aliases have cached pages. Repair must update even already-open files.
+        let alias = std::fs::File::open(&target).unwrap();
+        let mut bytes = vec![0; data.len()];
+        std::os::unix::fs::FileExt::read_exact_at(&alias, &mut bytes, 0).unwrap();
+        assert_eq!(bytes, data);
+        let fence = read_vfs.read_fence(file.id);
+        for enabled in [true, false] {
+            let mut writers = [rt.block_on(fence.write())];
+            let publication = invalidator.prepare(&mut writers).unwrap();
+            repaired.store(enabled, Ordering::SeqCst);
+            rt.block_on(publication.apply()).unwrap();
+            drop(writers);
+            let expected: Vec<_> = data
+                .iter()
+                .map(|byte| if enabled { byte ^ 0x80 } else { *byte })
+                .collect();
+            for opened in [&*f, &alias] {
+                std::os::unix::fs::FileExt::read_exact_at(opened, &mut bytes, 0).unwrap();
+                assert_eq!(bytes, expected);
+            }
+        }
+
         // Reads on an open file must not need the database: once its attributes expire,
         // the next buffered read refreshes them with a GETATTR on its handle before serving
         // even cached bytes. Nothing touches the file while they expire.
@@ -323,7 +416,10 @@ async fn kernel(native: bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     cancel.cancel();
-    task.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the mount stops after cancellation")
+        .unwrap();
     result.unwrap();
     if let Some(cache) = cache {
         assert!(
@@ -363,4 +459,470 @@ async fn kernel(native: bool) {
         vfs.sessions().pending_ops().is_empty(),
         "every metadata call replied"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/fuse and the FUSE control filesystem"]
+async fn the_smallest_background_limit_reaches_the_kernel() {
+    let tmp = std::env::temp_dir().join(format!("infinidysk-fuse-{}", ItemId::new()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = Db::connect(&format!("sqlite:{}", tmp.join("db.sqlite").display()))
+        .await
+        .unwrap();
+    let mount = tmp.join("mnt");
+    let mount_str = mount.to_str().unwrap().to_owned();
+    let vfs = Arc::new(Vfs::new(
+        db.clone(),
+        Arc::new(Client::new([])),
+        Budget::new(1 << 20),
+        1 << 20,
+        &mount_str,
+    ));
+    let cancel = CancellationToken::new();
+    let (state, mut kernel) = tokio::sync::watch::channel(Err(String::new()));
+    let task = tokio::spawn(run(
+        vfs,
+        Arc::new(infinidysk_mount::Invalidator::default()),
+        Config {
+            mount_dir: mount.clone(),
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+            max_read: 1 << 20,
+            max_readahead: 5_000_000,
+            max_background: 1,
+            epoch_times: false,
+        },
+        state,
+        cancel.clone(),
+    ));
+    let reported = tokio::time::timeout(Duration::from_secs(10), kernel.wait_for(Result::is_ok))
+        .await
+        .ok()
+        .and_then(|k| (*k.ok()?).clone().ok());
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the mount stops after cancellation")
+        .unwrap();
+    db.close().await;
+    std::fs::remove_dir_all(&tmp).ok();
+    let reported = reported.expect("the mount reports its kernel limits");
+    assert_eq!(reported.max_background, Some(1));
+    // Linux ignores a threshold of 0 in INIT and keeps its default of 9.
+    assert_eq!(reported.congestion_threshold, Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/fuse"]
+async fn busy_unmount_retries_until_open_file_closes() {
+    struct MessageMatcher(bool);
+
+    impl tracing::field::Visit for MessageMatcher {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message"
+                && format!("{value:?}").contains("FUSE unmount busy; retrying")
+            {
+                self.0 = true;
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" && value.contains("FUSE unmount busy; retrying") {
+                self.0 = true;
+            }
+        }
+    }
+
+    struct BusySubscriber(&'static tokio::sync::Notify);
+
+    impl tracing::Subscriber for BusySubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "infinidysk_mount"
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut matcher = MessageMatcher(false);
+            event.record(&mut matcher);
+            if matcher.0 {
+                self.0.notify_one();
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    static BUSY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(BusySubscriber(&BUSY));
+    });
+
+    let tmp = std::env::temp_dir().join(format!("infinidysk-fuse-{}", ItemId::new()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = Db::connect(&format!("sqlite:{}", tmp.join("db.sqlite").display()))
+        .await
+        .unwrap();
+    let mount = tmp.join("mnt");
+    let mount_str = mount.to_str().unwrap().to_owned();
+    let vfs = Arc::new(Vfs::new(
+        db.clone(),
+        Arc::new(Client::new([])),
+        Budget::new(1 << 20),
+        1 << 20,
+        &mount_str,
+    ));
+    let cancel = CancellationToken::new();
+    let (state, mut kernel) = tokio::sync::watch::channel(Err(String::new()));
+    let task = tokio::spawn(run(
+        vfs,
+        Arc::new(infinidysk_mount::Invalidator::default()),
+        Config {
+            mount_dir: mount.clone(),
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+            max_read: 1 << 20,
+            max_readahead: 1_000_000,
+            max_background: 16,
+            epoch_times: false,
+        },
+        state,
+        cancel.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), kernel.wait_for(Result::is_ok))
+        .await
+        .expect("mount starts")
+        .unwrap();
+
+    let open_file = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking({
+            let readme = mount.join("README");
+            move || std::fs::File::open(readme)
+        }),
+    )
+    .await
+    .expect("opening README does not hang")
+    .unwrap()
+    .unwrap();
+
+    let mut busy_seen = std::pin::pin!(BUSY.notified());
+    busy_seen.as_mut().enable();
+    cancel.cancel();
+
+    tokio::time::timeout(Duration::from_secs(2), busy_seen)
+        .await
+        .expect("first unmount attempt hits EBUSY and starts retrying");
+    assert!(
+        !task.is_finished(),
+        "mount must keep retrying EBUSY instead of detaching immediately"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking({
+            let mount = mount.clone();
+            move || infinidysk_mount::answers(&mount)
+        }),
+    )
+    .await
+    .expect("checking mount stays responsive")
+    .unwrap()
+    .expect("mount stays attached and serving metadata after EBUSY");
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || drop(open_file)),
+    )
+    .await
+    .expect("closing the open file finishes")
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("mount unmounts cleanly once the open file closes")
+        .unwrap();
+
+    let (answers_err, entry_count) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking({
+            let mount = mount.clone();
+            move || {
+                (
+                    infinidysk_mount::answers(&mount).is_err(),
+                    std::fs::read_dir(&mount).unwrap().count(),
+                )
+            }
+        }),
+    )
+    .await
+    .expect("checking detached mount finishes")
+    .unwrap();
+    assert!(answers_err, "mount detached cleanly");
+    assert_eq!(
+        entry_count, 0,
+        "mount point is a plain empty directory, not a dead ENOTCONN mount"
+    );
+
+    db.close().await;
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/fuse"]
+async fn restart_waits_for_a_live_mount_then_clears_it_with_a_directory_still_open() {
+    let mount = std::env::temp_dir().join(format!("infinidysk busy {}", ItemId::new()));
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let start = || {
+        let cancel = CancellationToken::new();
+        let (state, kernel) = tokio::sync::watch::channel(Err(String::new()));
+        let task = tokio::spawn(run(
+            Arc::new(Vfs::new(
+                db.clone(),
+                Arc::new(Client::new([])),
+                Budget::new(1 << 20),
+                1 << 20,
+                mount.to_str().unwrap(),
+            )),
+            Arc::new(infinidysk_mount::Invalidator::default()),
+            Config {
+                mount_dir: mount.clone(),
+                uid: nix::unistd::geteuid().as_raw(),
+                gid: nix::unistd::getegid().as_raw(),
+                max_read: 1 << 20,
+                max_readahead: 1_000_000,
+                max_background: 16,
+                epoch_times: false,
+            },
+            state,
+            cancel.clone(),
+        ));
+        (cancel, kernel, task)
+    };
+    let limit = Duration::from_secs(10);
+    let (stop, mut first, old) = start();
+    tokio::time::timeout(limit, first.wait_for(Result::is_ok))
+        .await
+        .unwrap()
+        .unwrap();
+    let held = tokio::time::timeout(limit, tokio::fs::File::open(&mount))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (cancel, mut second, new) = start();
+    tokio::time::timeout(limit, second.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        second
+            .borrow()
+            .as_ref()
+            .unwrap_err()
+            .contains("active infinidysk mount")
+    );
+    tokio::time::timeout(limit, tokio::fs::metadata(mount.join("README")))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Keep the descriptor past the entire retry budget and through the next mount.
+    stop.cancel();
+    tokio::time::timeout(limit, old).await.unwrap().unwrap();
+    tokio::time::timeout(limit, second.wait_for(Result::is_ok))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(limit, tokio::fs::metadata(mount.join("README")))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(held);
+    cancel.cancel();
+    tokio::time::timeout(limit, new).await.unwrap().unwrap();
+    db.close().await;
+    std::fs::remove_dir(mount).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/fuse"]
+async fn buffered_fuse_reads_never_cache_a_failed_copy_before_crc() {
+    use infinidysk_stream::Cache;
+    use infinidysk_testkit::{Corpus, Impairment};
+
+    // One 512 KiB segment split across four 128 KiB FUSE READs: without whole-article
+    // mode, the first three READs complete with streamed bytes of the failed copy and
+    // stay in the kernel page cache. A single segment also prevents slow-outlier hedging
+    // from racing the primary copy before its CRC fails at `=yend`.
+    const SEG: usize = 512 * 1024;
+    fn header_line(body: &[u8]) -> &[u8] {
+        body.split(|&b| b == b'\n').next().unwrap()
+    }
+    let corpus = Corpus::generate(1025, 1, SEG);
+    let key = b"pcrc32=";
+    let wire = &corpus.articles[0].wire;
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let good = &wire[at..at + 8];
+    let other = Corpus::generate(7, 1, SEG).articles.remove(0).wire;
+    let other_at = other.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let mut first = corpus.articles.clone();
+    first[0].wire = [&other[..other_at], good, &other[other_at + 8..]].concat();
+    assert_eq!(
+        header_line(&first[0].wire),
+        header_line(&corpus.articles[0].wire),
+        "bad copy must pass yEnc placement checks and fail only at CRC"
+    );
+
+    // Slow primary (256 KiB/s = 2 s) fails CRC at `=yend`; backup has the checked copy.
+    let slow = Impairment {
+        bandwidth: Some((SEG / 2) as u64),
+        ..Impairment::default()
+    };
+    let primary = LoopbackServer::start_impaired(first, slow).await.unwrap();
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(16);
+    let pool_config = PoolConfig {
+        max_connections: 4,
+        pipeline_depth: 4,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let pool_for = |server: &LoopbackServer| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        Pool::new(endpoint, pool_config, Arc::clone(&downloads)).unwrap()
+    };
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: pool_for(&primary),
+            key: "primary".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        },
+        Provider {
+            pool: pool_for(&backup),
+            key: "backup".into(),
+            name: String::new(),
+            priority: 1,
+            backbone: None,
+        },
+    ]));
+
+    let tmp = std::env::temp_dir().join(format!("infinidysk-fuse-{}", ItemId::new()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = Db::connect(&format!("sqlite:{}", tmp.join("db.sqlite").display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(SEG).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let mut file = Item::child(&content, "sample.mkv", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    file.size = Some(meta.size());
+    file.meta_blob = Some(blob_id);
+    let encoded = blob::encode_meta(&meta).unwrap();
+    db.insert(std::slice::from_ref(&file), &[(blob_id, &encoded)])
+        .await
+        .unwrap();
+
+    let mount = tmp.join("mnt");
+    let mount_str = mount.to_str().unwrap().to_owned();
+    let cancel = CancellationToken::new();
+    let (state, mut kernel) = tokio::sync::watch::channel(Err(String::new()));
+    let vfs = Arc::new(
+        Vfs::new(
+            db.clone(),
+            client,
+            Budget::new(4 * SEG),
+            (2 * SEG) as u64,
+            &mount_str,
+        )
+        .with_cache(Arc::new(Cache::new(true, 4 * SEG as u64))),
+    );
+    let task = tokio::spawn(run(
+        vfs,
+        Arc::new(infinidysk_mount::Invalidator::default()),
+        Config {
+            mount_dir: mount.clone(),
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+            // 128 KiB requests end inside the 512 KiB segment.
+            max_read: 128 * 1024,
+            max_readahead: 128 * 1024,
+            max_background: 16,
+            epoch_times: false,
+        },
+        state,
+        cancel.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), kernel.wait_for(Result::is_ok))
+        .await
+        .expect("mount starts")
+        .unwrap();
+
+    let expected = corpus.data;
+    let path = mount.join("content/sample.mkv");
+    let checks = tokio::task::spawn_blocking(move || {
+        let read_buffered = || {
+            let mut f = std::fs::File::open(&path).unwrap();
+            let mut out = Vec::with_capacity(expected.len());
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let n = f.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        };
+        assert_eq!(read_buffered(), expected, "first buffered open");
+        assert_eq!(read_buffered(), expected, "second buffered open from cache");
+    });
+    let result = tokio::time::timeout(Duration::from_secs(15), checks)
+        .await
+        .expect("buffered FUSE reads finish");
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("mount stops after cancellation")
+        .unwrap();
+    db.close().await;
+    std::fs::remove_dir_all(&tmp).ok();
+    result.unwrap();
+    let id = &corpus.articles[0].message_id;
+    assert_eq!(primary.body_counts().get(id), Some(&1));
+    assert_eq!(backup.body_counts().get(id), Some(&1));
 }

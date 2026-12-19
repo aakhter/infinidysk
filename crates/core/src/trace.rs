@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::wait::{Wait, Watch};
+use crate::wait::{Stage, Wait, Watch};
 
 /// Why a request returned no article.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -136,6 +136,21 @@ impl ReadStage {
     }
 }
 
+/// What happened after a silent read-ahead request qualified for a duplicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rescue {
+    Observed,
+    NoBudget,
+    NoCapacity,
+    Ineligible,
+    Sent,
+    Cancelled,
+    Failed,
+    Expired,
+    Won,
+}
+
 /// How the daemon answered a read request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,6 +208,37 @@ pub enum Event {
         hedge: bool,
         #[serde(flatten)]
         step: Step,
+    },
+    /// First demand for a scheduled segment. It may already have usable bytes.
+    Demand {
+        segment: u32,
+    },
+    /// The reader actually returned Pending, including after a streamed prefix.
+    Blocked {
+        segment: u32,
+    },
+    /// A read returned bytes before the primary completed.
+    Partial {
+        segment: u32,
+    },
+    /// The first observation of a silent request with a later provider completion.
+    Candidate {
+        segment: u32,
+        ahead_bytes: u64,
+        stage: Stage,
+        quiet_ms: u32,
+        delay_ms: u32,
+        threshold_ms: u32,
+        provider: u16,
+        connection: u32,
+        later_segment: u32,
+        later_connection: u32,
+    },
+    /// The extra decoded-byte lease and outcome of an early attempt.
+    Rescue {
+        segment: u32,
+        outcome: Rescue,
+        budget_bytes: u32,
     },
     /// A duplicate request raced a slow `segment`.
     Hedge {
@@ -395,6 +441,112 @@ pub fn unix_ns(at: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Download slots held and admission waits in flight, tracked per provider id.
+///
+/// Shared by every [`Probe`] of one import attempt so the queue watchdog can match
+/// held and waiting requests against the provider pool they actually use.
+#[derive(Debug, Default)]
+pub struct SlotTracker {
+    state: Mutex<SlotState>,
+}
+
+#[derive(Debug, Default)]
+struct SlotState {
+    /// `(provider, pool_slots, shared_slots)` currently held on each provider.
+    held: Vec<(u16, usize, usize)>,
+    /// `(provider, waiters)` currently waiting for admission on each provider.
+    waiting: Vec<(u16, usize)>,
+}
+
+impl SlotTracker {
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks one request as waiting for admission on `provider`.
+    pub fn enter_wait(&self, provider: u16) {
+        let mut state = self.lock();
+        if let Some((_, count)) = state.waiting.iter_mut().find(|(p, _)| *p == provider) {
+            *count += 1;
+        } else {
+            state.waiting.push((provider, 1));
+        }
+    }
+
+    /// Ends one admission wait on `provider`.
+    pub fn leave_wait(&self, provider: u16) {
+        let mut state = self.lock();
+        if let Some(pos) = state.waiting.iter().position(|(p, _)| *p == provider) {
+            state.waiting[pos].1 = state.waiting[pos].1.saturating_sub(1);
+            if state.waiting[pos].1 == 0 {
+                state.waiting.swap_remove(pos);
+            }
+        }
+    }
+
+    /// Records `pool_slots` held on `provider`'s admission budget and `shared_slots`
+    /// held on its shared budget (equal when the pool owns its own budget).
+    pub fn add_held(&self, provider: u16, pool_slots: usize, shared_slots: usize) {
+        let mut state = self.lock();
+        if let Some((_, pool, shared)) = state.held.iter_mut().find(|(p, _, _)| *p == provider) {
+            *pool += pool_slots;
+            *shared += shared_slots;
+        } else {
+            state.held.push((provider, pool_slots, shared_slots));
+        }
+    }
+
+    /// Releases previously recorded slots held on `provider`.
+    pub fn sub_held(&self, provider: u16, pool_slots: usize, shared_slots: usize) {
+        let mut state = self.lock();
+        if let Some(pos) = state.held.iter().position(|(p, _, _)| *p == provider) {
+            state.held[pos].1 = state.held[pos].1.saturating_sub(pool_slots);
+            state.held[pos].2 = state.held[pos].2.saturating_sub(shared_slots);
+            if state.held[pos].1 == 0 && state.held[pos].2 == 0 {
+                state.held.swap_remove(pos);
+            }
+        }
+    }
+
+    /// Total pool slots held across every provider.
+    #[must_use]
+    pub fn total_held(&self) -> usize {
+        self.lock().held.iter().map(|(_, pool, _)| *pool).sum()
+    }
+
+    /// Slots held across `providers` on either their per-pool admission (`shared == false`)
+    /// or their shared download budget (`shared == true`).
+    #[must_use]
+    pub fn held_on(&self, providers: &[u16], shared: bool) -> usize {
+        self.lock()
+            .held
+            .iter()
+            .filter(|(p, _, _)| providers.contains(p))
+            .map(|(_, pool, shared_slots)| if shared { *shared_slots } else { *pool })
+            .sum()
+    }
+
+    /// Deduplicated provider ids with at least one request waiting for admission or
+    /// holding a slot.
+    #[must_use]
+    pub fn active_providers(&self) -> Vec<u16> {
+        let state = self.lock();
+        let mut providers = Vec::with_capacity(state.waiting.len() + state.held.len());
+        for &(p, _) in &state.waiting {
+            if !providers.contains(&p) {
+                providers.push(p);
+            }
+        }
+        for &(p, _, _) in &state.held {
+            if !providers.contains(&p) {
+                providers.push(p);
+            }
+        }
+        drop(state);
+        providers
+    }
+}
+
 /// A playback segment fetch's size, trace and live wait, passed down to the provider client.
 #[derive(Clone)]
 pub struct Probe {
@@ -406,6 +558,10 @@ pub struct Probe {
     pub hedge: bool,
     /// Expected decoded bytes, `0` when unknown.
     pub size: u32,
+    /// Tracks download slots held and admission waits per provider, so the owner can
+    /// tell its own hung requests from a wait for a slot on that provider.
+    /// `None` for playback, which has no use for it.
+    pub held: Option<Arc<SlotTracker>>,
 }
 
 impl Probe {
@@ -886,7 +1042,12 @@ impl Summary {
                 Event::Window { .. } => {
                     asked.get_or_insert(record.at_ns);
                 }
-                Event::Open { .. } => {}
+                Event::Open { .. }
+                | Event::Demand { .. }
+                | Event::Blocked { .. }
+                | Event::Partial { .. }
+                | Event::Candidate { .. }
+                | Event::Rescue { .. } => {}
             }
         }
         if let Some(now) = now_ns.filter(|_| !ended) {
@@ -952,6 +1113,7 @@ mod tests {
             segment: 0,
             hedge: false,
             size: 0,
+            held: None,
         };
         let done = |provider, outcome| Step::Done {
             provider,

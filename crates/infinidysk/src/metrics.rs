@@ -18,13 +18,16 @@ use axum::response::{IntoResponse, Response};
 use infinidysk_core::ItemId;
 use infinidysk_core::trace::Outcome;
 use infinidysk_db::metrics::{
-    BreakerEvent, Grain, Metrics as Store, Records, SessionRecord, Usage,
+    BreakerEvent, Grain, Metrics as Store, ProviderUsageSnapshot, Records, SessionRecord, Usage,
 };
 use infinidysk_health::Health;
 use infinidysk_nntp::{Client, LATENCY_BUCKETS, Phase, ProviderStats, Workload};
 use infinidysk_queue::Queue;
 use infinidysk_stream::{Cache, CacheStats};
 use infinidysk_vfs::{Delivery, Kernel, Session, Vfs};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
@@ -35,8 +38,14 @@ use uuid::Uuid;
 
 use crate::admin::{Admin, Fail};
 
+mod idle_trim;
+pub(crate) mod unread;
+use idle_trim::{IdleTrim, ReleaseOutcome, TrimRecord};
+use unread::Unread;
+
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 const SAMPLES_PER_MINUTE: usize = 30;
+const MAX_TRIM_HISTORY: usize = 20;
 /// Swap and `/proc/self/status` are read this often, not every sample.
 const SLOW_READ_EVERY: Duration = Duration::from_mins(1);
 /// Memory samples kept for support packs: 10 minutes at [`SAMPLE_EVERY`].
@@ -58,9 +67,17 @@ const TOP_APPS: usize = 20;
 const STALL_WARN_MS: u64 = 30_000;
 /// Stalls logged one by one per sample; the rest are summed up.
 const STALL_DETAILS: usize = 3;
+/// Baseline non-cache process memory assumed when checking settings against a memory limit:
+/// binary, SQLite, provider connections, and allocator headroom.
+const MEMORY_BASELINE_BYTES: u64 = 150_000_000;
+/// Warn when configured working set or live anonymous memory exceeds this share of the limit.
+const MEMORY_WARN_PERCENT: u64 = 85;
+/// Minimum interval between live container anonymous memory pressure warnings.
+const MEMORY_PRESSURE_WARN_EVERY: Duration = Duration::from_mins(15);
 
 /// What the sampler reads.
 pub struct Sources {
+    pub(crate) notifications: Arc<crate::notifications::Notifications>,
     pub client: Arc<Client>,
     pub vfs: Arc<Vfs>,
     pub queue: Arc<Queue>,
@@ -77,10 +94,15 @@ pub struct Metrics {
     /// Set by [`run`](Self::run) once the file is open and checked; history is off
     /// until then, and for good when it cannot be opened.
     store: OnceLock<Store>,
+    /// Coordinates SQLite commits (`write`/`prune`) with cache-miss `server_stats` reads.
+    /// Never held by `sample()` or playback paths.
+    store_sync: tokio::sync::RwLock<()>,
     /// Why CPU and memory are not reported when it is an error.
     cgroup: Result<Cgroup, String>,
     state: Mutex<Sampled>,
     live: watch::Sender<Arc<LiveView>>,
+    /// External reads for remove unread downloads, fed by every sample.
+    pub(crate) unread: Arc<Unread>,
 }
 
 #[derive(Default)]
@@ -89,11 +111,16 @@ struct Sampled {
     pending: Pending,
     /// The minute `pending` is written as next.
     pending_minute: i64,
+    /// Counters currently being written to SQLite by `write()`, timestamped at their minute.
+    /// Kept visible to cache-hit `server_stats` readers until `store.write` finishes.
+    flushing: Option<(i64, HashMap<String, u64>)>,
     /// Counters since start at the last sample.
     last: HashMap<String, u64>,
     last_at: Option<Instant>,
+    maintenance_generation: u64,
     /// Providers whose breaker is open, by key.
     open: HashMap<String, Outage>,
+    alerts: crate::notifications::ProviderAlerts,
     /// Bytes served per open read at the last sample.
     served: HashMap<u64, u64>,
     /// Bytes each provider delivered per open read at the last sample.
@@ -114,6 +141,85 @@ struct Sampled {
     resources: VecDeque<ResourceSample>,
     /// Why the last sample had no resources.
     resources_unavailable: Option<String>,
+    /// Completed idle trims since start.
+    trim_count: u64,
+    /// Cumulative RSS drop observed across idle trims.
+    trim_released_bytes: u64,
+    /// Most recent idle trims, oldest first, capped at [`MAX_TRIM_HISTORY`].
+    trims: VecDeque<TrimRecord>,
+    /// When the last container anonymous memory pressure warning was logged.
+    last_anon_pressure_warn: Option<Instant>,
+    /// Incremented whenever the metrics store commits a write or prune.
+    write_epoch: u64,
+    /// Cached SQLite aggregation for SAB `mode=server_stats`.
+    server_stats_cache: Option<CachedServerStats>,
+}
+
+// ponytail: caches the 400-day hourly provider scan per metrics write epoch (~150 ms raw
+// SQLite scan on a 4-provider / 825k-row synthetic store). Replace with a `provider_daily`
+// rollup table in the metrics DB if once-per-minute polling ever becomes noticeable.
+#[derive(Clone)]
+struct CachedServerStats {
+    epoch: u64,
+    boundaries: CalendarBoundaries,
+    hour_bucket: i64,
+    by_provider: HashMap<String, ProviderServerStats>,
+}
+
+impl Sampled {
+    fn cached_server_stats(
+        &self,
+        boundaries: CalendarBoundaries,
+        hour_bucket: i64,
+    ) -> Option<HashMap<String, ProviderServerStats>> {
+        self.server_stats_cache.as_ref().and_then(|c| {
+            (c.epoch == self.write_epoch
+                && c.boundaries == boundaries
+                && c.hour_bucket == hour_bucket)
+                .then(|| c.by_provider.clone())
+        })
+    }
+
+    fn store_server_stats_cache(
+        &mut self,
+        epoch_before: u64,
+        boundaries: CalendarBoundaries,
+        hour_bucket: i64,
+        by_provider: HashMap<String, ProviderServerStats>,
+    ) {
+        if self.write_epoch == epoch_before {
+            self.server_stats_cache = Some(CachedServerStats {
+                epoch: epoch_before,
+                boundaries,
+                hour_bucket,
+                by_provider,
+            });
+        }
+    }
+
+    fn invalidate_server_stats_cache(&mut self) {
+        self.write_epoch = self.write_epoch.wrapping_add(1);
+        self.server_stats_cache = None;
+    }
+}
+
+/// Per-provider totals and dated maps returned by SAB `mode=server_stats`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct ProviderServerStats {
+    pub total: u64,
+    pub month: u64,
+    pub week: u64,
+    pub day: u64,
+    pub daily: BTreeMap<String, u64>,
+    pub articles_tried: BTreeMap<String, u64>,
+    pub articles_success: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CalendarBoundaries {
+    day: i64,
+    week: i64,
+    month: i64,
 }
 
 #[derive(Clone, Default)]
@@ -172,6 +278,10 @@ pub struct LiveView {
     /// Decoded bytes readers hold now, and the most they may hold together.
     article_bytes: u64,
     article_cap: u64,
+    /// Physical backing heap bytes held by in-flight yEnc decode buffers.
+    decoding_article_bytes: u64,
+    /// Estimated decoded metadata bytes held in the VFS metadata cache.
+    vfs_meta_bytes: u64,
     /// Reads waiting for budget other reads hold.
     budget_waiters: usize,
     /// What the kernel applied to the FUSE mount; none while not mounted.
@@ -188,6 +298,10 @@ pub struct LiveView {
     resources: Option<Resources>,
     /// Why `resources` is missing.
     resources_unavailable: Option<String>,
+    /// This process alone from `/proc/self/status`, populated even when cgroup reads fail.
+    process_memory: Option<ProcessMemory>,
+    /// Linux glibc allocator stats (`mallinfo2`), read once a minute on a blocking thread.
+    allocator_memory: Option<AllocatorMemory>,
     /// Why history is not being saved.
     writer_error: Option<String>,
 }
@@ -229,6 +343,13 @@ struct Resources {
     memory_limit_bytes: u64,
     /// Whether `memory_limit_bytes` is a cgroup limit rather than the host's memory.
     memory_limited: bool,
+    /// Raw finite `memory.max` from the leaf cgroup, even when equal to or above host memory.
+    #[serde(skip)]
+    cgroup_memory_max_bytes: Option<u64>,
+    /// Most pressured `(anon_bytes, limit_bytes)` pair across the leaf cgroup and any visible
+    /// ancestor enforcing a finite `memory.max` below host memory.
+    #[serde(skip)]
+    cgroup_limit_pressure: Option<(u64, u64)>,
     /// Sum of the segment lengths the in-memory cache holds, not capped like
     /// `memory_segment_cache_bytes`. Logical bytes, not resident memory.
     segment_cache_logical_bytes: u64,
@@ -394,8 +515,8 @@ impl Resources {
     }
 }
 
-/// This process alone, from `/proc/self/status` once a minute; none for a line this kernel
-/// does not report.
+/// This process alone, from `/proc/self/status` and `/proc/self/smaps_rollup` once a
+/// minute; none for a line this kernel does not report.
 #[derive(Clone, Copy, Default, Serialize, ToSchema)]
 struct ProcessMemory {
     /// When it was read, Unix milliseconds.
@@ -408,6 +529,8 @@ struct ProcessMemory {
     rss_anon_bytes: Option<u64>,
     /// `RssFile`: mapped files such as the binary.
     rss_file_bytes: Option<u64>,
+    /// `AnonHugePages` from `/proc/self/smaps_rollup`: anonymous memory backed by THP.
+    anon_huge_pages_bytes: Option<u64>,
     /// `VmHWM`: the most `rss_bytes` has been since the process last started.
     rss_peak_bytes: Option<u64>,
     /// `VmSwap`.
@@ -415,6 +538,83 @@ struct ProcessMemory {
     /// `Threads`.
     threads: Option<u32>,
 }
+
+/// Linux glibc allocator counters from `mallinfo2`, sampled on a blocking thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, ToSchema)]
+struct AllocatorMemory {
+    /// When it was read, Unix milliseconds.
+    at: i64,
+    /// Bytes allocated by the program across arenas and direct `mmap` blocks (`uordblks + hblkhd`).
+    in_use_bytes: u64,
+    /// Bytes glibc obtained from the OS for arenas (`arena`).
+    arena_bytes: u64,
+    /// Bytes held in active direct `mmap` blocks (`hblkhd`).
+    mmapped_bytes: u64,
+    /// Count of active direct `mmap` blocks (`hblks`).
+    mmapped_blocks: u64,
+    /// Free chunks in glibc arena bins and tops (`fordblks`). Includes pages already
+    /// returned to the OS via `MADV_DONTNEED`, so it is not resident RSS.
+    free_bytes: u64,
+    /// Wall time spent inside `mallinfo2`, in milliseconds.
+    sample_ms: u64,
+}
+
+/// Point-in-time memory breakdown for support packs (`status/memory.json`).
+#[derive(Serialize)]
+pub struct MemorySnapshot {
+    at: i64,
+    notes: &'static str,
+    process_memory: Option<ProcessMemory>,
+    allocator: Option<AllocatorMemory>,
+    /// Signed difference `(rss_anon_bytes + swap_bytes) - allocator.in_use_bytes`.
+    ///
+    /// Positive values reflect resident anonymous memory beyond glibc's live allocations
+    /// (unreturned arenas, thread stacks, THP inflation). Negative values occur when
+    /// allocated buffers reserve virtual capacity whose pages have not been touched yet.
+    anon_minus_in_use_bytes: Option<i64>,
+    subsystems: SubsystemMemory,
+    transparent_hugepage: Option<TransparentHugepage>,
+    threads_by_name: Option<BTreeMap<String, usize>>,
+    idle_trims: TrimSummary,
+}
+
+#[derive(Serialize)]
+struct SubsystemMemory {
+    decoding_articles_bytes: u64,
+    article_budget_bytes: u64,
+    article_budget_capacity_bytes: u64,
+    segment_cache_enabled: bool,
+    segment_cache_bytes: u64,
+    segment_cache_capacity_bytes: u64,
+    segment_cache_items: u64,
+    vfs_meta_bytes: u64,
+    vfs_meta_capacity_bytes: u64,
+    vfs_meta_items: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct TransparentHugepage {
+    enabled: Option<String>,
+    defrag: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TrimSummary {
+    supported: bool,
+    total_runs: u64,
+    total_released_bytes: u64,
+    recent: Vec<TrimRecord>,
+}
+
+const MEMORY_SNAPSHOT_NOTES: &str = "allocator.in_use_bytes = mallinfo2 uordblks + hblkhd \
+    (deduplicated live heap across arenas and active mmap regions). anon_minus_in_use_bytes is \
+    the signed delta (rss_anon_bytes + swap_bytes) - allocator.in_use_bytes (omitted when either \
+    input is unavailable); it does not, by itself, identify the cause because positive values mix \
+    unreturned glibc heaps, thread stacks and THP inflation, while negative values occur when \
+    allocated buffers reserve virtual capacity whose pages have not been touched yet. \
+    allocator.free_bytes (fordblks) includes pages already returned to the kernel via \
+    MADV_DONTNEED and does not measure resident RSS. subsystems.decoding_articles_bytes tracks \
+    in-flight yEnc decode buffer capacity.";
 
 #[derive(Clone, Serialize, ToSchema)]
 struct LiveRead {
@@ -852,11 +1052,13 @@ impl Outage {
 
 impl Metrics {
     /// Metrics with history in the store at `path`, opened by [`run`](Self::run).
-    pub fn new(path: &Path, sources: Sources) -> Self {
+    pub(crate) fn new(path: &Path, sources: Sources, unread: Arc<Unread>) -> Self {
         Self {
+            unread,
             sources,
             path: path.to_path_buf(),
             store: OnceLock::new(),
+            store_sync: tokio::sync::RwLock::new(()),
             cgroup: Cgroup::find(),
             state: Mutex::default(),
             live: watch::channel(Arc::default()).0,
@@ -919,6 +1121,100 @@ impl Metrics {
         }
     }
 
+    /// Fresh process, allocator, THP and thread-name snapshot for support packs.
+    pub async fn memory_snapshot(&self) -> MemorySnapshot {
+        let now = Instant::now();
+        let (process_memory, allocator, transparent_hugepage, threads_by_name) =
+            tokio::task::spawn_blocking(move || {
+                let slow = read_slow(
+                    None,
+                    Path::new("/proc/self/status"),
+                    Path::new("/proc/self/smaps_rollup"),
+                    now,
+                    infinidysk_allocator::SUPPORTED,
+                );
+                let proc_mem = slow.process_readable.then_some(slow.process);
+                let thp =
+                    read_transparent_hugepage(Path::new("/sys/kernel/mm/transparent_hugepage"));
+                let threads = read_thread_counts(Path::new("/proc/self/task"));
+                (proc_mem, slow.allocator, thp, threads)
+            })
+            .await
+            .unwrap_or((None, None, None, None));
+
+        let anon_minus_in_use_bytes = process_memory
+            .zip(allocator)
+            .and_then(|(p, a)| anon_minus_in_use_bytes(p, a));
+
+        let budget = self.sources.vfs.budget();
+        let article_cap = budget.capacity() as u64;
+        let cache = self.sources.cache.stats();
+        let vfs_meta = self.sources.vfs.meta_cache_stats();
+        let idle_trims = {
+            let state = self.state();
+            TrimSummary {
+                supported: infinidysk_allocator::SUPPORTED,
+                total_runs: state.trim_count,
+                total_released_bytes: state.trim_released_bytes,
+                recent: state.trims.iter().copied().collect(),
+            }
+        };
+
+        MemorySnapshot {
+            at: now_ms(),
+            notes: MEMORY_SNAPSHOT_NOTES,
+            process_memory,
+            allocator,
+            anon_minus_in_use_bytes,
+            subsystems: SubsystemMemory {
+                decoding_articles_bytes: infinidysk_nntp::decoding_article_bytes(),
+                article_budget_bytes: budget.held() as u64,
+                article_budget_capacity_bytes: article_cap,
+                segment_cache_enabled: cache.memory_enabled,
+                segment_cache_bytes: cache.memory_bytes,
+                segment_cache_capacity_bytes: cache.memory_capacity,
+                segment_cache_items: cache.memory_items,
+                vfs_meta_bytes: vfs_meta.bytes,
+                vfs_meta_capacity_bytes: vfs_meta.capacity,
+                vfs_meta_items: vfs_meta.items,
+            },
+            transparent_hugepage,
+            threads_by_name,
+            idle_trims,
+        }
+    }
+
+    async fn refresh_slow(&self, now: Instant) {
+        let swap = self
+            .cgroup
+            .as_ref()
+            .ok()
+            .map(|c| c.dir.join("memory.swap.current"));
+        refresh_slow_slot(
+            &self.state,
+            SlowPaths {
+                swap,
+                status: PathBuf::from("/proc/self/status"),
+                smaps_rollup: PathBuf::from("/proc/self/smaps_rollup"),
+            },
+            now,
+            infinidysk_allocator::SUPPORTED,
+        )
+        .await;
+    }
+
+    fn record_trim(&self, record: TrimRecord) {
+        let mut state = self.state();
+        state.trim_count = state.trim_count.saturating_add(1);
+        if let Some(drop_bytes) = record.rss_drop_bytes {
+            state.trim_released_bytes = state.trim_released_bytes.saturating_add(drop_bytes);
+        }
+        if state.trims.len() == MAX_TRIM_HISTORY {
+            state.trims.pop_front();
+        }
+        state.trims.push_back(record);
+    }
+
     /// Opens the store, then samples every 2 s and writes each finished minute until
     /// `cancel`, then writes the rest and closes the store.
     pub async fn run(&self, cancel: CancellationToken) {
@@ -928,12 +1224,35 @@ impl Metrics {
         let mut minute = now_ms() / MINUTE_MS;
         self.state().pending_minute = minute * MINUTE_MS;
         let mut pruned = None;
+        let mut idle_trim = infinidysk_allocator::SUPPORTED.then(IdleTrim::default);
         loop {
             tokio::select! {
                 () = cancel.cancelled() => break,
                 _ = tick.tick() => {}
             }
-            self.sample();
+            self.refresh_slow(Instant::now()).await;
+            if let Some(sampled_at) = self.sample(idle_trim.as_mut()) {
+                match idle_trim::release(
+                    sampled_at,
+                    cancel.clone(),
+                    idle_trim::TRIM_OVERHEAD_THRESHOLD,
+                )
+                .await
+                {
+                    ReleaseOutcome::Trimmed(record) => {
+                        self.record_trim(record);
+                        if let Some(idle) = &mut idle_trim {
+                            idle.mark_trimmed(Instant::now());
+                        }
+                    }
+                    ReleaseOutcome::SkippedBelowThreshold => {}
+                    ReleaseOutcome::Aborted => {
+                        if let Some(idle) = &mut idle_trim {
+                            idle.rearm();
+                        }
+                    }
+                }
+            }
             let now = now_ms();
             if now / MINUTE_MS == minute {
                 continue;
@@ -945,8 +1264,12 @@ impl Metrics {
                 let first = pruned.is_none();
                 pruned = Some(now / HOUR_MS);
                 if let Some(store) = self.store.get() {
-                    if let Err(error) = store.prune(now).await {
-                        warn!(reason = %error, "could not prune old metrics");
+                    {
+                        let _sync = self.store_sync.write().await;
+                        match store.prune(now).await {
+                            Ok(()) => self.state().invalidate_server_stats_cache(),
+                            Err(error) => warn!(reason = %error, "could not prune old metrics"),
+                        }
                     }
                     if (first || (now / HOUR_MS) % OPTIMIZE_HOURS == 0)
                         && let Err(error) = store.optimize().await
@@ -956,7 +1279,7 @@ impl Metrics {
                 }
             }
         }
-        self.sample();
+        let _ = self.sample(None);
         self.end_outages();
         self.write(minute * MINUTE_MS).await;
         if let Some(store) = self.store.get() {
@@ -1028,47 +1351,57 @@ impl Metrics {
         t
     }
 
-    fn sample(&self) {
+    fn sample(&self, idle_trim: Option<&mut IdleTrim>) -> Option<Instant> {
         let now = Instant::now();
         let at = now_ms();
         let providers = self.sources.client.stats();
         let totals = self.totals(&providers);
         let sessions = self.sources.vfs.sessions();
-        let ended = sessions.take_ended();
+        let ended = self.unread.take_ended(sessions, at);
         let open = sessions.open();
-        let last = self.state().slow;
         let resources = self
             .cgroup
             .as_ref()
             .map_err(String::clone)
-            .and_then(|cgroup| {
-                let (usec, r) = cgroup.read()?;
-                let status = Path::new("/proc/self/status");
-                Ok((usec, r, cgroup.read_slow(status, last, now)))
-            });
+            .and_then(Cgroup::read);
 
         let mut guard = self.state();
         let state = &mut *guard;
+        state
+            .alerts
+            .sample(&providers, now, &self.sources.notifications);
+        let slow = state.slow;
         let elapsed_ms = state.last_at.map_or(0, |then| {
             u64::try_from((now - then).as_millis()).unwrap_or(u64::MAX)
         });
         state.last_at = Some(now);
         let (resources, resources_unavailable) = match resources {
-            Ok((usec, mut r, slow)) => {
+            Ok((usec, mut r)) => {
                 r.cpu_cores = state.cpu.replace((now, usec)).and_then(|(then, prev)| {
                     let wall = (now - then).as_secs_f64();
                     let busy = u32::try_from(usec.saturating_sub(prev)).unwrap_or(u32::MAX);
                     (wall > 0.0).then(|| f64::from(busy) / 1e6 / wall)
                 });
                 r.set_segment_cache(&self.sources.cache.stats());
-                r.cgroup_swap_bytes = slow.cgroup_swap_bytes;
-                r.process_memory = slow.process;
-                state.slow = Some(slow);
+                if let Some(slow) = slow {
+                    r.cgroup_swap_bytes = slow.cgroup_swap_bytes;
+                    r.process_memory = slow.process;
+                }
                 if state.resources.len() == RESOURCE_SAMPLES {
                     state.resources.pop_front();
                 }
                 state.resources.push_back(ResourceSample::of(at, &r));
                 state.resources_unavailable = None;
+                if let Some((anon_bytes, limit_bytes)) =
+                    check_anon_pressure(&r, &mut state.last_anon_pressure_warn, now)
+                {
+                    warn!(
+                        anon_mb = anon_bytes / 1_000_000,
+                        limit_mb = limit_bytes / 1_000_000,
+                        reason = "container anonymous memory exceeded 85% of memory.max",
+                        "container memory pressure is high; lower read-ahead or memory cache settings or raise the container memory limit"
+                    );
+                }
                 (Some(r), None)
             }
             Err(reason) => {
@@ -1191,10 +1524,10 @@ impl Metrics {
             .iter()
             .map(|s| {
                 let now_served = s.served();
-                let bps = state
-                    .served
-                    .get(&s.id)
-                    .map_or(0, |&prev| rate(now_served.saturating_sub(prev)));
+                let previous = state.served.get(&s.id).copied();
+                let bps = previous.map_or(0, |prev| rate(now_served.saturating_sub(prev)));
+                self.unread
+                    .note_open(s.item, s.size, previous.unwrap_or(0), now_served, at);
                 served.insert(s.id, now_served);
                 let (stalls, stall) = s.stalls();
                 LiveRead {
@@ -1278,6 +1611,9 @@ impl Metrics {
             .iter()
             .map(|d| get(&format!("served.{}", d.label())))
             .sum();
+        // Only playback, import and cache traffic count as foreground work; routine
+        // background health checks must not starve idle memory trimming.
+        let interval_work = idle_trim.is_some() && deltas.keys().any(|k| is_foreground_work_key(k));
         state.last = totals;
         if state.minute.len() == SAMPLES_PER_MINUTE {
             state.minute.pop_front();
@@ -1288,7 +1624,7 @@ impl Metrics {
             .iter()
             .fold((0, 0, 0), |(r, f, b), m| (r + m.0, f + m.1, b + m.2));
         let budget = self.sources.vfs.budget();
-        let article_cap = u64::from(budget.capacity());
+        let article_cap = budget.capacity() as u64;
         let budget_waiters = budget.waiters();
         let fuse = self.sources.mount.borrow().as_ref().ok().map(|k| LiveFuse {
             read_ahead_kb: k.read_ahead_kb,
@@ -1304,6 +1640,10 @@ impl Metrics {
             budget_waiters,
             now,
         );
+        let (maintenance, maintenance_started) = self
+            .sources
+            .maintenance
+            .sample(&mut state.maintenance_generation);
         let view = LiveView {
             at,
             read_bps,
@@ -1311,8 +1651,10 @@ impl Metrics {
             requests_minute: minute.0,
             failures_minute: minute.1,
             read_minute: minute.2,
-            article_bytes: article_cap.saturating_sub(budget.available() as u64),
+            article_bytes: budget.held() as u64,
             article_cap,
+            decoding_article_bytes: infinidysk_nntp::decoding_article_bytes(),
+            vfs_meta_bytes: self.sources.vfs.meta_cache_stats().bytes,
             budget_waiters,
             fuse,
             reads,
@@ -1330,21 +1672,41 @@ impl Metrics {
                         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                 })
                 .collect(),
-            maintenance: self.sources.maintenance.get(),
+            maintenance,
             providers: live_providers,
             playback_warming_overlaps: self.sources.cache.playback_warming_overlaps(),
             permits_free: self.sources.client.free_permits(),
             resources,
             resources_unavailable,
+            process_memory: slow.filter(|s| s.process_readable).map(|s| s.process),
+            allocator_memory: slow.and_then(|s| s.allocator),
             writer_error: state.error.clone(),
         };
         drop(guard);
+        let trim_due = idle_trim.is_some_and(|idle| {
+            let busy = interval_work
+                || maintenance_started
+                || !view.reads.is_empty()
+                || !view.imports.is_empty()
+                || view.maintenance.is_some()
+                || view.article_bytes != 0
+                || view.budget_waiters != 0
+                // Routine health check decodes do not reset the quiet timer.
+                || infinidysk_nntp::decoding_foreground_article_bytes() != 0;
+            let overhead_high = slow
+                .and_then(slow_allocator_overhead)
+                .is_some_and(|bytes| bytes >= idle_trim::TRIM_OVERHEAD_THRESHOLD);
+            idle.sample(now, busy, overhead_high)
+        });
         self.live.send_replace(Arc::new(view));
+        trim_due.then_some(now)
     }
 
     /// Writes what is pending as the minute starting at `minute_ms`; on failure keeps it
     /// for the next try.
     async fn write(&self, minute_ms: i64) {
+        let _sync = self.store_sync.write().await;
+        let has_store = self.store.get().is_some();
         let (pending, mut events) = {
             let mut state = self.state();
             let now = now_ms();
@@ -1354,7 +1716,16 @@ impl Metrics {
                 .iter()
                 .map(|(key, o)| o.event(key, now))
                 .collect();
-            (std::mem::take(&mut state.pending), open)
+            let pending = std::mem::take(&mut state.pending);
+            if has_store && !pending.counters.is_empty() {
+                state.flushing = Some((minute_ms, pending.counters.clone()));
+            }
+            drop(state);
+            (pending, open)
+        };
+        let mut clear_flushing = ClearFlushing {
+            state: &self.state,
+            armed: true,
         };
         let Some(store) = self.store.get() else {
             return;
@@ -1372,8 +1743,11 @@ impl Metrics {
             .write(minute_ms, &counters, &pending.sessions, &events)
             .await;
         let mut state = self.state();
+        state.flushing = None;
+        clear_flushing.armed = false;
         match written {
             Ok(()) => {
+                state.invalidate_server_stats_cache();
                 if state.error.take().is_some() {
                     info!("metrics history is being saved again");
                 }
@@ -1548,6 +1922,16 @@ impl Metrics {
             breaker_events,
             writer_error: error,
         })
+    }
+
+    /// Aggregated per-provider usage for SAB `mode=server_stats`, including unsaved
+    /// in-memory counters. Returns only pending counters while the metrics store is unavailable.
+    pub(crate) async fn sab_server_stats(
+        &self,
+        now_ms: i64,
+        tz: &TimeZone,
+    ) -> Result<HashMap<String, ProviderServerStats>, infinidysk_db::Error> {
+        sab_server_stats_with(self.store.get(), &self.state, &self.store_sync, now_ms, tz).await
     }
 
     /// The newest finished reads of one item, unsaved ones included.
@@ -1758,12 +2142,29 @@ impl Metrics {
                 &mut out,
                 "download_permits_free",
                 "gauge",
-                "Global download permits not in use.",
+                "Download permits not in use on the active priority level.",
             );
             let _ = writeln!(out, "infinidysk_download_permits_free {free}");
         }
 
         let c = self.sources.cache.stats();
+        if let Some(disk) = &c.disk {
+            for (name, help, value) in [
+                (
+                    "cache_protected_bytes",
+                    "Disk cache bytes protected by pins.",
+                    disk.protected_bytes,
+                ),
+                (
+                    "cache_committed_bytes",
+                    "Protected and reserved disk cache bytes.",
+                    disk.committed_bytes,
+                ),
+            ] {
+                family(&mut out, name, "gauge", help);
+                let _ = writeln!(out, "infinidysk_{name} {value}");
+            }
+        }
         family(
             &mut out,
             "cache_hits_total",
@@ -1833,7 +2234,208 @@ impl Metrics {
                 "infinidysk_health_checks_total{{result=\"{result}\"}} {n}"
             );
         }
+
+        let live = self.live();
+        let budget = self.sources.vfs.budget();
+        let article_cap = budget.capacity() as u64;
+        let vfs_meta = self.sources.vfs.meta_cache_stats();
+        let (trim_count, trim_released_bytes) = {
+            let state = self.state();
+            (state.trim_count, state.trim_released_bytes)
+        };
+        write_memory_prometheus(
+            &mut out,
+            &MemoryPrometheus {
+                article_budget_bytes: budget.held() as u64,
+                article_budget_cap: article_cap,
+                decoding_articles_bytes: infinidysk_nntp::decoding_article_bytes(),
+                cache: &c,
+                vfs_meta,
+                process: live.process_memory,
+                resources: live.resources,
+                allocator: live.allocator_memory,
+                trims: infinidysk_allocator::SUPPORTED.then_some((trim_count, trim_released_bytes)),
+            },
+        );
         out
+    }
+}
+
+struct MemoryPrometheus<'a> {
+    article_budget_bytes: u64,
+    article_budget_cap: u64,
+    decoding_articles_bytes: u64,
+    cache: &'a CacheStats,
+    vfs_meta: infinidysk_vfs::MetaCacheStats,
+    process: Option<ProcessMemory>,
+    resources: Option<Resources>,
+    allocator: Option<AllocatorMemory>,
+    trims: Option<(u64, u64)>,
+}
+
+fn write_memory_prometheus(out: &mut String, m: &MemoryPrometheus<'_>) {
+    let &MemoryPrometheus {
+        article_budget_bytes,
+        article_budget_cap,
+        decoding_articles_bytes,
+        cache,
+        vfs_meta,
+        process,
+        resources,
+        allocator,
+        trims,
+    } = m;
+    for (name, help, value) in [
+        (
+            "memory_article_budget_bytes",
+            "Read-ahead budget bytes held by completed leases of open readers.",
+            article_budget_bytes,
+        ),
+        (
+            "memory_article_budget_capacity_bytes",
+            "Configured read-ahead budget across all open readers.",
+            article_budget_cap,
+        ),
+        (
+            "memory_decoding_articles_bytes",
+            "Backing heap bytes of in-flight yEnc decode buffers.",
+            decoding_articles_bytes,
+        ),
+        (
+            "memory_segment_cache_bytes",
+            "Logical bytes stored in the in-memory segment cache.",
+            cache.memory_bytes,
+        ),
+        (
+            "memory_segment_cache_capacity_bytes",
+            "Configured capacity of the in-memory segment cache.",
+            cache.memory_capacity,
+        ),
+        (
+            "memory_vfs_meta_bytes",
+            "Estimated bytes stored in the VFS decoded metadata cache.",
+            vfs_meta.bytes,
+        ),
+        (
+            "memory_vfs_meta_capacity_bytes",
+            "Configured capacity of the VFS decoded metadata cache.",
+            vfs_meta.capacity,
+        ),
+    ] {
+        family(out, name, "gauge", help);
+        let _ = writeln!(out, "infinidysk_{name} {value}");
+    }
+    if let Some(p) = process {
+        for (name, help, value) in [
+            (
+                "process_resident_memory_bytes",
+                "Process resident set size (VmRSS).",
+                p.rss_bytes,
+            ),
+            (
+                "process_anon_memory_bytes",
+                "Process anonymous resident memory (RssAnon).",
+                p.rss_anon_bytes,
+            ),
+            (
+                "process_file_memory_bytes",
+                "Process file-backed resident memory (RssFile).",
+                p.rss_file_bytes,
+            ),
+            (
+                "process_anon_huge_pages_bytes",
+                "Process anonymous memory backed by transparent huge pages (AnonHugePages).",
+                p.anon_huge_pages_bytes,
+            ),
+            (
+                "process_swap_bytes",
+                "Process swapped-out memory (VmSwap).",
+                p.swap_bytes,
+            ),
+            (
+                "process_threads",
+                "OS threads in the infinidysk process.",
+                p.threads.map(u64::from),
+            ),
+        ] {
+            if let Some(value) = value {
+                family(out, name, "gauge", help);
+                let _ = writeln!(out, "infinidysk_{name} {value}");
+            }
+        }
+    }
+    if let Some(r) = resources {
+        family(
+            out,
+            "cgroup_memory_bytes",
+            "gauge",
+            "Total cgroup memory in use (memory.current).",
+        );
+        let _ = writeln!(
+            out,
+            "infinidysk_cgroup_memory_bytes {}",
+            r.memory_process_bytes
+                .saturating_add(r.memory_kernel_cache_bytes)
+        );
+        if let Some(anon) = r.cgroup_anon_bytes {
+            family(
+                out,
+                "cgroup_anon_memory_bytes",
+                "gauge",
+                "Anonymous memory in the cgroup (memory.stat anon).",
+            );
+            let _ = writeln!(out, "infinidysk_cgroup_anon_memory_bytes {anon}");
+        }
+        if let Some(max) = r.cgroup_memory_max_bytes {
+            family(
+                out,
+                "cgroup_memory_limit_bytes",
+                "gauge",
+                "Configured cgroup memory limit (memory.max).",
+            );
+            let _ = writeln!(out, "infinidysk_cgroup_memory_limit_bytes {max}");
+        }
+    }
+    if let Some(a) = allocator {
+        for (name, help, value) in [
+            (
+                "allocator_in_use_bytes",
+                "Live heap bytes allocated by the program (glibc mallinfo2 uordblks + hblkhd).",
+                a.in_use_bytes,
+            ),
+            (
+                "allocator_arena_bytes",
+                "Bytes obtained from the OS for glibc arenas (mallinfo2 arena).",
+                a.arena_bytes,
+            ),
+            (
+                "allocator_mmapped_bytes",
+                "Bytes in active glibc direct mmap regions (mallinfo2 hblkhd).",
+                a.mmapped_bytes,
+            ),
+        ] {
+            family(out, name, "gauge", help);
+            let _ = writeln!(out, "infinidysk_{name} {value}");
+        }
+    }
+    if let Some((count, released)) = trims {
+        family(
+            out,
+            "allocator_trim_total",
+            "counter",
+            "Idle allocator trim calls completed.",
+        );
+        let _ = writeln!(out, "infinidysk_allocator_trim_total {count}");
+        family(
+            out,
+            "allocator_trim_released_bytes_total",
+            "counter",
+            "Cumulative process RSS drop observed across idle allocator trims.",
+        );
+        let _ = writeln!(
+            out,
+            "infinidysk_allocator_trim_released_bytes_total {released}"
+        );
     }
 }
 
@@ -1863,6 +2465,308 @@ fn merge(sums: &mut HashMap<String, u64>, key: &str, value: u64) {
     } else {
         slot.saturating_add(value)
     };
+}
+
+/// Clears `Sampled::flushing` if `Metrics::write` returns early or is dropped mid-flush.
+struct ClearFlushing<'a> {
+    state: &'a Mutex<Sampled>,
+    armed: bool,
+}
+
+impl Drop for ClearFlushing<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.flushing = None;
+        }
+    }
+}
+
+async fn sab_server_stats_with(
+    store: Option<&Store>,
+    state: &Mutex<Sampled>,
+    store_sync: &tokio::sync::RwLock<()>,
+    now_ms: i64,
+    tz: &TimeZone,
+) -> Result<HashMap<String, ProviderServerStats>, infinidysk_db::Error> {
+    let boundaries = calendar_boundaries(now_ms, tz);
+    let hour_bucket = now_ms.div_euclid(HOUR_MS);
+    let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // Fast path: cache hit or unopened store never waits on `store_sync`.
+    // When a flush is in flight, `cached` belongs to `write_epoch` (pre-commit), so
+    // `cached + flushing + pending` is exact.
+    let fast = {
+        let s = lock();
+        if store.is_none() {
+            Some((
+                HashMap::new(),
+                s.flushing.clone(),
+                s.pending_minute,
+                s.pending.counters.clone(),
+            ))
+        } else {
+            s.cached_server_stats(boundaries, hour_bucket).map(|by| {
+                (
+                    by,
+                    s.flushing.clone(),
+                    s.pending_minute,
+                    s.pending.counters.clone(),
+                )
+            })
+        }
+    };
+
+    let (mut by_provider, flushing, pending_minute, pending) = if let Some(hit) = fast {
+        hit
+    } else {
+        // Slow path: synchronize with `write()` / `prune()` so SQLite and `pending` form
+        // one consistent snapshot with no in-flight flush.
+        let _sync = store_sync.read().await;
+        let cached = {
+            let s = lock();
+            s.cached_server_stats(boundaries, hour_bucket).map(|by| {
+                (
+                    by,
+                    s.flushing.clone(),
+                    s.pending_minute,
+                    s.pending.counters.clone(),
+                )
+            })
+        };
+        if let Some(hit) = cached {
+            hit
+        } else if let Some(store) = store {
+            let epoch_before = lock().write_epoch;
+            let snapshot = store.provider_usage_snapshot(now_ms).await?;
+            let stored = aggregate_stored_stats(&snapshot, now_ms, boundaries, tz);
+            let mut s = lock();
+            s.store_server_stats_cache(epoch_before, boundaries, hour_bucket, stored.clone());
+            (
+                stored,
+                s.flushing.clone(),
+                s.pending_minute,
+                s.pending.counters.clone(),
+            )
+        } else {
+            let s = lock();
+            (
+                HashMap::new(),
+                s.flushing.clone(),
+                s.pending_minute,
+                s.pending.counters.clone(),
+            )
+        }
+    };
+
+    if let Some((flushing_minute, flushing_counters)) = flushing {
+        apply_pending_stats(
+            &mut by_provider,
+            flushing_minute,
+            &flushing_counters,
+            now_ms,
+            boundaries,
+            tz,
+        );
+    }
+    apply_pending_stats(
+        &mut by_provider,
+        pending_minute,
+        &pending,
+        now_ms,
+        boundaries,
+        tz,
+    );
+    Ok(by_provider)
+}
+
+/// Counter snapshots needed by SAB `mode=server_stats` (used by unit tests and aggregation).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ProviderCounters {
+    pub lifetime_bytes: Vec<(String, u64)>,
+    pub future_bytes: Vec<(String, u64)>,
+    pub hourly: Vec<(i64, String, u64)>,
+    pub pending_minute: i64,
+    pub pending: HashMap<String, u64>,
+}
+
+/// One provider byte or non-cancelled article counter parsed from a metrics key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderCounter {
+    Bytes,
+    Attempt { retrieved: bool },
+}
+
+fn parse_provider_counter(key: &str) -> Option<(&str, ProviderCounter)> {
+    let (provider, field) = provider_field(key)?;
+    let kind = match field {
+        Field::Bytes(_) => ProviderCounter::Bytes,
+        Field::Attempt(_, Outcome::Cancelled) => return None,
+        Field::Attempt(_, outcome) => ProviderCounter::Attempt {
+            retrieved: outcome == Outcome::Retrieved,
+        },
+        _ => return None,
+    };
+    Some((provider, kind))
+}
+
+fn local_start_ms(date: Date, tz: &TimeZone) -> i64 {
+    date.at(0, 0, 0, 0)
+        .to_zoned_datetime(tz.clone())
+        .map_or(0, |z| z.timestamp().as_millisecond())
+}
+
+fn local_day_label(ts_ms: i64, tz: &TimeZone) -> Option<String> {
+    let ts = Timestamp::from_millisecond(ts_ms).ok()?;
+    Some(ts.to_zoned_datetime(tz.clone()).date().to_string())
+}
+
+fn calendar_boundaries(now_ms: i64, tz: &TimeZone) -> CalendarBoundaries {
+    let now = Timestamp::from_millisecond(now_ms).unwrap_or(Timestamp::UNIX_EPOCH);
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    let monday_offset = i64::from(today.weekday().to_monday_zero_offset());
+    let week_date = today
+        .checked_sub(Span::new().days(monday_offset))
+        .unwrap_or(today);
+    let month_date = today.first_of_month();
+    CalendarBoundaries {
+        day: local_start_ms(today, tz),
+        week: local_start_ms(week_date, tz),
+        month: local_start_ms(month_date, tz),
+    }
+}
+
+fn add_timed_counter(
+    agg: &mut ProviderServerStats,
+    ts_ms: i64,
+    kind: ProviderCounter,
+    value: u64,
+    boundaries: CalendarBoundaries,
+    tz: &TimeZone,
+) {
+    let Some(day_label) = local_day_label(ts_ms, tz) else {
+        return;
+    };
+    match kind {
+        ProviderCounter::Bytes => {
+            if ts_ms >= boundaries.day {
+                agg.day = agg.day.saturating_add(value);
+            }
+            if ts_ms >= boundaries.week {
+                agg.week = agg.week.saturating_add(value);
+            }
+            if ts_ms >= boundaries.month {
+                agg.month = agg.month.saturating_add(value);
+            }
+            let daily = agg.daily.entry(day_label).or_default();
+            *daily = daily.saturating_add(value);
+        }
+        ProviderCounter::Attempt { retrieved } => {
+            let tried = agg.articles_tried.entry(day_label.clone()).or_default();
+            *tried = tried.saturating_add(value);
+            let success = agg.articles_success.entry(day_label).or_default();
+            if retrieved {
+                *success = success.saturating_add(value);
+            }
+        }
+    }
+}
+
+fn aggregate_stored_stats(
+    snapshot: &ProviderUsageSnapshot,
+    now_ms: i64,
+    boundaries: CalendarBoundaries,
+    tz: &TimeZone,
+) -> HashMap<String, ProviderServerStats> {
+    let mut by_key: HashMap<String, ProviderServerStats> = HashMap::new();
+    for (key, value) in &snapshot.lifetime_bytes {
+        if *value == 0 {
+            continue;
+        }
+        if let Some((provider, ProviderCounter::Bytes)) = parse_provider_counter(key) {
+            let agg = by_key.entry(provider.to_owned()).or_default();
+            agg.total = agg.total.saturating_add(*value);
+        }
+    }
+    for (key, value) in &snapshot.future_bytes {
+        if *value == 0 {
+            continue;
+        }
+        if let Some((provider, ProviderCounter::Bytes)) = parse_provider_counter(key)
+            && let Some(agg) = by_key.get_mut(provider)
+        {
+            agg.total = agg.total.saturating_sub(*value);
+        }
+    }
+    for (ts, key, value) in &snapshot.hourly {
+        if *value == 0 || *ts > now_ms {
+            continue;
+        }
+        if let Some((provider, kind)) = parse_provider_counter(key) {
+            let agg = by_key.entry(provider.to_owned()).or_default();
+            add_timed_counter(agg, *ts, kind, *value, boundaries, tz);
+        }
+    }
+    by_key
+}
+
+fn apply_pending_stats(
+    by_key: &mut HashMap<String, ProviderServerStats>,
+    pending_minute: i64,
+    pending: &HashMap<String, u64>,
+    now_ms: i64,
+    boundaries: CalendarBoundaries,
+    tz: &TimeZone,
+) {
+    let pending_ts = if pending_minute > 0 {
+        pending_minute
+    } else {
+        now_ms
+    };
+    // Align to the same UTC hour bucket `Store::write` persists in `counters` before
+    // applying the future cutoff, so a backward clock step within the same hour stays
+    // consistent across flush while genuinely future hour buckets stay excluded.
+    let pending_hour = pending_ts - pending_ts.rem_euclid(HOUR_MS);
+    if pending_hour > now_ms {
+        return;
+    }
+    for (key, value) in pending {
+        if *value == 0 {
+            continue;
+        }
+        if let Some((provider, kind)) = parse_provider_counter(key) {
+            let agg = by_key.entry(provider.to_owned()).or_default();
+            if kind == ProviderCounter::Bytes {
+                agg.total = agg.total.saturating_add(*value);
+            }
+            add_timed_counter(agg, pending_hour, kind, *value, boundaries, tz);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn aggregate_provider_stats(
+    counters: &ProviderCounters,
+    now_ms: i64,
+    tz: &TimeZone,
+) -> HashMap<String, ProviderServerStats> {
+    let boundaries = calendar_boundaries(now_ms, tz);
+    let snapshot = ProviderUsageSnapshot {
+        lifetime_bytes: counters.lifetime_bytes.clone(),
+        future_bytes: counters.future_bytes.clone(),
+        hourly: counters.hourly.clone(),
+    };
+    let mut by_key = aggregate_stored_stats(&snapshot, now_ms, boundaries, tz);
+    apply_pending_stats(
+        &mut by_key,
+        counters.pending_minute,
+        &counters.pending,
+        now_ms,
+        boundaries,
+        tz,
+    );
+    by_key
 }
 
 /// A provider counter, from keys like `p.<provider>.<workload>.<outcome>`.
@@ -2444,18 +3348,269 @@ pub async fn get_prometheus(State(admin): State<Arc<Admin>>) -> Response {
         .into_response()
 }
 
-/// infinidysk's cgroup v2 directory and the host's memory.
+/// Counter keys that count as foreground work for idle memory trimming.
+///
+/// Playback, imports and cache traffic reset the idle timer; routine background health
+/// checks (`p.<key>.health.bytes`) do not starve trimming.
+fn is_foreground_work_key(key: &str) -> bool {
+    key.starts_with("served.")
+        || (key.starts_with("p.")
+            && (key.ends_with(".stream.bytes") || key.ends_with(".queue.bytes")))
+        || matches!(
+            key,
+            "cache.memory_hits" | "cache.disk_hits" | "cache.joined"
+        )
+}
+
+/// Resident anonymous memory plus swap above glibc's live `in_use_bytes`.
+fn allocator_overhead_bytes(process: ProcessMemory, allocator: AllocatorMemory) -> Option<u64> {
+    let anon = process.rss_anon_bytes?;
+    let swap = process.swap_bytes.unwrap_or(0);
+    Some(
+        anon.saturating_add(swap)
+            .saturating_sub(allocator.in_use_bytes),
+    )
+}
+
+fn slow_allocator_overhead(slow: SlowRead) -> Option<u64> {
+    if !slow.process_readable {
+        return None;
+    }
+    allocator_overhead_bytes(slow.process, slow.allocator?)
+}
+
+/// Result of checking performance settings against the container or host memory limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBudgetWarning {
+    pub estimated_bytes: u64,
+    pub limit_bytes: u64,
+    pub container_limited: bool,
+    pub recommended_preset: Option<crate::config::Preset>,
+}
+
+/// Container or host memory limit in bytes, and whether a cgroup `memory.max` below host
+/// memory enforces it. Without cgroup v2 (for example on cgroup v1) the host memory from
+/// `/proc/meminfo` is the limit. Returns `None` when host memory is unreadable (outside
+/// Linux).
+#[must_use]
+pub fn cgroup_memory_limit() -> Option<(u64, bool)> {
+    let host_memory = host_memory_bytes()?;
+    let max = Cgroup::find()
+        .ok()
+        .and_then(|cgroup| effective_memory_max(&cgroup.dir, &cgroup.root));
+    Some(memory_limit(host_memory, max))
+}
+
+/// The tighter of host memory and a cgroup `memory.max`, and whether the cgroup limit is
+/// the tighter one.
+fn memory_limit(host_memory: u64, max: Option<u64>) -> (u64, bool) {
+    let limit_bytes = max.map_or(host_memory, |m| m.min(host_memory));
+    let container_limited = max.is_some_and(|m| m < host_memory);
+    (limit_bytes, container_limited)
+}
+
+/// `MemTotal` from `/proc/meminfo` in bytes.
+fn host_memory_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(|meminfo| kb_field(meminfo, "MemTotal"))
+}
+
+fn estimated_working_set_bytes(
+    tuning: &crate::config::Tuning,
+    preset: crate::config::Preset,
+) -> u64 {
+    const MB: u64 = 1_000_000;
+    let read_ahead = u64::from(tuning.read_ahead_memory_mb).saturating_mul(MB);
+    let mem_cache = if tuning.memory_cache_enabled {
+        u64::from(tuning.memory_cache_mb).saturating_mul(MB)
+    } else {
+        0
+    };
+    read_ahead
+        .saturating_add(mem_cache)
+        .saturating_add(preset.meta_cache_bytes())
+        .saturating_add(MEMORY_BASELINE_BYTES)
+}
+
+/// Checks whether configured read-ahead, memory cache and metadata cache working set exceed
+/// 85% of `limit_bytes`, recommending the highest-performance preset that fits.
+#[must_use]
+pub fn check_memory_budget(
+    tuning: &crate::config::Tuning,
+    preset: crate::config::Preset,
+    limit_bytes: u64,
+    container_limited: bool,
+) -> Option<MemoryBudgetWarning> {
+    if limit_bytes == 0 {
+        return None;
+    }
+    let safe_bytes = (limit_bytes / 100).saturating_mul(MEMORY_WARN_PERCENT);
+    let estimated_bytes = estimated_working_set_bytes(tuning, preset);
+    if estimated_bytes <= safe_bytes {
+        return None;
+    }
+    let recommended_preset = [
+        crate::config::Preset::MaxPlayback,
+        crate::config::Preset::Balanced,
+        crate::config::Preset::LowResources,
+    ]
+    .into_iter()
+    .find(|&candidate| estimated_working_set_bytes(&candidate.tuning(), candidate) <= safe_bytes);
+    Some(MemoryBudgetWarning {
+        estimated_bytes,
+        limit_bytes,
+        container_limited,
+        recommended_preset,
+    })
+}
+
+/// Logs one warning when performance settings exceed 85% of the detected memory limit.
+pub fn warn_memory_budget(tuning: &crate::config::Tuning, preset: crate::config::Preset) {
+    let Some((limit_bytes, container_limited)) = cgroup_memory_limit() else {
+        return;
+    };
+    let Some(warning) = check_memory_budget(tuning, preset, limit_bytes, container_limited) else {
+        return;
+    };
+    let reason = if warning.container_limited {
+        "configured memory settings exceed 85% of the container memory limit"
+    } else {
+        "configured memory settings exceed 85% of host memory"
+    };
+    warn!(
+        estimated_mb = warning.estimated_bytes / 1_000_000,
+        limit_mb = warning.limit_bytes / 1_000_000,
+        recommended_preset = warning.recommended_preset.map(crate::config::Preset::label),
+        reason,
+        "configured memory settings may cause out-of-memory kills; lower read-ahead or memory cache settings or raise the memory limit"
+    );
+}
+
+/// Checks whether container anonymous memory exceeds 85% of `memory.max`, rate-limited to
+/// one warning per [`MEMORY_PRESSURE_WARN_EVERY`].
+fn check_anon_pressure(
+    resources: &Resources,
+    last_warn: &mut Option<Instant>,
+    now: Instant,
+) -> Option<(u64, u64)> {
+    if !resources.memory_limited {
+        return None;
+    }
+    let (anon, limit_bytes) = resources.cgroup_limit_pressure?;
+    if limit_bytes == 0 {
+        return None;
+    }
+    let threshold = (limit_bytes / 100).saturating_mul(MEMORY_WARN_PERCENT);
+    if anon <= threshold {
+        return None;
+    }
+    if last_warn
+        .is_some_and(|prev| now.saturating_duration_since(prev) < MEMORY_PRESSURE_WARN_EVERY)
+    {
+        return None;
+    }
+    *last_warn = Some(now);
+    Some((anon, limit_bytes))
+}
+
+/// Walks `dir` and its visible ancestors up to `root`, returning the tightest finite
+/// `memory.max` in bytes.
+fn effective_memory_max(dir: &Path, root: &Path) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for ancestor in dir.ancestors() {
+        if !ancestor.starts_with(root) {
+            break;
+        }
+        if let Some(max) = fs::read_to_string(ancestor.join("memory.max"))
+            .ok()
+            .as_deref()
+            .and_then(limit)
+        {
+            best = Some(best.map_or(max, |cur| cur.min(max)));
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    best
+}
+
+/// Walks `dir` and its visible ancestors up to `root`, returning the tightest finite
+/// `memory.max` and the highest-pressure `(anon, limit)` pair among all visible cgroups
+/// enforcing a finite `memory.max` below `host_memory`.
+fn read_cgroup_limits(
+    dir: &Path,
+    root: &Path,
+    leaf_max: Option<u64>,
+    leaf_anon: Option<u64>,
+    host_memory: u64,
+) -> (Option<u64>, Option<(u64, u64)>) {
+    let mut tightest = leaf_max;
+    let mut worst: Option<(u64, u64)> = None;
+    let mut consider = |limit_bytes: u64, anon: Option<u64>| {
+        if limit_bytes == 0 || limit_bytes >= host_memory {
+            return;
+        }
+        let Some(anon) = anon else {
+            return;
+        };
+        let replace = worst.is_none_or(|(best_anon, best_limit)| {
+            u128::from(anon) * u128::from(best_limit)
+                > u128::from(best_anon) * u128::from(limit_bytes)
+        });
+        if replace {
+            worst = Some((anon, limit_bytes));
+        }
+    };
+    if let Some(max) = leaf_max {
+        consider(max, leaf_anon);
+    }
+    if dir == root {
+        return (tightest, worst);
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        if !ancestor.starts_with(root) {
+            break;
+        }
+        if let Some(max) = fs::read_to_string(ancestor.join("memory.max"))
+            .ok()
+            .as_deref()
+            .and_then(limit)
+        {
+            tightest = Some(tightest.map_or(max, |cur| cur.min(max)));
+            if max > 0 && max < host_memory {
+                let anon = fs::read_to_string(ancestor.join("memory.stat"))
+                    .ok()
+                    .as_deref()
+                    .and_then(|s| stat_field(s, "anon"))
+                    .or(leaf_anon);
+                consider(max, anon);
+            }
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    (tightest, worst)
+}
+
+/// infinidysk's cgroup v2 directory, the visible cgroup mount root, and the host's memory.
 struct Cgroup {
+    root: PathBuf,
     dir: PathBuf,
     host_memory: u64,
 }
 
-/// Swap and this process's memory, read once a minute rather than every sample.
+/// Swap, this process's memory and allocator stats, read once a minute on a blocking thread.
 #[derive(Clone, Copy)]
 struct SlowRead {
     at: Instant,
     cgroup_swap_bytes: Option<u64>,
     process: ProcessMemory,
+    process_readable: bool,
+    allocator: Option<AllocatorMemory>,
 }
 
 impl Cgroup {
@@ -2473,12 +3628,12 @@ impl Cgroup {
             .into_iter()
             .find(|d| d.join("memory.current").is_file())
             .ok_or("The cgroup memory controller is not available to this process.")?;
-        let host_memory = fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(|meminfo| kb_field(meminfo, "MemTotal"))
-            .ok_or("/proc/meminfo has no MemTotal.")?;
-        Ok(Self { dir, host_memory })
+        let host_memory = host_memory_bytes().ok_or("/proc/meminfo has no MemTotal.")?;
+        Ok(Self {
+            root: root.to_owned(),
+            dir,
+            host_memory,
+        })
     }
 
     /// CPU time used so far in microseconds, and resources without `cpu_cores`, the segment
@@ -2494,7 +3649,10 @@ impl Cgroup {
             limit(&read("memory.current")?).ok_or("cgroup memory.current is not a number.")?;
         let stat = read("memory.stat")?;
         let cache = kernel_cache(&stat).min(current);
-        let max = limit(&read("memory.max")?);
+        let leaf_max = limit(&read("memory.max")?);
+        let leaf_anon = stat_field(&stat, "anon");
+        let (effective_max, cgroup_limit_pressure) =
+            read_cgroup_limits(&self.dir, &self.root, leaf_max, leaf_anon, self.host_memory);
         // cpu.max is missing when the cpu controller is not delegated.
         let quota = read("cpu.max").ok().as_deref().and_then(cpu_quota);
         let parallel = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -2504,6 +3662,7 @@ impl Cgroup {
             Some(q) if parallel >= q.floor().max(1.0) => q,
             _ => parallel,
         };
+        let (memory_limit_bytes, memory_limited) = memory_limit(self.host_memory, effective_max);
         Ok((
             usec,
             Resources {
@@ -2513,11 +3672,13 @@ impl Cgroup {
                 memory_segment_cache_bytes: 0,
                 memory_segment_cache_limit_bytes: 0,
                 memory_kernel_cache_bytes: cache,
-                memory_limit_bytes: max.map_or(self.host_memory, |m| m.min(self.host_memory)),
-                memory_limited: max.is_some_and(|m| m < self.host_memory),
+                memory_limit_bytes,
+                memory_limited,
+                cgroup_memory_max_bytes: leaf_max,
+                cgroup_limit_pressure,
                 segment_cache_logical_bytes: 0,
                 segment_cache_capacity_bytes: 0,
-                cgroup_anon_bytes: stat_field(&stat, "anon"),
+                cgroup_anon_bytes: leaf_anon,
                 cgroup_file_bytes: stat_field(&stat, "file"),
                 cgroup_kernel_bytes: stat_field(&stat, "kernel"),
                 cgroup_sock_bytes: stat_field(&stat, "sock"),
@@ -2534,26 +3695,121 @@ impl Cgroup {
             },
         ))
     }
+}
 
-    /// `last` while it is younger than [`SLOW_READ_EVERY`], else swap and `status`
-    /// (`/proc/self/status`) read again; a missing or unreadable file leaves its values none.
-    fn read_slow(&self, status: &Path, last: Option<SlowRead>, now: Instant) -> SlowRead {
-        if let Some(last) = last
-            && now - last.at < SLOW_READ_EVERY
-        {
-            return last;
-        }
-        let cgroup_swap_bytes = fs::read_to_string(self.dir.join("memory.swap.current"))
+/// Reads swap (when a cgroup swap path is provided), `/proc/self/status`,
+/// `/proc/self/smaps_rollup` and optionally glibc `mallinfo2`.
+fn read_slow(
+    swap_path: Option<&Path>,
+    status_path: &Path,
+    smaps_rollup_path: &Path,
+    now: Instant,
+    read_allocator: bool,
+) -> SlowRead {
+    let cgroup_swap_bytes = swap_path
+        .and_then(|path| fs::read_to_string(path).ok())
+        .as_deref()
+        .and_then(limit);
+    let status = fs::read_to_string(status_path).ok();
+    let smaps_rollup = fs::read_to_string(smaps_rollup_path).ok();
+    let at = now_ms();
+    let process_readable = status.is_some();
+    let process = process_memory(
+        status.as_deref().unwrap_or_default(),
+        smaps_rollup.as_deref(),
+        at,
+        crate::logs::started_ms(),
+    );
+    let allocator = if read_allocator {
+        let start = Instant::now();
+        infinidysk_allocator::stats().map(|s| AllocatorMemory {
+            at: now_ms(),
+            in_use_bytes: s.in_use_bytes,
+            arena_bytes: s.arena_bytes,
+            mmapped_bytes: s.mmapped_bytes,
+            mmapped_blocks: s.mmapped_blocks,
+            free_bytes: s.free_bytes,
+            sample_ms: ms(start.elapsed()),
+        })
+    } else {
+        None
+    };
+    SlowRead {
+        at: now,
+        cgroup_swap_bytes,
+        process,
+        process_readable,
+        allocator,
+    }
+}
+
+/// Paths read during a once-a-minute slow memory sample.
+struct SlowPaths {
+    swap: Option<PathBuf>,
+    status: PathBuf,
+    smaps_rollup: PathBuf,
+}
+
+/// Refreshes `state.slow` on a blocking thread at most once every [`SLOW_READ_EVERY`].
+async fn refresh_slow_slot(
+    state: &Mutex<Sampled>,
+    paths: SlowPaths,
+    now: Instant,
+    read_allocator: bool,
+) {
+    let last = state.lock().unwrap_or_else(PoisonError::into_inner).slow;
+    if last.is_some_and(|prev| now.saturating_duration_since(prev.at) < SLOW_READ_EVERY) {
+        return;
+    }
+    if let Ok(slow) = tokio::task::spawn_blocking(move || {
+        read_slow(
+            paths.swap.as_deref(),
+            &paths.status,
+            &paths.smaps_rollup,
+            now,
+            read_allocator,
+        )
+    })
+    .await
+    {
+        state.lock().unwrap_or_else(PoisonError::into_inner).slow = Some(slow);
+    }
+}
+
+/// Signed delta `(rss_anon_bytes + swap_bytes) - allocator.in_use_bytes`, or `None` when
+/// either `rss_anon_bytes` or `swap_bytes` was not reported.
+fn anon_minus_in_use_bytes(process: ProcessMemory, allocator: AllocatorMemory) -> Option<i64> {
+    let anon_plus_swap = i128::from(process.rss_anon_bytes?) + i128::from(process.swap_bytes?);
+    i64::try_from(anon_plus_swap - i128::from(allocator.in_use_bytes)).ok()
+}
+
+fn read_transparent_hugepage(dir: &Path) -> Option<TransparentHugepage> {
+    let read = |name: &str| {
+        fs::read_to_string(dir.join(name))
             .ok()
-            .as_deref()
-            .and_then(limit);
-        let status = fs::read_to_string(status).unwrap_or_default();
-        SlowRead {
-            at: now,
-            cgroup_swap_bytes,
-            process: process_memory(&status, now_ms(), crate::logs::started_ms()),
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let thp = TransparentHugepage {
+        enabled: read("enabled"),
+        defrag: read("defrag"),
+    };
+    (thp.enabled.is_some() || thp.defrag.is_some()).then_some(thp)
+}
+
+fn read_thread_counts(task_dir: &Path) -> Option<BTreeMap<String, usize>> {
+    let entries = fs::read_dir(task_dir).ok()?;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let Ok(comm) = fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        let name = comm.trim();
+        if !name.is_empty() {
+            *counts.entry(name.to_owned()).or_default() += 1;
         }
     }
+    (!counts.is_empty()).then_some(counts)
 }
 
 /// The v2 entry of `/proc/self/cgroup`.
@@ -2601,15 +3857,21 @@ fn kb_field(text: &str, key: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// This process's memory from `/proc/self/status`, read at `at` by a process that started at
-/// `started`, both Unix milliseconds.
-fn process_memory(status: &str, at: i64, started: i64) -> ProcessMemory {
+/// This process's memory from `/proc/self/status` and `/proc/self/smaps_rollup`, read at
+/// `at` by a process that started at `started`, both Unix milliseconds.
+fn process_memory(
+    status: &str,
+    smaps_rollup: Option<&str>,
+    at: i64,
+    started: i64,
+) -> ProcessMemory {
     ProcessMemory {
         at,
         uptime_ms: (at - started).max(0).cast_unsigned(),
         rss_bytes: kb_field(status, "VmRSS"),
         rss_anon_bytes: kb_field(status, "RssAnon"),
         rss_file_bytes: kb_field(status, "RssFile"),
+        anon_huge_pages_bytes: smaps_rollup.and_then(|s| kb_field(s, "AnonHugePages")),
         rss_peak_bytes: kb_field(status, "VmHWM"),
         swap_bytes: kb_field(status, "VmSwap"),
         threads: status
@@ -2735,8 +3997,9 @@ mod tests {
         // Any order, unknown lines ignored, a missing line is none; kB is 1024 bytes.
         let status = "Name:\tinfinidysk\nVmHWM:\t    3000 kB\nVmRSS:\t    2000 kB\n\
             RssAnon:\t    1500 kB\nRssFile:\t     500 kB\nRssShmem:\t       0 kB\nThreads:\t42\n";
+        let rollup = "Rss:\t\t    2000 kB\nAnonHugePages:\t     512 kB\n";
         assert_eq!(
-            serde_json::to_value(process_memory(status, 61_000, 1_000))
+            serde_json::to_value(process_memory(status, Some(rollup), 61_000, 1_000))
                 .expect("process memory serializes"),
             serde_json::json!({
                 "at": 61_000,
@@ -2744,6 +4007,7 @@ mod tests {
                 "rss_bytes": 2000 * 1024,
                 "rss_anon_bytes": 1500 * 1024,
                 "rss_file_bytes": 500 * 1024,
+                "anon_huge_pages_bytes": 512 * 1024,
                 "rss_peak_bytes": 3000 * 1024,
                 "swap_bytes": null,
                 "threads": 42,
@@ -2772,6 +4036,7 @@ mod tests {
              slab_reclaimable 512\nslab_unreclaimable 64\nsock 16\n",
         );
         let cgroup = Cgroup {
+            root: dir.clone(),
             dir: dir.clone(),
             host_memory: 1 << 40,
         };
@@ -2923,48 +4188,261 @@ mod tests {
         fs::remove_dir_all(&dir).expect("temp dir is removable");
     }
 
-    #[test]
-    fn swap_and_process_memory_are_read_once_a_minute() {
+    #[tokio::test]
+    async fn swap_and_process_memory_are_read_once_a_minute() {
         let dir = std::env::temp_dir().join(format!("infinidysk-cgroup-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir is writable");
-        let cgroup = Cgroup {
-            dir: dir.clone(),
-            host_memory: 1 << 40,
-        };
         let start = Instant::now();
         let swap = dir.join("memory.swap.current");
         let status = dir.join("status");
+        let rollup = dir.join("smaps_rollup");
+        let state = Mutex::new(Sampled::default());
+        let paths = || SlowPaths {
+            swap: Some(swap.clone()),
+            status: status.clone(),
+            smaps_rollup: rollup.clone(),
+        };
 
         // Missing files are unavailable, not 0.
-        let first = cgroup.read_slow(&status, None, start);
+        refresh_slow_slot(&state, paths(), start, false).await;
+        let first = state.lock().unwrap().slow.expect("first slow sample");
         assert_eq!(
-            (first.cgroup_swap_bytes, first.process.rss_bytes),
-            (None, None)
+            (
+                first.cgroup_swap_bytes,
+                first.process.rss_bytes,
+                first.process_readable
+            ),
+            (None, None, false)
         );
         fs::write(&swap, "4096\n").expect("temp dir is writable");
         fs::write(&status, "VmRSS:\t       2 kB\n").expect("temp dir is writable");
-        let kept = cgroup.read_slow(&status, Some(first), start + SAMPLE_EVERY);
+        fs::write(&rollup, "AnonHugePages:\t    2048 kB\n").expect("temp dir is writable");
+        refresh_slow_slot(&state, paths(), start + SAMPLE_EVERY, false).await;
+        let kept = state.lock().unwrap().slow.expect("kept slow sample");
         assert_eq!(
             (kept.at, kept.cgroup_swap_bytes, kept.process.rss_bytes),
             (start, None, None),
             "a sample 2 s later reuses the last read"
         );
-        let next = cgroup.read_slow(&status, Some(kept), start + SLOW_READ_EVERY);
+        refresh_slow_slot(&state, paths(), start + SLOW_READ_EVERY, false).await;
+        let next = state.lock().unwrap().slow.expect("refreshed slow sample");
         assert_eq!(
-            (next.at, next.cgroup_swap_bytes, next.process.rss_bytes),
-            (start + SLOW_READ_EVERY, Some(4096), Some(2048))
+            (
+                next.at,
+                next.cgroup_swap_bytes,
+                next.process.rss_bytes,
+                next.process.anon_huge_pages_bytes,
+                next.process_readable,
+            ),
+            (
+                start + SLOW_READ_EVERY,
+                Some(4096),
+                Some(2048),
+                Some(2048 * 1024),
+                true,
+            )
+        );
+        // Process memory still works when cgroup is unavailable (swap = None).
+        let no_cgroup = read_slow(None, &status, &rollup, start + SLOW_READ_EVERY, false);
+        assert_eq!(
+            (
+                no_cgroup.cgroup_swap_bytes,
+                no_cgroup.process.rss_bytes,
+                no_cgroup.process_readable
+            ),
+            (None, Some(2048), true)
         );
         // Missing or unreadable after a good read: the old values are not kept.
         fs::remove_file(&swap).expect("temp file is removable");
         fs::remove_file(&status).expect("temp file is removable");
         fs::create_dir(&status).expect("temp dir is writable");
-        let failed = cgroup.read_slow(&status, Some(next), start + 2 * SLOW_READ_EVERY);
+        refresh_slow_slot(&state, paths(), start + 2 * SLOW_READ_EVERY, false).await;
+        let failed = state.lock().unwrap().slow.expect("failed slow sample");
         assert_eq!(
-            (failed.cgroup_swap_bytes, failed.process.rss_bytes),
-            (None, None)
+            (
+                failed.cgroup_swap_bytes,
+                failed.process.rss_bytes,
+                failed.process_readable
+            ),
+            (None, None, false)
         );
 
         fs::remove_dir_all(&dir).expect("temp dir is removable");
+    }
+
+    #[test]
+    fn anon_minus_in_use_preserves_negative_deltas_for_untouched_allocations() {
+        let make = |anon: Option<u64>, swap: Option<u64>, in_use: u64| {
+            anon_minus_in_use_bytes(
+                ProcessMemory {
+                    rss_anon_bytes: anon,
+                    swap_bytes: swap,
+                    ..ProcessMemory::default()
+                },
+                AllocatorMemory {
+                    in_use_bytes: in_use,
+                    ..AllocatorMemory::default()
+                },
+            )
+        };
+        assert_eq!(make(Some(100_000), Some(10_000), 60_000), Some(50_000));
+        assert_eq!(make(Some(60_000), Some(0), 60_000), Some(0));
+        // Reserved but untouched decode buffer capacity makes in_use exceed RssAnon.
+        assert_eq!(make(Some(20_000), Some(0), 35_000), Some(-15_000));
+        // Partial readings without RssAnon or VmSwap return None instead of assuming zero.
+        assert_eq!(make(Some(20_000), None, 35_000), None);
+        assert_eq!(make(None, Some(10_000), 10_000), None);
+    }
+
+    #[test]
+    fn prometheus_exports_finite_cgroup_memory_max_even_at_or_above_host_ram() {
+        let dir = std::env::temp_dir().join(format!("infinidysk-cgmax-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir is writable");
+        fs::write(dir.join("cpu.stat"), "usage_usec 10\n").expect("writable");
+        fs::write(dir.join("memory.current"), "1000\n").expect("writable");
+        fs::write(dir.join("memory.stat"), "anon 600\nfile 400\n").expect("writable");
+
+        let host_memory = 4_000_000_000_u64;
+        let cgroup = Cgroup {
+            root: dir.clone(),
+            dir: dir.clone(),
+            host_memory,
+        };
+        let render = |resources: Resources| {
+            let mut out = String::new();
+            let cache = CacheStats::default();
+            write_memory_prometheus(
+                &mut out,
+                &MemoryPrometheus {
+                    article_budget_bytes: 0,
+                    article_budget_cap: 0,
+                    decoding_articles_bytes: 0,
+                    cache: &cache,
+                    vfs_meta: infinidysk_vfs::MetaCacheStats::default(),
+                    process: None,
+                    resources: Some(resources),
+                    allocator: None,
+                    trims: None,
+                },
+            );
+            out
+        };
+
+        // Finite memory.max below host RAM: dashboard limited, Prometheus exports raw max.
+        fs::write(dir.join("memory.max"), "2000000000\n").expect("writable");
+        let (_, half) = cgroup.read().expect("read cgroup");
+        assert!(half.memory_limited);
+        assert_eq!(half.memory_limit_bytes, 2_000_000_000);
+        assert!(render(half).contains("infinidysk_cgroup_memory_limit_bytes 2000000000"));
+
+        // Finite memory.max equal to host RAM: dashboard stays unlimited, Prometheus still exports it.
+        fs::write(dir.join("memory.max"), format!("{host_memory}\n")).expect("writable");
+        let (_, equal) = cgroup.read().expect("read cgroup");
+        assert!(!equal.memory_limited);
+        assert_eq!(equal.memory_limit_bytes, host_memory);
+        assert!(render(equal).contains("infinidysk_cgroup_memory_limit_bytes 4000000000"));
+
+        // Finite memory.max above host RAM: dashboard caps to host RAM, Prometheus exports raw max.
+        fs::write(dir.join("memory.max"), "5000000000\n").expect("writable");
+        let (_, above) = cgroup.read().expect("read cgroup");
+        assert!(!above.memory_limited);
+        assert_eq!(above.memory_limit_bytes, host_memory);
+        assert!(render(above).contains("infinidysk_cgroup_memory_limit_bytes 5000000000"));
+
+        // Unset ("max"): omitted from Prometheus.
+        fs::write(dir.join("memory.max"), "max\n").expect("writable");
+        let (_, unset) = cgroup.read().expect("read cgroup");
+        assert!(!unset.memory_limited);
+        assert!(!render(unset).contains("infinidysk_cgroup_memory_limit_bytes"));
+
+        fs::remove_dir_all(&dir).expect("temp dir is removable");
+    }
+
+    #[test]
+    fn memory_prometheus_and_proc_helpers_report_process_allocator_and_thp() {
+        let dir = std::env::temp_dir().join(format!("infinidysk-memdiag-{}", Uuid::new_v4()));
+        let task = dir.join("task");
+        let thp = dir.join("thp");
+        fs::create_dir_all(task.join("100")).expect("temp dir is writable");
+        fs::create_dir_all(task.join("101")).expect("temp dir is writable");
+        fs::create_dir_all(task.join("102")).expect("temp dir is writable");
+        fs::create_dir_all(&thp).expect("temp dir is writable");
+        fs::write(task.join("100/comm"), "tokio-rt-worker\n").expect("writable");
+        fs::write(task.join("101/comm"), "tokio-rt-worker\n").expect("writable");
+        fs::write(task.join("102/comm"), "sqlx-sqlite\n").expect("writable");
+        fs::write(thp.join("enabled"), "[always] madvise never\n").expect("writable");
+        fs::write(thp.join("defrag"), "always defer [madvise] never\n").expect("writable");
+
+        assert_eq!(
+            read_thread_counts(&task),
+            Some(BTreeMap::from([
+                ("sqlx-sqlite".to_owned(), 1),
+                ("tokio-rt-worker".to_owned(), 2),
+            ]))
+        );
+        assert_eq!(
+            read_transparent_hugepage(&thp),
+            Some(TransparentHugepage {
+                enabled: Some("[always] madvise never".to_owned()),
+                defrag: Some("always defer [madvise] never".to_owned()),
+            })
+        );
+        fs::remove_dir_all(&dir).expect("temp dir is removable");
+
+        let mut out = String::new();
+        let cache = CacheStats {
+            memory_bytes: 20_000,
+            memory_capacity: 500_000,
+            ..CacheStats::default()
+        };
+        write_memory_prometheus(
+            &mut out,
+            &MemoryPrometheus {
+                article_budget_bytes: 10_000,
+                article_budget_cap: 600_000,
+                decoding_articles_bytes: 1_500,
+                cache: &cache,
+                vfs_meta: infinidysk_vfs::MetaCacheStats {
+                    bytes: 4_000,
+                    capacity: 64_000_000,
+                    items: 3,
+                },
+                process: Some(ProcessMemory {
+                    rss_bytes: Some(100_000),
+                    rss_anon_bytes: Some(80_000),
+                    rss_file_bytes: Some(20_000),
+                    anon_huge_pages_bytes: Some(4096),
+                    swap_bytes: Some(0),
+                    threads: Some(12),
+                    ..ProcessMemory::default()
+                }),
+                resources: None,
+                allocator: Some(AllocatorMemory {
+                    in_use_bytes: 50_000,
+                    arena_bytes: 70_000,
+                    mmapped_bytes: 10_000,
+                    ..AllocatorMemory::default()
+                }),
+                trims: Some((2, 30_000)),
+            },
+        );
+        for expected in [
+            "infinidysk_memory_article_budget_bytes 10000",
+            "infinidysk_memory_decoding_articles_bytes 1500",
+            "infinidysk_memory_segment_cache_bytes 20000",
+            "infinidysk_memory_vfs_meta_bytes 4000",
+            "infinidysk_process_resident_memory_bytes 100000",
+            "infinidysk_process_anon_memory_bytes 80000",
+            "infinidysk_process_anon_huge_pages_bytes 4096",
+            "infinidysk_process_threads 12",
+            "infinidysk_allocator_in_use_bytes 50000",
+            "infinidysk_allocator_arena_bytes 70000",
+            "infinidysk_allocator_mmapped_bytes 10000",
+            "infinidysk_allocator_trim_total 2",
+            "infinidysk_allocator_trim_released_bytes_total 30000",
+        ] {
+            assert!(out.contains(expected), "missing `{expected}` in:\n{out}");
+        }
     }
 
     #[test]
@@ -3072,5 +4550,578 @@ mod tests {
                 ("warm", 11, 2, 0)
             ]
         );
+    }
+
+    #[test]
+    fn foreground_work_keys_exclude_background_health_traffic() {
+        for key in [
+            "served.fuse",
+            "served.webdav",
+            "served.strm",
+            "p.news.stream.bytes",
+            "p.my.provider.queue.bytes",
+            "cache.memory_hits",
+            "cache.disk_hits",
+            "cache.joined",
+        ] {
+            assert!(is_foreground_work_key(key), "expected foreground: {key}");
+        }
+        for key in [
+            "p.news.health.bytes",
+            "p.my.provider.health.bytes",
+            "p.news.health.retrieved",
+            "p.news.trips",
+            "health.healthy",
+            "cache.misses",
+        ] {
+            assert!(!is_foreground_work_key(key), "expected background: {key}");
+        }
+    }
+
+    #[test]
+    fn slow_allocator_overhead_adds_swap_and_subtracts_live_heap() {
+        let now = Instant::now();
+        let make =
+            |readable: bool, anon: Option<u64>, swap: Option<u64>, in_use: Option<u64>| SlowRead {
+                at: now,
+                cgroup_swap_bytes: None,
+                process: ProcessMemory {
+                    rss_anon_bytes: anon,
+                    swap_bytes: swap,
+                    ..ProcessMemory::default()
+                },
+                process_readable: readable,
+                allocator: in_use.map(|in_use_bytes| AllocatorMemory {
+                    at: 1,
+                    in_use_bytes,
+                    arena_bytes: in_use_bytes,
+                    mmapped_bytes: 0,
+                    mmapped_blocks: 0,
+                    free_bytes: 0,
+                    sample_ms: 0,
+                }),
+            };
+        assert_eq!(
+            slow_allocator_overhead(make(
+                true,
+                Some(200_000_000),
+                Some(10_000_000),
+                Some(120_000_000)
+            )),
+            Some(90_000_000)
+        );
+        assert_eq!(
+            slow_allocator_overhead(make(true, Some(50_000_000), None, Some(80_000_000))),
+            Some(0)
+        );
+        assert_eq!(
+            slow_allocator_overhead(make(false, Some(200_000_000), None, Some(100_000_000))),
+            None
+        );
+        assert_eq!(
+            slow_allocator_overhead(make(true, Some(200_000_000), None, None)),
+            None
+        );
+    }
+
+    #[test]
+    fn memory_limit_uses_host_memory_without_a_tighter_cgroup_limit() {
+        // No cgroup v2 `memory.max` (cgroup v1 or `max`): host memory is the limit.
+        assert_eq!(memory_limit(1_000_000_000, None), (1_000_000_000, false));
+        assert_eq!(
+            memory_limit(4_000_000_000, Some(1_000_000_000)),
+            (1_000_000_000, true)
+        );
+        assert_eq!(
+            memory_limit(1_000_000_000, Some(4_000_000_000)),
+            (1_000_000_000, false)
+        );
+    }
+
+    #[test]
+    fn memory_budget_check_warns_above_85_percent_and_recommends_fitting_preset() {
+        use crate::config::Preset;
+
+        // Balanced default = 600 + 600 + 64 + 150 = 1,414 MB.
+        let balanced = Preset::Balanced.tuning();
+        assert_eq!(
+            check_memory_budget(&balanced, Preset::Balanced, 2_000_000_000, true),
+            None
+        );
+        let warn_1g = check_memory_budget(&balanced, Preset::Balanced, 1_000_000_000, true)
+            .expect("balanced exceeds 85% of 1 GB");
+        assert_eq!(warn_1g.estimated_bytes, 1_414_000_000);
+        assert_eq!(warn_1g.recommended_preset, Some(Preset::LowResources));
+
+        // Disabling memory cache brings Balanced down to 814 MB (<= 850 MB for 1 GB).
+        let mut no_mem_cache = balanced;
+        no_mem_cache.memory_cache_enabled = false;
+        assert_eq!(
+            check_memory_budget(&no_mem_cache, Preset::Balanced, 1_000_000_000, true),
+            None
+        );
+
+        // MaxPlayback default = 2000 + 1250 + 128 + 150 = 3,528 MB -> recommends Balanced on 3 GB.
+        let max_pb = Preset::MaxPlayback.tuning();
+        let warn_3g = check_memory_budget(&max_pb, Preset::MaxPlayback, 3_000_000_000, true)
+            .expect("max_playback exceeds 85% of 3 GB");
+        assert_eq!(warn_3g.recommended_preset, Some(Preset::Balanced));
+
+        // Very tight limit where even LowResources (416 MB) cannot fit.
+        let low = Preset::LowResources.tuning();
+        let warn_tiny = check_memory_budget(&low, Preset::LowResources, 400_000_000, true)
+            .expect("low_resources exceeds 85% of 400 MB");
+        assert_eq!(warn_tiny.recommended_preset, None);
+    }
+
+    #[test]
+    fn anon_pressure_warns_only_for_limited_containers_with_cooldown() {
+        let start = Instant::now();
+        let mut last_warn = None;
+        let mut resources = Resources {
+            cpu_cores: None,
+            cpu_limit_cores: 4.0,
+            memory_process_bytes: 0,
+            memory_segment_cache_bytes: 0,
+            memory_segment_cache_limit_bytes: 0,
+            memory_kernel_cache_bytes: 0,
+            memory_limit_bytes: 1_000_000_000,
+            memory_limited: false,
+            cgroup_memory_max_bytes: None,
+            cgroup_limit_pressure: Some((900_000_000, 1_000_000_000)),
+            segment_cache_logical_bytes: 0,
+            segment_cache_capacity_bytes: 0,
+            cgroup_anon_bytes: Some(900_000_000),
+            cgroup_file_bytes: None,
+            cgroup_kernel_bytes: None,
+            cgroup_sock_bytes: None,
+            cgroup_slab_bytes: None,
+            cgroup_slab_reclaimable_bytes: None,
+            cgroup_anon_thp_bytes: None,
+            cgroup_shmem_bytes: None,
+            cgroup_swap_bytes: None,
+            memory_events: None,
+            memory_pressure: None,
+            process_memory: ProcessMemory::default(),
+        };
+        // Unlimited host: no warning.
+        assert_eq!(check_anon_pressure(&resources, &mut last_warn, start), None);
+
+        // Limited container above 85% triggers once, then respects 15-minute cooldown.
+        resources.memory_limited = true;
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, start),
+            Some((900_000_000, 1_000_000_000))
+        );
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, start + Duration::from_mins(14)),
+            None
+        );
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, start + Duration::from_mins(15)),
+            Some((900_000_000, 1_000_000_000))
+        );
+
+        // At or below 85% does not warn.
+        resources.cgroup_limit_pressure = Some((850_000_000, 1_000_000_000));
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, start + Duration::from_mins(35)),
+            None
+        );
+    }
+
+    #[test]
+    fn parent_cgroup_memory_limit_drives_startup_budget_and_live_pressure() {
+        use crate::config::Preset;
+
+        let root = std::env::temp_dir().join(format!("infinidysk-cgparent-{}", Uuid::new_v4()));
+        let slice = root.join("system.slice");
+        let leaf = slice.join("infinidysk.service");
+        fs::create_dir_all(&leaf).expect("temp dir is writable");
+        fs::write(leaf.join("cpu.stat"), "usage_usec 10\n").expect("writable");
+        fs::write(leaf.join("memory.current"), "450000000\n").expect("writable");
+        fs::write(leaf.join("memory.stat"), "anon 400000000\nfile 50000000\n").expect("writable");
+        fs::write(leaf.join("memory.max"), "max\n").expect("writable");
+        // Parent slice enforces 1 GB with 900 MB total anonymous usage (self + siblings).
+        fs::write(slice.join("memory.max"), "1000000000\n").expect("writable");
+        fs::write(slice.join("memory.stat"), "anon 900000000\nfile 50000000\n").expect("writable");
+
+        // Startup budget path walks ancestors up to `root`.
+        let effective = effective_memory_max(&leaf, &root);
+        assert_eq!(effective, Some(1_000_000_000));
+        let (limit_bytes, limited) = memory_limit(16_000_000_000, effective);
+        assert_eq!((limit_bytes, limited), (1_000_000_000, true));
+        let budget_warn = check_memory_budget(
+            &Preset::Balanced.tuning(),
+            Preset::Balanced,
+            limit_bytes,
+            limited,
+        )
+        .expect("balanced exceeds 1 GB parent slice");
+        assert_eq!(budget_warn.recommended_preset, Some(Preset::LowResources));
+
+        // Live sampler uses the parent slice for effective limit and pressure, while keeping
+        // the raw leaf `memory.max` (`None`) separate for Prometheus.
+        let cgroup = Cgroup {
+            root: root.clone(),
+            dir: leaf.clone(),
+            host_memory: 16_000_000_000,
+        };
+        let (_, resources) = cgroup.read().expect("read leaf + parent cgroup");
+        assert!(resources.memory_limited);
+        assert_eq!(resources.memory_limit_bytes, 1_000_000_000);
+        assert_eq!(resources.cgroup_memory_max_bytes, None);
+        assert_eq!(resources.cgroup_anon_bytes, Some(400_000_000));
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, Instant::now()),
+            Some((900_000_000, 1_000_000_000))
+        );
+
+        // Even with a tighter leaf limit at 80% (400 / 500 MB), live pressure still detects
+        // sibling pressure on the 1 GB parent slice at 90% (900 / 1,000 MB), while Prometheus
+        // exports the leaf's raw 500 MB limit.
+        fs::write(leaf.join("memory.max"), "500000000\n").expect("writable");
+        let (_, tight_leaf) = cgroup.read().expect("read tight leaf");
+        assert_eq!(tight_leaf.memory_limit_bytes, 500_000_000);
+        assert_eq!(tight_leaf.cgroup_memory_max_bytes, Some(500_000_000));
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&tight_leaf, &mut last_warn, Instant::now()),
+            Some((900_000_000, 1_000_000_000))
+        );
+
+        // Once the parent slice is also under 85% (700 / 1,000 MB), neither cgroup warns.
+        fs::write(slice.join("memory.stat"), "anon 700000000\nfile 50000000\n").expect("writable");
+        let (_, calm) = cgroup.read().expect("read calm leaf + parent");
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&calm, &mut last_warn, Instant::now()),
+            None
+        );
+
+        fs::remove_dir_all(&root).expect("temp dir is removable");
+    }
+
+    #[test]
+    fn server_stats_cache_invalidates_on_epoch_boundary_and_hour_and_rejects_stale_fill() {
+        let mut state = Sampled::default();
+        let b1 = CalendarBoundaries {
+            day: 1_000,
+            week: 500,
+            month: 0,
+        };
+        let b2 = CalendarBoundaries {
+            day: 87_400,
+            week: 500,
+            month: 0,
+        };
+        let data = HashMap::from([(
+            "p1".to_owned(),
+            ProviderServerStats {
+                total: 42,
+                ..ProviderServerStats::default()
+            },
+        )]);
+
+        let epoch = state.write_epoch;
+        state.store_server_stats_cache(epoch, b1, 10, data.clone());
+        assert_eq!(state.cached_server_stats(b1, 10), Some(data.clone()));
+        // Boundary change (midnight) and hour advance both miss.
+        assert_eq!(state.cached_server_stats(b2, 10), None);
+        assert_eq!(state.cached_server_stats(b1, 11), None);
+
+        // A write/prune invalidates the cache and bumps the epoch.
+        state.invalidate_server_stats_cache();
+        assert_eq!(state.cached_server_stats(b1, 10), None);
+
+        // A slow read started at the old epoch must not overwrite the cache after invalidation.
+        state.store_server_stats_cache(epoch, b1, 10, data);
+        assert_eq!(state.cached_server_stats(b1, 10), None);
+    }
+
+    #[tokio::test]
+    async fn sab_server_stats_preserves_usage_across_concurrent_flush() {
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-metrics-flush-{}.sqlite",
+            Uuid::new_v4()
+        ));
+        let store = Arc::new(Store::open(&path).await.expect("open"));
+        let tz = TimeZone::UTC;
+        let now = "2026-04-15T12:10:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let p = Uuid::now_v7().to_string();
+        let key = format!("p.{p}.stream.bytes");
+
+        // Initial persisted row: 1000 bytes.
+        store
+            .write(now - 2 * MINUTE_MS, &[(key.clone(), 1000)], &[], &[])
+            .await
+            .expect("write initial");
+
+        let state = Arc::new(Mutex::new(Sampled::default()));
+        let store_sync = Arc::new(tokio::sync::RwLock::new(()));
+
+        // Populate cache at epoch 0 (1000 bytes).
+        let first = sab_server_stats_with(Some(store.as_ref()), &state, &store_sync, now, &tz)
+            .await
+            .expect("first read");
+        assert_eq!(first[&p].total, 1000);
+
+        // Simulate `Metrics::write()` mid-flush: write lock held, 250 bytes in `flushing`,
+        // 50 newer bytes in `pending`, not yet committed to SQLite.
+        let write_guard = store_sync.write().await;
+        {
+            let mut s = state.lock().unwrap();
+            s.flushing = Some((now - MINUTE_MS, HashMap::from([(key.clone(), 250)])));
+            s.pending_minute = now;
+            s.pending.add(&key, 50);
+        }
+
+        // Cache-hit reader sees cached (1000) + flushing (250) + pending (50) = 1300 without blocking.
+        let during_hit = sab_server_stats_with(Some(store.as_ref()), &state, &store_sync, now, &tz)
+            .await
+            .expect("hit during flush");
+        assert_eq!(during_hit[&p].total, 1300);
+        assert_eq!(during_hit[&p].day, 1300);
+
+        // Force a cache miss while the flush is still in flight; reader must wait on `store_sync`
+        // rather than reading pre-commit SQLite without the flushing minute.
+        state.lock().unwrap().server_stats_cache = None;
+        let reader = tokio::spawn({
+            let store = Arc::clone(&store);
+            let state = Arc::clone(&state);
+            let store_sync = Arc::clone(&store_sync);
+            let tz = tz.clone();
+            async move {
+                sab_server_stats_with(Some(store.as_ref()), &state, &store_sync, now, &tz).await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!reader.is_finished());
+
+        // Commit the flushed minute and release the write lock.
+        store
+            .write(now - MINUTE_MS, &[(key, 250)], &[], &[])
+            .await
+            .expect("commit flush");
+        {
+            let mut s = state.lock().unwrap();
+            s.flushing = None;
+            s.invalidate_server_stats_cache();
+        }
+        drop(write_guard);
+
+        // Cache-miss reader resumes after commit and observes committed 1250 + pending 50 = 1300.
+        let after = reader
+            .await
+            .expect("reader joined")
+            .expect("post-flush read");
+        assert_eq!(after[&p].total, 1300);
+        assert_eq!(after[&p].day, 1300);
+
+        store.close().await;
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn sab_server_stats_excludes_future_written_rows_from_total_until_now_catches_up() {
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-metrics-future-{}.sqlite",
+            Uuid::new_v4()
+        ));
+        let store = Store::open(&path).await.expect("open");
+        let tz = TimeZone::UTC;
+        let hour1 = "2026-04-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let future_hour = hour1 + 2 * HOUR_MS;
+        let p = Uuid::now_v7().to_string();
+        let key = format!("p.{p}.stream.bytes");
+
+        // Write both a current hour and a future hour through the real SQLite write path
+        // (which adds both to `lifetime`).
+        store
+            .write(hour1, &[(key.clone(), 1000)], &[], &[])
+            .await
+            .expect("write hour1");
+        store
+            .write(future_hour, &[(key.clone(), 256)], &[], &[])
+            .await
+            .expect("write future");
+
+        let state = Mutex::new(Sampled::default());
+        let store_sync = tokio::sync::RwLock::new(());
+
+        // Before `future_hour`, both `total` and `day` exclude the future 256 bytes.
+        let before =
+            sab_server_stats_with(Some(&store), &state, &store_sync, hour1 + MINUTE_MS, &tz)
+                .await
+                .expect("before future");
+        assert_eq!(before[&p].total, 1000);
+        assert_eq!(before[&p].day, 1000);
+
+        // Once wall clock passes `future_hour` (new hour bucket invalidates cache), both include it.
+        let after = sab_server_stats_with(
+            Some(&store),
+            &state,
+            &store_sync,
+            future_hour + MINUTE_MS,
+            &tz,
+        )
+        .await
+        .expect("after future");
+        assert_eq!(after[&p].total, 1256);
+        assert_eq!(after[&p].day, 1256);
+
+        store.close().await;
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn sab_server_stats_pending_and_persisted_agree_in_fractional_offset_zone() {
+        let path =
+            std::env::temp_dir().join(format!("infinidysk-metrics-ist-{}.sqlite", Uuid::new_v4()));
+        let store = Store::open(&path).await.expect("open");
+        let tz = TimeZone::get("Asia/Kolkata").unwrap(); // UTC+05:30
+        // 2026-04-16 00:15 IST = 2026-04-15 18:45 UTC; UTC hour bucket is 18:00 UTC (23:30 IST, Apr 15).
+        let minute_ms = "2026-04-15T18:45:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let p = Uuid::now_v7().to_string();
+        let key = format!("p.{p}.stream.bytes");
+
+        let state = Mutex::new(Sampled::default());
+        let store_sync = tokio::sync::RwLock::new(());
+        {
+            let mut s = state.lock().unwrap();
+            s.pending_minute = minute_ms;
+            s.pending.add(&key, 500);
+        }
+        let while_pending =
+            sab_server_stats_with(Some(&store), &state, &store_sync, minute_ms, &tz)
+                .await
+                .expect("while pending");
+
+        store
+            .write(minute_ms, &[(key, 500)], &[], &[])
+            .await
+            .expect("persist");
+        {
+            let mut s = state.lock().unwrap();
+            s.pending = Pending::default();
+            s.invalidate_server_stats_cache();
+        }
+        let after_flush = sab_server_stats_with(Some(&store), &state, &store_sync, minute_ms, &tz)
+            .await
+            .expect("after flush");
+
+        assert_eq!(while_pending, after_flush);
+        assert_eq!(after_flush[&p].daily.get("2026-04-15").copied(), Some(500));
+        assert_eq!(after_flush[&p].day, 0);
+
+        store.close().await;
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn sab_server_stats_pending_future_cutoff_uses_normalized_hour() {
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-metrics-clock-step-{}.sqlite",
+            Uuid::new_v4()
+        ));
+        let store = Store::open(&path).await.expect("open");
+        let tz = TimeZone::UTC;
+        let now = "2026-04-15T12:05:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let same_hour_later = "2026-04-15T12:10:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let future_hour = "2026-04-15T13:05:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let p = Uuid::now_v7().to_string();
+        let key = format!("p.{p}.stream.bytes");
+
+        let state = Mutex::new(Sampled::default());
+        let store_sync = tokio::sync::RwLock::new(());
+
+        // Clock stepped back from 12:10 to 12:05 (same 12:00 UTC hour): included before and after flush.
+        {
+            let mut s = state.lock().unwrap();
+            s.pending_minute = same_hour_later;
+            s.pending.add(&key, 10);
+        }
+        let pending_same_hour = sab_server_stats_with(Some(&store), &state, &store_sync, now, &tz)
+            .await
+            .expect("pending same hour");
+        assert_eq!(pending_same_hour[&p].total, 10);
+        assert_eq!(pending_same_hour[&p].day, 10);
+
+        store
+            .write(same_hour_later, &[(key.clone(), 10)], &[], &[])
+            .await
+            .expect("flush same hour");
+        {
+            let mut s = state.lock().unwrap();
+            s.pending = Pending::default();
+            s.invalidate_server_stats_cache();
+        }
+        let flushed_same_hour = sab_server_stats_with(Some(&store), &state, &store_sync, now, &tz)
+            .await
+            .expect("flushed same hour");
+        assert_eq!(pending_same_hour, flushed_same_hour);
+
+        // Genuinely future hour bucket (13:00 UTC > 12:05 UTC): excluded before and after flush.
+        {
+            let mut s = state.lock().unwrap();
+            s.pending_minute = future_hour;
+            s.pending.add(&key, 25);
+        }
+        let pending_future = sab_server_stats_with(Some(&store), &state, &store_sync, now, &tz)
+            .await
+            .expect("pending future hour");
+        assert_eq!(pending_future[&p].total, 10);
+
+        store
+            .write(future_hour, &[(key, 25)], &[], &[])
+            .await
+            .expect("flush future hour");
+        {
+            let mut s = state.lock().unwrap();
+            s.pending = Pending::default();
+            s.invalidate_server_stats_cache();
+        }
+        let flushed_future = sab_server_stats_with(Some(&store), &state, &store_sync, now, &tz)
+            .await
+            .expect("flushed future hour");
+        assert_eq!(pending_future, flushed_future);
+
+        store.close().await;
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

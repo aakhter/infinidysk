@@ -11,9 +11,11 @@ publish.workspace = true
 [dependencies]
 axum = { workspace = true, features = ["http1", "query", "tokio"] }
 base64.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 httpdate.workspace = true
+infinidysk-core.workspace = true
 infinidysk-db.workspace = true
 infinidysk-queue.workspace = true
 infinidysk-vfs.workspace = true
@@ -22,16 +24,15 @@ percent-encoding.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
-tokio-util = { workspace = true, features = ["io"] }
+tokio = { workspace = true, features = ["io-util", "macros", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
-infinidysk-core.workspace = true
 infinidysk-nntp.workspace = true
 infinidysk-stream.workspace = true
 infinidysk-testkit.workspace = true
+proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 tower.workspace = true
 tracing-subscriber.workspace = true

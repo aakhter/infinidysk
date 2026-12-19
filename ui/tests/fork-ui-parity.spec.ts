@@ -138,7 +138,7 @@ test("named source settings preview, retain selections and preserve concurrent c
       page.evaluate(
         () =>
           window.__mock.calls.filter(
-            (c) => c.path === "/api/v1/settings" && c.method === "PUT",
+            (c) => c.path === "/api/v1/settings" && c.method === "PATCH",
           ).length,
       ),
     )
@@ -146,20 +146,22 @@ test("named source settings preview, retain selections and preserve concurrent c
   const saved = await page.evaluate(
     () =>
       window.__mock.calls.find(
-        (c) => c.path === "/api/v1/settings" && c.method === "PUT",
+        (c) => c.path === "/api/v1/settings" && c.method === "PATCH",
       ).data,
   );
-  expect(saved.providers[0].name).toBe("External fixture provider");
-  expect(saved.prefetch.connections_per_job).toBe(3);
-  expect(saved.prefetch.plex.policy.movies).toBe(false);
+  expect(saved.revision).toBe("external");
+  expect(saved.changes.providers).toBeUndefined();
+  expect(saved.changes.prefetch.connections_per_job).toBe(3);
+  expect(await page.evaluate(() => window.__mock.settings.providers[0].name)).toBe("External fixture provider");
+  expect(saved.changes.prefetch.plex.policy.movies).toBe(false);
   expect(
-    saved.prefetch.plex.sources.find((s) => s.path === "/hubs/fixture").title,
+    saved.changes.prefetch.plex.sources.find((s) => s.path === "/hubs/fixture").title,
   ).toBe("Fixture hub");
   expect(
-    saved.prefetch.plex.sources.find((s) => s.path === "/hubs/fixture").limit,
+    saved.changes.prefetch.plex.sources.find((s) => s.path === "/hubs/fixture").limit,
   ).toBe(25);
   expect(
-    saved.prefetch.plex.sources.some(
+    saved.changes.prefetch.plex.sources.some(
       (s) => s.path === "/hubs/fixture-unavailable",
     ),
   ).toBe(true);
@@ -1321,7 +1323,7 @@ test("file names open shared details without leaving Smart Prefetch", async ({ p
   await expect(dialog.getByText("/fixture/mount/source.mkv", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__mock.calls.filter((c) => c.method !== "GET"))).toEqual([]);
   await dialog.getByRole("button", { name: "Warm file", exact: true }).click();
-  await expect(dialog.getByRole("status")).toHaveText("File queued for warming.");
+  await expect(dialog.getByRole("status").filter({ hasText: "File queued for warming." })).toHaveCount(1);
   expect(await page.evaluate(() => window.__mock.calls.filter((c) => c.method === "POST" && c.path === "/api/v1/prefetch").length)).toBe(1);
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await page.keyboard.press("Escape");

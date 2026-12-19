@@ -7,10 +7,14 @@
 //! each open file owns one engine [`File`].
 #![cfg(target_os = "linux")]
 
+mod invalidate;
+mod stale;
+pub use invalidate::{Invalidation, Invalidator};
+
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, SeekFrom};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::os::unix::fs::MetadataExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -20,18 +24,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::future::BoxFuture;
 use futures_util::stream::{self, Stream};
 use futures_util::{FutureExt as _, StreamExt as _};
 use infinidysk_fuse::raw::MountHandle;
 use infinidysk_fuse::raw::prelude::*;
 use infinidysk_fuse::{Errno, Inode, MountOptions, Result};
-use infinidysk_vfs::{Delivery, Handle as File, Kernel, Kind, Node, Origin, ReadStage, Vfs};
+use infinidysk_vfs::{
+    Delivery, Handle as File, Kernel, Kind, Node, Origin, ReadFence, ReadLease, ReadStage, Removal,
+    Vfs,
+};
 use nix::libc;
-use nix::mount::{MntFlags, MsFlags, umount2};
+use nix::mount::MsFlags;
 use nix::unistd::SysconfVar;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 
@@ -56,6 +64,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_PROC: u64 = 16 * 1024;
 /// Characters of a process name kept in read history.
 const MAX_NAME: usize = 64;
+/// Bytes the kernel keeps of a process name (`TASK_COMM_LEN` minus its NUL).
+const COMM_MAX: usize = 15;
 /// Tools that read for another app; read history also names the app that started them.
 const HELPERS: [&str; 3] = ["ffmpeg", "ffprobe", "mediainfo"];
 /// Shells a helper may run under; the parent walk looks past them.
@@ -82,6 +92,12 @@ const ORDER_WAIT: Duration = Duration::from_millis(20);
 const INTERRUPT_RECHECK: Duration = Duration::from_millis(20);
 /// A handle position nobody knows: after an error.
 const UNKNOWN: u64 = u64::MAX;
+/// How long shutdown retries an `EBUSY` unmount before leaving teardown to the session.
+const UNMOUNT_RETRY_BUDGET: Duration = Duration::from_secs(2);
+/// Wait between `EBUSY` unmount retries.
+const UNMOUNT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// The kernel's own default `max_background` when INIT leaves it unset.
+const DEFAULT_MAX_BACKGROUND: NonZeroU16 = NonZeroU16::new(12).expect("12 is non-zero");
 
 pub struct Config {
     pub mount_dir: PathBuf,
@@ -103,8 +119,22 @@ pub struct Config {
 /// one warning and returns; the rest of the server keeps running.
 ///
 /// `state` holds what the kernel applied while mounted, otherwise why not mounted.
-pub async fn run(
+pub fn run(
     vfs: Arc<Vfs>,
+    invalidator: Arc<Invalidator>,
+    config: Config,
+    state: watch::Sender<std::result::Result<Kernel, String>>,
+    cancel: CancellationToken,
+) -> impl Future<Output = ()> {
+    // Establish the initial session state before the caller spawns either
+    // the mount loop or a worker with a repair to resume.
+    invalidator.starting();
+    run_mount(vfs, invalidator, config, state, cancel)
+}
+
+async fn run_mount(
+    vfs: Arc<Vfs>,
+    invalidator: Arc<Invalidator>,
     config: Config,
     state: watch::Sender<std::result::Result<Kernel, String>>,
     cancel: CancellationToken,
@@ -121,32 +151,29 @@ pub async fn run(
         );
         return;
     }
-    // ponytail: container detection is the docker/podman marker files only.
-    let in_container =
-        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
-    if in_container
-        && let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await
-        && shared(&mountinfo, &dir) == Some(false)
-    {
-        warn!(
-            path = %dir.display(),
-            reason = "its parent mount is private",
-            "FUSE mount is visible only inside this container; bind its parent directory with \
-             `:rshared` (e.g. `/mnt:/mnt:rshared`) so the host and other containers see it"
-        );
-    }
+    warn_if_private(&dir).await;
+    let mut recovery = stale::Recovery::default();
     let mut delay = Duration::from_secs(1);
     loop {
-        if unmount_stale(&dir).await {
-            info!(path = %dir.display(), "cleared a stale FUSE mount; the previous session did not unmount");
-        }
         let started = Instant::now();
-        match mount(Arc::clone(&vfs), &config, cancel.child_token()).await {
+        match mount(
+            Arc::clone(&vfs),
+            Arc::clone(&invalidator),
+            &config,
+            &mut recovery,
+            cancel.child_token(),
+        )
+        .await
+        {
+            Err(_) if cancel.is_cancelled() => return,
             Err(error) => {
-                warn!(path = %dir.display(), reason = %error, "FUSE mount failed");
-                state.send_modify(|s| *s = Err(error.to_string()));
+                let reason = error.to_string();
+                if state.borrow().as_ref().err() != Some(&reason) {
+                    warn!(path = %dir.display(), %reason, "FUSE mount failed");
+                    state.send_modify(|s| *s = Err(reason));
+                }
             }
-            Ok(mut handle) => {
+            Ok((mut handle, closed)) => {
                 info!(path = %dir.display(), "FUSE mounted");
                 let kernel = tune(&config).await;
                 state.send_modify(|s| *s = Ok(kernel));
@@ -161,11 +188,40 @@ pub async fn run(
                         let open_files = vfs.sessions().open().len();
                         info!(path = %dir.display(), open_files, "unmounting FUSE");
                         let started = Instant::now();
-                        match handle.unmount().await {
-                            Ok(()) => info!(path = %dir.display(), ms = started.elapsed().as_millis(), "FUSE unmounted"),
-                            Err(error) => {
-                                warn!(path = %dir.display(), reason = %error, "FUSE unmount failed; detaching");
-                                unmount_stale(&dir).await;
+                        match unmount_with_retry(
+                            &mut handle,
+                            UNMOUNT_RETRY_BUDGET,
+                            UNMOUNT_RETRY_INTERVAL,
+                            |handle| Box::pin(handle.unmount()),
+                            |error| {
+                                debug!(
+                                    path = %dir.display(),
+                                    reason = %error,
+                                    "FUSE unmount busy; retrying"
+                                );
+                            },
+                        )
+                        .await
+                        {
+                            Ok(attempts) => info!(
+                                path = %dir.display(),
+                                ms = started.elapsed().as_millis(),
+                                attempts,
+                                "FUSE unmounted"
+                            ),
+                            Err((error, attempts)) => {
+                                warn!(
+                                    path = %dir.display(),
+                                    attempts,
+                                    reason = %error,
+                                    "FUSE unmount failed; leaving cleanup to the session"
+                                );
+                                // Do not detach by pathname here: the library owns mount
+                                // identity checks. Dropping the handle triggers session
+                                // teardown; await `closed` so callbacks and `destroy` finish
+                                // before the app saves read times and closes the database.
+                                drop(handle);
+                                let _ = closed.await;
                             }
                         }
                         return;
@@ -184,12 +240,55 @@ pub async fn run(
     }
 }
 
+/// Retries `attempt` while the OS refuses unmount with `EBUSY`, up to `budget`.
+/// Returns `Ok(attempts)` on detach, or `Err((error, attempts))` on retry exhaustion or any
+/// non-`EBUSY` error.
+async fn unmount_with_retry<T>(
+    target: &mut T,
+    budget: Duration,
+    interval: Duration,
+    mut attempt: impl for<'a> FnMut(&'a mut T) -> BoxFuture<'a, std::io::Result<()>>,
+    mut on_first_busy: impl FnMut(&std::io::Error),
+) -> std::result::Result<usize, (std::io::Error, usize)> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match attempt(target).await {
+            Ok(()) => return Ok(attempts),
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+                if attempts == 1 {
+                    on_first_busy(&error);
+                }
+                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    return Err((error, attempts));
+                };
+                if remaining.is_zero() {
+                    return Err((error, attempts));
+                }
+                tokio::time::sleep(interval.min(remaining)).await;
+            }
+            Err(error) => return Err((error, attempts)),
+        }
+    }
+}
+
 async fn mount(
     vfs: Arc<Vfs>,
+    invalidator: Arc<Invalidator>,
     config: &Config,
+    recovery: &mut stale::Recovery,
     stopping: CancellationToken,
-) -> std::io::Result<MountHandle> {
-    tokio::fs::create_dir_all(&config.mount_dir).await?;
+) -> std::io::Result<(MountHandle, oneshot::Receiver<()>)> {
+    let _recovery_lock = tokio::select! {
+        () = stopping.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
+        result = recovery.clear(&config.mount_dir) => result?,
+    };
+    // Every opt-in INIT capability stays off. The mount is read-only, so atomic O_TRUNC,
+    // POSIX ACLs and NFS export have nothing to serve. Symlink caching would be wrong:
+    // a `/completed-symlinks` target comes from the item id, so a replaced item changes
+    // it while the kernel still holds the path's inode, and link inodes are not invalidated.
     let mut options = MountOptions::default();
     options
         .fs_name("infinidysk")
@@ -198,18 +297,30 @@ async fn mount(
         .nonempty(true)
         .force_readdir_plus(true)
         .custom_options(format!("max_read={}", config.max_read));
-    let mut fs = Fs::new(vfs, config.uid, config.gid, stopping);
+    let (closed_tx, closed) = oneshot::channel();
+    let mut fs = Fs::new(
+        vfs,
+        invalidator,
+        config.uid,
+        config.gid,
+        stopping,
+        Some(closed_tx),
+    );
     // The kernel keeps up to two readahead windows of reads in flight.
     fs.order_span = 2 * u64::from(config.max_readahead) + u64::from(config.max_read);
     fs.epoch_times = config.epoch_times;
+    fs.max_background = config.max_background;
     let session = Session::new(options);
-    // The helper's connection reads requests without a blocking-pool hop each, so root
-    // uses it too and mounts directly only without fusermount3.
-    if nix::unistd::geteuid().is_root() && !has_fusermount3() {
-        session.mount(fs, &config.mount_dir).await
+    // Both Linux mount paths use Tokio's I/O driver. Prefer fusermount3 when
+    // available and keep the direct path for root on systems without it.
+    let handle = if nix::unistd::geteuid().is_root() && !has_fusermount3() {
+        session.mount(fs, &config.mount_dir).await?
     } else {
-        session.mount_with_unprivileged(fs, &config.mount_dir).await
-    }
+        session
+            .mount_with_unprivileged(fs, &config.mount_dir)
+            .await?
+    };
+    Ok((handle, closed))
 }
 
 fn has_fusermount3() -> bool {
@@ -232,6 +343,126 @@ pub fn answers(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Warns when we run in a container and the mount holding `dir` is private, so the FUSE
+/// mount would stay invisible outside it. Diagnostic only: unreadable proc files keep quiet.
+async fn warn_if_private(dir: &Path) {
+    let Some(container) = detect().await else {
+        return;
+    };
+    let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await else {
+        return;
+    };
+    if let Some(remedy) = private_remedy(container, &mountinfo, dir) {
+        warn!(
+            path = %dir.display(),
+            reason = "its parent mount is private",
+            "FUSE mount is visible only inside this container; {remedy}"
+        );
+    }
+}
+
+/// How to fix a FUSE mount at `dir` that `mountinfo` shows is private; `None` when its
+/// mount is shared or unknown.
+fn private_remedy(container: Container, mountinfo: &str, dir: &Path) -> Option<&'static str> {
+    (shared(mountinfo, dir) == Some(false)).then(|| container.remedy())
+}
+
+/// `/proc/1/environ` holds only init's starting environment; never read more.
+const MAX_ENVIRON: u64 = 128 * 1024;
+
+/// Init's environment, NUL separated; `None` when unreadable (another user's init).
+async fn read_init_environ() -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    tokio::fs::File::open("/proc/1/environ")
+        .await
+        .ok()?
+        .take(MAX_ENVIRON)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    Some(bytes)
+}
+
+/// Whether this process runs in a container. The mount warning, the support pack and the
+/// update check share this one answer.
+pub async fn in_container() -> bool {
+    detect().await.is_some()
+}
+
+/// The image sets this, for runtimes that leave no other sign (plain containerd).
+const IMAGE_ENV: &str = "INFINIDYSK_CONTAINER";
+
+/// The container this process runs in, read from its environment and `/proc`.
+async fn detect() -> Option<Container> {
+    let environ = read_init_environ().await;
+    container(
+        std::env::var_os("KUBERNETES_SERVICE_HOST").as_deref(),
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        environ.as_deref(),
+    )
+    .or_else(|| is_set(std::env::var_os(IMAGE_ENV).as_deref()).then_some(Container::Other))
+}
+
+fn is_set(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
+}
+
+/// The kind of container we run in, which decides how a private mount is fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Kubernetes,
+    /// Docker or Podman.
+    Docker,
+    /// Only init's `container=` says so (LXC, systemd-nspawn, …).
+    Other,
+}
+
+impl Container {
+    fn remedy(self) -> &'static str {
+        match self {
+            Self::Kubernetes => {
+                "set `mountPropagation: Bidirectional` on the volume mount that holds it and run \
+                 the container privileged (`securityContext.privileged: true`) so the node and \
+                 other pods see it"
+            }
+            Self::Docker => {
+                "bind its parent directory with `:rshared` (e.g. `/mnt:/mnt:rshared`) so the \
+                 host and other containers see it"
+            }
+            Self::Other => {
+                "make its parent mount shared (`:rshared` on a Docker or Podman bind, \
+                 `mountPropagation: Bidirectional` on a Kubernetes volume mount) so the host \
+                 and other containers see it"
+            }
+        }
+    }
+}
+
+/// Which container we run in, if any: `kubernetes_host` is `KUBERNETES_SERVICE_HOST`,
+/// `marker` whether `/.dockerenv` or `/run/.containerenv` exists and `init_environ` the
+/// raw `/proc/1/environ`. Only its `container=` key is looked at. Cgroup paths are no
+/// signal: with a private cgroup namespace they read `0::/`.
+fn container(
+    kubernetes_host: Option<&OsStr>,
+    marker: bool,
+    init_environ: Option<&[u8]>,
+) -> Option<Container> {
+    if is_set(kubernetes_host) {
+        return Some(Container::Kubernetes);
+    }
+    if marker {
+        return Some(Container::Docker);
+    }
+    init_environ?
+        .split(|&b| b == 0)
+        .any(|entry| {
+            entry
+                .strip_prefix(b"container=")
+                .is_some_and(|v| !v.is_empty())
+        })
+        .then_some(Container::Other)
+}
+
 /// Whether the mount holding `dir` propagates new mounts to its peers; `None` when no
 /// mount holds it.
 fn shared(mountinfo: &str, dir: &Path) -> Option<bool> {
@@ -239,7 +470,7 @@ fn shared(mountinfo: &str, dir: &Path) -> Option<bool> {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(' ');
-            let point = unescape(fields.nth(4)?);
+            let point = unescape(fields.nth(4)?.as_bytes());
             let shared = fields
                 .skip(1)
                 .take_while(|f| *f != "-")
@@ -252,17 +483,98 @@ fn shared(mountinfo: &str, dir: &Path) -> Option<bool> {
         .map(|(_, shared)| shared)
 }
 
+/// Check the export mount and compare both canonical trees, including bind
+/// mounts below either root. Call on a blocking worker.
+pub fn export_overlaps_library(
+    export: &Path,
+    library: &Path,
+    container: bool,
+) -> std::io::Result<bool> {
+    const LIMIT: u64 = 8_000_000;
+    let mut table = String::new();
+    std::fs::File::open("/proc/self/mountinfo")?
+        .take(LIMIT + 1)
+        .read_to_string(&mut table)?;
+    if table.len() as u64 > LIMIT {
+        return Err(std::io::Error::other("mount table is too large to check"));
+    }
+    trees_overlap(&table, export, library, container)
+}
+
+fn trees_overlap(
+    table: &str,
+    export: &Path,
+    library: &Path,
+    container: bool,
+) -> std::io::Result<bool> {
+    let left = backing_paths(table, export, container)?;
+    let right = backing_paths(table, library, false)?;
+    Ok(left.iter().any(|(dev, path)| {
+        right
+            .iter()
+            .any(|(other, dir)| dev == other && (path.starts_with(dir) || dir.starts_with(path)))
+    }))
+}
+
+// The root field is relative to the filesystem, unlike the container's mount
+// point. Keep the deepest covering mount plus mounts inside the walked tree.
+fn backing_paths<'a>(
+    table: &'a str,
+    dir: &Path,
+    require_read_only_mount: bool,
+) -> std::io::Result<Vec<(&'a str, PathBuf)>> {
+    let invalid = || std::io::Error::other("could not determine the backing mount");
+    let missing_export = || {
+        std::io::Error::other(
+            "Mount the original Decypharr export read-only at its exact strm.path inside the container",
+        )
+    };
+    let mut verified = false;
+    let mut covering = None;
+    let mut paths = Vec::new();
+    for line in table.lines() {
+        let mut fields = line.split(' ');
+        let device = fields.nth(2).ok_or_else(invalid)?;
+        let root = fields.next().ok_or_else(invalid)?.as_bytes();
+        let point = unescape(fields.next().ok_or_else(invalid)?.as_bytes());
+        // An image directory (even on a read-only root) cannot identify the
+        // original export. Check the exact mount's flags, not the superblock.
+        if require_read_only_mount && point == dir {
+            let options = fields.next().ok_or_else(invalid)?;
+            if verified || !options.split(',').any(|flag| flag == "ro") {
+                return Err(missing_export());
+            }
+            verified = true;
+        }
+        if let Ok(suffix) = dir.strip_prefix(&point) {
+            let depth = point.as_os_str().len();
+            if covering
+                .as_ref()
+                .is_none_or(|(previous, _)| depth >= *previous)
+            {
+                covering = Some((depth, (device, unescape(root).join(suffix))));
+            }
+        } else if point.starts_with(dir) {
+            paths.push((device, unescape(root)));
+        }
+    }
+    if require_read_only_mount && !verified {
+        return Err(missing_export());
+    }
+    paths.push(covering.ok_or_else(invalid)?.1);
+    Ok(paths)
+}
+
 /// Undoes mountinfo's octal escapes (`\040` for a space).
-fn unescape(field: &str) -> PathBuf {
+fn unescape(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStringExt as _;
-    let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(byte) = field
+        if let Some(byte) = bytes
             .get(i + 1..i + 4)
             .filter(|_| bytes[i] == b'\\')
-            .and_then(|o| u8::from_str_radix(o, 8).ok())
+            .and_then(|o| u8::from_str_radix(str::from_utf8(o).ok()?, 8).ok())
         {
             out.push(byte);
             i += 4;
@@ -274,36 +586,10 @@ fn unescape(field: &str) -> PathBuf {
     PathBuf::from(OsString::from_vec(out))
 }
 
-/// Lazily detaches whatever is mounted at `dir`; true when something was.
-async fn unmount_stale(dir: &Path) -> bool {
-    let result = if nix::unistd::geteuid().is_root() {
-        umount2(dir, MntFlags::MNT_DETACH).map_err(std::io::Error::from)
-    } else {
-        tokio::process::Command::new("fusermount3")
-            .arg("-uqz")
-            .arg(dir)
-            .status()
-            .await
-            // Quiet mode exits non-zero when nothing is mounted.
-            .and_then(|s| {
-                s.success()
-                    .then_some(())
-                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))
-            })
-    };
-    match result {
-        Ok(()) => true,
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) => false,
-        Err(error) => {
-            debug!(path = %dir.display(), reason = %error, "stale FUSE unmount failed");
-            false
-        }
-    }
-}
-
-/// Applies readahead and background limits through sysfs. Best effort: a
-/// container's read-only `/sys` keeps the kernel's readahead. Returns what the kernel
-/// ended up with.
+/// Applies readahead through sysfs. Best effort: a container's read-only `/sys` keeps
+/// the kernel's readahead. The background limits came with INIT; fusectl only reads them
+/// back. Returns what the kernel ended up with and warns when the background limits are
+/// not the ones INIT asked for.
 async fn tune(config: &Config) -> Kernel {
     let dev = match tokio::fs::metadata(&config.mount_dir).await {
         Ok(meta) => meta.dev(),
@@ -336,19 +622,8 @@ async fn tune(config: &Config) -> Kernel {
         connection.join("max_background"),
         connection.join("congestion_threshold"),
     );
-    let written = async {
-        tokio::fs::write(&background, config.max_background.to_string()).await?;
-        let threshold = u32::from(config.max_background) * 3 / 4;
-        tokio::fs::write(&congestion, threshold.to_string()).await
-    };
-    if let Err(error) = written.await {
-        warn!(
-            reason = %error,
-            "FUSE background limits could not all be set from this process; fusectl must be \
-             accessible and writable; in rootful Docker use `cap_add: [SYS_ADMIN]`; \
-             rootless Docker may need host-side tuning by an administrator"
-        );
-    }
+    let requested_bg = NonZeroU16::new(config.max_background).unwrap_or(DEFAULT_MAX_BACKGROUND);
+    let requested = (requested_bg.get(), congestion_threshold(requested_bg).get());
     let kernel = Kernel {
         read_ahead_kb: read_number(Path::new(&readahead)).await,
         max_background: read_number(&background).await,
@@ -356,12 +631,54 @@ async fn tune(config: &Config) -> Kernel {
         connection: Some(connection),
     };
     info!(
-        read_ahead_kb = kernel.read_ahead_kb,
-        max_background = kernel.max_background,
-        congestion_threshold = kernel.congestion_threshold,
+        read_ahead_kb = %known(kernel.read_ahead_kb),
+        max_background = %known(kernel.max_background),
+        congestion_threshold = %known(kernel.congestion_threshold),
+        requested_max_background = requested.0,
+        requested_congestion_threshold = requested.1,
         "FUSE kernel limits"
     );
+    if let (Some(background), Some(congestion)) =
+        (kernel.max_background, kernel.congestion_threshold)
+        && (background != u32::from(requested.0) || congestion != u32::from(requested.1))
+    {
+        let caps = (
+            read_number::<u32>(Path::new("/sys/module/fuse/parameters/max_user_bgreq")).await,
+            read_number::<u32>(Path::new("/sys/module/fuse/parameters/max_user_congthresh")).await,
+        );
+        let capped = caps.0.is_some_and(|cap| cap < u32::from(requested.0))
+            || caps.1.is_some_and(|cap| cap < u32::from(requested.1));
+        let reason = if capped {
+            "without CAP_SYS_ADMIN the kernel caps them at the `fuse.max_user_bgreq` and \
+             `fuse.max_user_congthresh` module parameters; raise those on the host \
+             (/sys/module/fuse/parameters), or in rootful Docker use `cap_add: [SYS_ADMIN]`"
+        } else {
+            "the kernel kept other limits"
+        };
+        warn!(
+            requested_max_background = requested.0,
+            requested_congestion_threshold = requested.1,
+            max_background = background,
+            congestion_threshold = congestion,
+            reason,
+            "FUSE background limits are not the configured ones, which can slow playback"
+        );
+    }
     kernel
+}
+
+/// The kernel starts throttling background requests at three quarters of the limit, and
+/// at least at 1: Linux ignores a threshold of 0 in INIT and keeps its default of 9, above
+/// a limit of 1.
+fn congestion_threshold(max_background: NonZeroU16) -> NonZeroU16 {
+    let value = u16::try_from(u32::from(max_background.get()) * 3 / 4)
+        .expect("three quarters of a u16 is at most u16::MAX")
+        .max(1);
+    NonZeroU16::new(value).expect("clamped to at least 1")
+}
+
+fn known<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
 }
 
 async fn read_number<T: std::str::FromStr>(path: &Path) -> Option<T> {
@@ -387,7 +704,7 @@ fn page_size() -> Option<u64> {
 }
 
 /// A container's `/sys` lacks the FUSE control filesystem, but with `SYS_ADMIN` it can
-/// mount its own, which accepts the background limits.
+/// mount its own, which shows the background limits.
 fn connection_dir(id: u64) -> PathBuf {
     let host = PathBuf::from(format!("/sys/fs/fuse/connections/{id}"));
     if host.exists() || !nix::unistd::geteuid().is_root() {
@@ -409,10 +726,11 @@ fn connection_dir(id: u64) -> PathBuf {
 
 struct Fs {
     vfs: Arc<Vfs>,
+    invalidator: Arc<Invalidator>,
     uid: u32,
     gid: u32,
-    inodes: Mutex<Inodes>,
-    handles: Mutex<HashMap<u64, Handle>>,
+    inodes: Arc<Mutex<Inodes>>,
+    handles: Arc<Mutex<HashMap<u64, Handle>>>,
     next_fh: AtomicU64,
     /// Whether the hint about readers in other PID namespaces was logged.
     hinted: AtomicBool,
@@ -423,6 +741,16 @@ struct Fs {
     /// How far ahead of its handle a read waits for the reads before it.
     order_span: u64,
     epoch_times: bool,
+    /// Background requests the INIT reply asks the kernel to keep in flight.
+    max_background: u16,
+    /// Dropped last so teardown waiters resume only after `handles`, `inodes` and `vfs` drop.
+    _closed: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for Fs {
+    fn drop(&mut self) {
+        self.invalidator.stopped(&self.inodes);
+    }
 }
 
 #[derive(Clone)]
@@ -436,6 +764,7 @@ enum Handle {
 
 struct OpenFile<R = File> {
     path: Arc<str>,
+    fence: Option<ReadFence>,
     /// `None` once a read was cut short mid-way (interrupt or panic): the reader's state is
     /// unknown, so later reads fail rather than return wrong bytes.
     reader: tokio::sync::Mutex<Option<R>>,
@@ -448,6 +777,33 @@ struct OpenFile<R = File> {
     moved: Notify,
     /// Lists reads in progress for live status.
     session: Option<Arc<infinidysk_vfs::Session>>,
+    /// Failed reads on this handle. Players retry a failed read many times, so only the
+    /// first logs a warning and the rest log at debug.
+    read_failures: AtomicU64,
+}
+
+struct ReplyBytes {
+    data: Bytes,
+    _lease: ReadLease,
+}
+
+impl AsRef<[u8]> for ReplyBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+fn data_reply(buf: BytesMut, lease: Option<ReadLease>) -> ReplyData {
+    let data = buf.freeze();
+    // fuse3 borrows these bytes through its awaited response write, including clones.
+    let data = match lease {
+        Some(lease) => Bytes::from_owner(ReplyBytes {
+            data,
+            _lease: lease,
+        }),
+        None => data,
+    };
+    ReplyData { data }
 }
 
 /// A read's place among those waiting on its handle; leaves on drop.
@@ -480,7 +836,11 @@ impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
         offset: u64,
         size: u32,
         arrived: Instant,
-    ) -> std::io::Result<BytesMut> {
+    ) -> std::io::Result<ReplyData> {
+        let lease = match &self.fence {
+            Some(fence) => Some(fence.try_read()?),
+            None => None,
+        };
         let listed = self
             .session
             .as_ref()
@@ -489,7 +849,7 @@ impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
         if let Some(listed) = listed {
             listed.end(result.as_ref().ok().map(BytesMut::len));
         }
-        result
+        result.map(|buf| data_reply(buf, lease))
     }
 
     async fn read_listed(
@@ -614,6 +974,7 @@ struct Inodes {
     next: Inode,
     by_ino: HashMap<Inode, (Arc<str>, u64)>,
     by_path: HashMap<Arc<str>, Inode>,
+    owners: HashMap<Inode, ReadFence>,
 }
 
 impl Inodes {
@@ -645,6 +1006,7 @@ impl Inodes {
             *lookups = lookups.saturating_sub(n);
             if *lookups == 0 {
                 self.by_path.remove(path);
+                self.owners.remove(&ino);
                 self.by_ino.remove(&ino);
             }
         }
@@ -711,18 +1073,23 @@ fn process(tid: u32) -> Option<Process> {
         name
     } else {
         // A thread may rename itself; the process goes by its main thread's name.
+        // Keep trailing spaces: `untruncated` needs the kernel's length.
         read_proc(&format!("/proc/{pid}/comm"))
-            .map(|comm| comm.trim_end().to_owned())
-            .filter(|comm| !comm.is_empty())
+            .map(|comm| comm.strip_suffix('\n').unwrap_or(&comm).to_owned())
+            .filter(|comm| !comm.trim_end().is_empty())
             .unwrap_or(name)
     };
+    let name = untruncated(pid, &name);
     // Threads share their process's parent.
     let parent = HELPERS
         .contains(&name.as_str())
         .then(|| {
             parent_app(pid, parse_ppid(&status), |p| {
                 let status = read_proc(&format!("/proc/{p}/status"))?;
-                Some((parse_status(&status)?.0, parse_ppid(&status)))
+                Some((
+                    untruncated(p, &parse_status(&status)?.0),
+                    parse_ppid(&status),
+                ))
             })
         })
         .flatten();
@@ -754,6 +1121,40 @@ fn parent_app(
     None
 }
 
+/// `comm` for `pid`, or the full name when the kernel may have cut it short. `comm` is
+/// as the kernel wrote it, trailing spaces included; the result is trimmed.
+fn untruncated(pid: u32, comm: &str) -> String {
+    if !maybe_cut(comm) {
+        return comm.trim_end().to_owned();
+    }
+    let cmdline = read_proc(&format!("/proc/{pid}/cmdline"));
+    full_name(comm, cmdline.as_deref())
+}
+
+/// The file name of `argv[0]` when `comm` fills the kernel's limit and that file name
+/// starts with it; `comm` otherwise, so a process that rewrote its arguments keeps it.
+/// `comm` keeps its trailing spaces; the result is trimmed.
+fn full_name(comm: &str, cmdline: Option<&str>) -> String {
+    if !maybe_cut(comm) {
+        return comm.trim_end().to_owned();
+    }
+    // The cut can split a UTF-8 character (decoded lossily as U+FFFD) or end in a space.
+    let prefix =
+        comm.trim_end_matches(|c: char| c == char::REPLACEMENT_CHARACTER || c.is_whitespace());
+    cmdline
+        .and_then(|cmdline| cmdline.split('\0').next())
+        .and_then(|argv0| argv0.rsplit('/').next())
+        .filter(|name| name.len() > prefix.len() && name.starts_with(prefix))
+        .map_or_else(|| comm.trim_end().to_owned(), str::to_owned)
+}
+
+/// Whether the kernel may have cut `comm`, read untrimmed so a cut that ended in a space
+/// still fills the limit. Lossy decoding and `status` escapes only add bytes, so a full
+/// name never reads shorter than the limit.
+const fn maybe_cut(comm: &str) -> bool {
+    comm.len() >= COMM_MAX
+}
+
 fn read_proc(path: &str) -> Option<String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -764,15 +1165,17 @@ fn read_proc(path: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// `Name` and `Tgid` (the process id) from `/proc/<tid>/status`.
+/// `Name` and `Tgid` (the process id) from `/proc/<tid>/status`. The name keeps its
+/// trailing spaces so [`untruncated`] sees the kernel's length.
 fn parse_status(status: &str) -> Option<(String, u32)> {
     let field = |key: &str| {
         status
             .lines()
             .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
-            .map(str::trim)
     };
-    Some((field("Name")?.to_owned(), field("Tgid")?.parse().ok()?))
+    let name = field("Name")?;
+    let name = name.strip_prefix('\t').unwrap_or_else(|| name.trim_start());
+    Some((name.to_owned(), field("Tgid")?.trim().parse().ok()?))
 }
 
 /// `PPid` from `/proc/<tid>/status`.
@@ -822,24 +1225,36 @@ fn child_path(parent: &str, name: &OsStr) -> Result<String> {
 }
 
 impl Fs {
-    fn new(vfs: Arc<Vfs>, uid: u32, gid: u32, stopping: CancellationToken) -> Self {
+    fn new(
+        vfs: Arc<Vfs>,
+        invalidator: Arc<Invalidator>,
+        uid: u32,
+        gid: u32,
+        stopping: CancellationToken,
+        closed: Option<oneshot::Sender<()>>,
+    ) -> Self {
         let root: Arc<str> = "/".into();
         Self {
             vfs,
+            invalidator,
             uid,
             gid,
-            inodes: Mutex::new(Inodes {
+            inodes: Arc::new(Mutex::new(Inodes {
                 next: ROOT + 1,
                 by_ino: HashMap::from([(ROOT, (Arc::clone(&root), 1))]),
                 by_path: HashMap::from([(root, ROOT)]),
-            }),
-            handles: Mutex::new(HashMap::new()),
+                owners: HashMap::new(),
+            })),
+            handles: Arc::new(Mutex::new(HashMap::new())),
             next_fh: AtomicU64::new(1),
             hinted: AtomicBool::new(false),
             live: Mutex::new(HashMap::new()),
             stopping,
             order_span: 0,
             epoch_times: false,
+            // The kernel's own default until the mount sets the configured limit.
+            max_background: DEFAULT_MAX_BACKGROUND.get(),
+            _closed: closed,
         }
     }
 
@@ -957,28 +1372,100 @@ impl Fs {
         caller_label(process, tid, req.uid, req.gid)
     }
 
-    async fn delete(&self, parent: Inode, name: &OsStr) -> Result<()> {
+    async fn delete(&self, req: &Request, parent: Inode, name: &OsStr, is_dir: bool) -> Result<()> {
         let path = child_path(&self.path(parent)?, name)?;
-        self.node(&path).await?;
         if self
             .vfs
             .remove_completed_link(&path)
             .await
             .map_err(|error| {
-                warn!(reason=%error,"FUSE completed-pointer removal failed");
+                warn!(reason = %error, "FUSE completed-pointer removal failed");
                 Errno::from(libc::EIO)
             })?
         {
-            Ok(())
-        } else {
-            Err(libc::EROFS.into())
+            return Ok(());
+        }
+        let node = self.node(&path).await?;
+        if !matches!(node, Node::Item(_)) {
+            return if self.vfs.delete_link(&node).await {
+                Ok(())
+            } else {
+                Err(libc::EROFS.into())
+            };
+        }
+        if !self.vfs.can_remove() {
+            return Err(libc::EROFS.into());
+        }
+        match (is_dir, node.kind() == Kind::Dir) {
+            (false, true) => return Err(libc::EISDIR.into()),
+            (true, false) => return Err(libc::ENOTDIR.into()),
+            _ => {}
+        }
+        let client = self.caller(req).await;
+        match self.vfs.remove(&node, false, Delivery::Fuse, &client).await {
+            Ok(Removal::Removed) => Ok(()),
+            Ok(Removal::NotFound) => Err(libc::ENOENT.into()),
+            Ok(Removal::ReadOnly) => Err(libc::EROFS.into()),
+            Ok(Removal::Refused(reason)) => {
+                debug!(%path, %client, reason, "refused a FUSE delete");
+                Err(libc::EACCES.into())
+            }
+            Ok(Removal::NotEmpty) => {
+                debug!(
+                    %path,
+                    %client,
+                    reason = "folder is not empty",
+                    "refused a FUSE delete"
+                );
+                Err(libc::ENOTEMPTY.into())
+            }
+            Ok(Removal::NotReady) => {
+                debug!(
+                    %path,
+                    %client,
+                    reason = "which categories the Arrs use is not known yet",
+                    "refused a FUSE delete"
+                );
+                Err(libc::EAGAIN.into())
+            }
+            Ok(Removal::Busy) => {
+                debug!(
+                    %path,
+                    %client,
+                    reason = "the file is being read",
+                    "refused a FUSE delete"
+                );
+                Err(libc::EBUSY.into())
+            }
+            Err(error) => {
+                warn!(%path, %client, reason = %error, "FUSE delete failed");
+                Err(libc::EIO.into())
+            }
         }
     }
 
     fn attr(&self, ino: Inode, node: &Node) -> FileAttr {
+        if let Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) = node
+            && node.kind() == Kind::File
+            && let Some(fence) = self.vfs.coordinated_fence(item.id)
+        {
+            let mut inodes = lock(&self.inodes);
+            if inodes.by_ino.contains_key(&ino) {
+                inodes.owners.insert(ino, fence);
+            }
+        }
         let (kind, perm, nlink) = match node.kind() {
             // Owner- and group-writable so the kernel lets apps delete links in it.
             Kind::Dir if matches!(node, Node::Links(Some(_))) => (FileType::Directory, 0o775, 2),
+            // With `client-delete` on, categories and download folders under `/content` are
+            // writable so the kernel forwards `unlink` and `rmdir`; `/content` stays `0o555`
+            // so categories cannot be removed.
+            Kind::Dir
+                if self.vfs.can_remove()
+                    && matches!(node, Node::Item(item) if item.path.starts_with("/content/")) =>
+            {
+                (FileType::Directory, 0o775, 2)
+            }
             Kind::Dir => (FileType::Directory, 0o555, 2),
             // Writable mode so .NET apps (Arr) never see ReadOnly and chmod before a move.
             Kind::File => (FileType::RegularFile, 0o644, 1),
@@ -1008,17 +1495,30 @@ impl Fs {
 
 #[allow(clippy::unused_async_trait_impl)] // The trait is async; sync bodies read clearer than `ready()`.
 impl Filesystem for Fs {
+    async fn ready(&self, notify: infinidysk_fuse::notify::Notify) {
+        self.invalidator.ready(
+            notify,
+            Arc::clone(&self.inodes),
+            Arc::clone(&self.handles),
+            self.stopping.clone(),
+        );
+    }
     async fn init(&self, _req: Request) -> Result<ReplyInit> {
         // Writes always fail, so the write size is moot; any valid value will do.
-        // ponytail: keep INIT limits at 12/9 until `tune` applies config via fusectl.
-        // To avoid that startup window and support unwritable fusectl, pass both
-        // configured limits through `ReplyInit`; keep readahead tuning in sysfs.
-        Ok(ReplyInit::new(
-            NonZeroU32::MIN.saturating_add(128 * 1024 - 1),
-        ))
+        let mut reply = ReplyInit::new(NonZeroU32::MIN.saturating_add(128 * 1024 - 1));
+        // The kernel takes the limits from INIT, so they hold from the first read and
+        // need no writable fusectl. Without CAP_SYS_ADMIN it caps them at the
+        // `fuse.max_user_bgreq` and `fuse.max_user_congthresh` module parameters, the same
+        // caps a fusectl write gets.
+        if let Some(max_background) = NonZeroU16::new(self.max_background) {
+            reply.max_background = Some(max_background);
+            reply.congestion_threshold = Some(congestion_threshold(max_background));
+        }
+        Ok(reply)
     }
 
     async fn destroy(&self, _req: Request) {
+        self.invalidator.stopped(&self.inodes);
         let open_handles = lock(&self.handles).len();
         info!(open_handles, "FUSE session closed");
     }
@@ -1109,13 +1609,13 @@ impl Filesystem for Fs {
 
     async fn unlink(&self, req: Request, parent: Inode, name: &OsStr) -> Result<()> {
         let started = Instant::now();
-        let result = guarded("unlink", self.delete(parent, name)).await;
+        let result = guarded("unlink", self.delete(&req, parent, name, false)).await;
         self.traced(&req, "unlink", parent, None, Some(name), started, result)
     }
 
     async fn rmdir(&self, req: Request, parent: Inode, name: &OsStr) -> Result<()> {
         let started = Instant::now();
-        let result = guarded("rmdir", self.delete(parent, name)).await;
+        let result = guarded("rmdir", self.delete(&req, parent, name, true)).await;
         self.traced(&req, "rmdir", parent, None, Some(name), started, result)
     }
 
@@ -1211,6 +1711,12 @@ impl Filesystem for Fs {
                 return Err(Errno::new_is_dir());
             }
             let attr = self.attr(inode, &node);
+            let fence = match &node {
+                Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) => {
+                    self.vfs.coordinated_fence(item.id)
+                }
+                _ => None,
+            };
             let origin = Origin {
                 delivery: Delivery::Fuse,
                 client: self.caller(&req).await,
@@ -1220,12 +1726,14 @@ impl Filesystem for Fs {
                 Err(infinidysk_vfs::Error::Repairing) => return Err(libc::EAGAIN.into()),
                 Ok(Some(reader)) => OpenFile {
                     path,
+                    fence,
                     session: reader.session().cloned(),
                     reader: tokio::sync::Mutex::new(Some(reader)),
                     pos: AtomicU64::new(0),
                     waiting: Mutex::new(Vec::new()),
                     order_span: self.order_span,
                     moved: Notify::new(),
+                    read_failures: AtomicU64::new(0),
                 },
                 Ok(None) => return Err(Errno::new_not_exist()),
                 Err(error) => {
@@ -1265,16 +1773,21 @@ impl Filesystem for Fs {
             file.read(req.unique, offset, size, started)
                 .await
                 .map_err(|error| {
-                    warn!(path = &*file.path, offset, reason = %error, "FUSE read failed");
+                    let earlier = file.read_failures.fetch_add(1, Ordering::Relaxed);
+                    if earlier == 0 {
+                        warn!(path = &*file.path, offset, reason = %error, "FUSE read failed; repeats on this open file log at debug");
+                    } else {
+                        debug!(path = &*file.path, offset, earlier, reason = %error, "FUSE read failed again");
+                    }
                     Errno::from(libc::EIO)
                 })
         };
         let result = guarded("read", self.interruptible(&req, read)).await;
         // Reads waiting their turn recheck however this one ended.
         file.moved.notify_waiters();
-        let buf = result?;
-        trace!(target: OPS, op = "read", path = &*file.path, offset, bytes = buf.len(), us = started.elapsed().as_micros());
-        Ok(ReplyData { data: buf.freeze() })
+        let reply = result?;
+        trace!(target: OPS, op = "read", path = &*file.path, offset, bytes = reply.data.len(), us = started.elapsed().as_micros());
+        Ok(reply)
     }
 
     /// Ends a read or open of a dying caller with `EINTR`. Anything else, including a
@@ -1426,12 +1939,80 @@ const fn ttls(node: &Node) -> (Duration, Duration) {
 
 /// Unix milliseconds for `node`'s times; `epoch` zeroes media files and leaves the rest.
 fn modified(node: &Node, epoch: bool) -> i64 {
-    let media = matches!(node, Node::Item(_) | Node::IdFile(_)) && node.kind() == Kind::File;
+    let media = matches!(node, Node::Item(_) | Node::IdFile(_) | Node::LegacyFile(_))
+        && node.kind() == Kind::File;
     if epoch && media { 0 } else { node.modified() }
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_cloned_read_reply_keeps_publication_waiting_until_its_bytes_are_released() {
+        use infinidysk_core::ItemId;
+        use infinidysk_db::Db;
+        use infinidysk_nntp::Client;
+        use infinidysk_stream::Budget;
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let vfs = Vfs::new(
+            db.clone(),
+            Arc::new(Client::new([])),
+            Budget::new(16_384),
+            0,
+            "/mnt",
+        );
+        let item = ItemId::new();
+        let fence = vfs.read_fence(item);
+        let open = |fence| OpenFile {
+            path: "source.bin".into(),
+            fence: Some(fence),
+            reader: tokio::sync::Mutex::new(Some(std::io::Cursor::new(b"read bytes".to_vec()))),
+            pos: AtomicU64::new(0),
+            waiting: Mutex::new(Vec::new()),
+            order_span: 1 << 20,
+            moved: Notify::new(),
+            session: None,
+            read_failures: AtomicU64::new(0),
+        };
+        let file = open(fence.clone());
+        let writing = fence.write().await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                file.read(1, 0, 10, Instant::now())
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        drop(writing);
+        let reply = file.read(2, 0, 10, Instant::now()).await.unwrap();
+        let clone = reply.data.clone();
+        let slice = clone.slice(1..5);
+        drop(reply);
+        drop(clone);
+        drop(file);
+        drop(fence);
+        let publisher = vfs.read_fence(item);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), publisher.write())
+                .await
+                .is_err()
+        );
+        assert_eq!(slice.as_ref(), b"ead ");
+        drop(slice);
+        let write = tokio::time::timeout(Duration::from_secs(1), publisher.write())
+            .await
+            .unwrap();
+        drop(write);
+        let file = open(publisher.clone());
+        *file.reader.lock().await = None;
+        assert!(file.read(3, 0, 10, Instant::now()).await.is_err());
+        let write = tokio::time::timeout(Duration::from_secs(1), publisher.write())
+            .await
+            .unwrap();
+        drop(write);
+        db.close().await;
+    }
     use super::*;
 
     async fn test_fs() -> Fs {
@@ -1443,9 +2024,11 @@ mod tests {
                 1 << 20,
                 "/mnt",
             )),
+            Arc::new(Invalidator::default()),
             0,
             0,
             CancellationToken::new(),
+            None,
         )
     }
 
@@ -1495,9 +2078,22 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::significant_drop_tightening)] // Filesystem owns the inode table borrowed through the final assertions.
     async fn init_and_batch_forget_preserve_limits_and_live_lookups() {
-        let fs = test_fs().await;
+        let mut fs = test_fs().await;
+        fs.max_background = 64;
         let reply = fs.init(Request::default()).await.unwrap();
         assert_eq!(reply.max_write.get(), 128 * 1024);
+        assert_eq!(reply.max_background, NonZeroU16::new(64));
+        assert_eq!(reply.congestion_threshold, NonZeroU16::new(48));
+        fs.max_background = 1;
+        let reply = fs.init(Request::default()).await.unwrap();
+        assert_eq!(reply.max_background, NonZeroU16::new(1));
+        assert_eq!(
+            reply.congestion_threshold,
+            NonZeroU16::new(1),
+            "Linux ignores 0 and keeps 9"
+        );
+        fs.max_background = 0;
+        let reply = fs.init(Request::default()).await.unwrap();
         assert_eq!(reply.max_background, None);
         assert_eq!(reply.congestion_threshold, None);
 
@@ -1524,6 +2120,94 @@ mod tests {
         assert!(!table.by_path.contains_key("/retained"));
         assert!(!table.by_path.contains_key("/forgotten"));
         drop(table);
+    }
+
+    #[tokio::test]
+    async fn unmount_retries_busy_until_detached_or_budget_expires() {
+        let busy = || std::io::Error::from_raw_os_error(libc::EBUSY);
+
+        // Transient EBUSY retries on the same handle and reports busy only once.
+        let mut remaining_busy: usize = 2;
+        let mut first_busy: usize = 0;
+        let attempts = tokio::time::timeout(
+            Duration::from_secs(1),
+            unmount_with_retry(
+                &mut remaining_busy,
+                Duration::from_secs(1),
+                Duration::from_millis(1),
+                |left| {
+                    Box::pin(async move {
+                        if *left > 0 {
+                            *left -= 1;
+                            Err(busy())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                },
+                |error| {
+                    assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
+                    first_busy += 1;
+                },
+            ),
+        )
+        .await
+        .expect("transient EBUSY finishes quickly")
+        .expect("retry succeeds once busy clears");
+        assert_eq!(attempts, 3);
+        assert_eq!(first_busy, 1);
+
+        // Persistent EBUSY stops once the budget expires.
+        let mut calls: usize = 0;
+        let mut first_busy: usize = 0;
+        let (error, attempts) = tokio::time::timeout(
+            Duration::from_secs(1),
+            unmount_with_retry(
+                &mut calls,
+                Duration::from_millis(25),
+                Duration::from_millis(5),
+                |count| {
+                    Box::pin(async move {
+                        *count += 1;
+                        Err(busy())
+                    })
+                },
+                |_| first_busy += 1,
+            ),
+        )
+        .await
+        .expect("persistent EBUSY respects budget")
+        .expect_err("persistent EBUSY returns an error");
+        assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
+        assert_eq!(attempts, calls);
+        assert!(attempts >= 2, "must retry before giving up");
+        assert_eq!(first_busy, 1);
+
+        // Non-EBUSY errors stop immediately without retrying.
+        let mut calls: usize = 0;
+        let mut first_busy: usize = 0;
+        let (error, attempts) = tokio::time::timeout(
+            Duration::from_millis(200),
+            unmount_with_retry(
+                &mut calls,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+                |count| {
+                    Box::pin(async move {
+                        *count += 1;
+                        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                    })
+                },
+                |_| first_busy += 1,
+            ),
+        )
+        .await
+        .expect("non-EBUSY fails without waiting for retry interval")
+        .expect_err("non-EBUSY returns an error");
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(attempts, 1);
+        assert_eq!(calls, 1);
+        assert_eq!(first_busy, 0);
     }
 
     #[test]
@@ -1580,11 +2264,122 @@ mod tests {
     }
 
     #[test]
+    fn containers_are_told_apart_by_their_signals() {
+        let k8s = Some(OsStr::new("10.43.0.1"));
+        assert_eq!(container(k8s, false, None), Some(Container::Kubernetes));
+        // Kubernetes on a Docker runtime still needs the Kubernetes remedy.
+        assert_eq!(container(k8s, true, None), Some(Container::Kubernetes));
+        assert_eq!(container(Some(OsStr::new("")), false, None), None);
+        assert_eq!(container(None, true, None), Some(Container::Docker));
+        let lxc = b"PATH=/usr/bin\0container=lxc\0HOME=/\0";
+        assert_eq!(container(None, false, Some(lxc)), Some(Container::Other));
+        assert_eq!(
+            container(None, false, Some(b"container=systemd-nspawn")),
+            Some(Container::Other)
+        );
+        assert_eq!(
+            container(None, false, Some(b"PATH=/usr/bin\0HOME=/\0")),
+            None
+        );
+        assert_eq!(container(None, false, None), None);
+    }
+
+    #[test]
+    fn a_malformed_init_environ_is_no_container() {
+        for environ in [
+            &b""[..],
+            b"\0\0\0",
+            b"\xff\xfe\x00container",
+            b"container=\0",
+            b"xcontainer=lxc\0",
+            b"PATH=/bin container=lxc",
+        ] {
+            assert_eq!(container(None, false, Some(environ)), None, "{environ:?}");
+        }
+    }
+
+    #[test]
+    fn bind_of_a_category_aliases_the_export_even_without_a_shared_parent() {
+        let table = "1 0 0:1 / / rw - overlay overlay rw\n\
+                     2 1 8:1 /data /source ro - ext4 /dev/sda1 ro\n\
+                     3 1 8:1 /data/export\\040dir/category /copy/category rw - ext4 /dev/sda1 rw\n\
+                     4 1 8:1 /data/export\\040dir2 /sibling rw - ext4 /dev/sda1 rw\n\
+                     5 1 8:2 /data/export\\040dir /other rw - ext4 /dev/sdb1 rw\n";
+        let export = Path::new("/source/export dir");
+        for alias in ["/copy/category", "/copy/category/sub", "/copy"] {
+            assert!(trees_overlap(table, export, Path::new(alias), false).unwrap());
+        }
+        for copy in ["/sibling", "/other"] {
+            assert!(!trees_overlap(table, export, Path::new(copy), false).unwrap());
+        }
+        assert!(trees_overlap("", export, Path::new("/copy"), false).is_err());
+    }
+
+    #[test]
+    fn container_export_requires_its_own_read_only_mount() {
+        let table = "1 0 0:1 / / ro - overlay overlay ro\n\
+                     2 1 8:1 /data /export ro,nosuid - ext4 /dev/sda1 rw\n\
+                     3 1 8:1 /data/category /copy/category rw - ext4 /dev/sda1 rw\n\
+                     4 1 8:1 /data /writable rw - ext4 /dev/sda1 rw\n";
+        let copy = Path::new("/copy");
+        for path in ["/mnt", "/writable", "/export/category"] {
+            assert!(trees_overlap(table, Path::new(path), copy, true).is_err());
+        }
+        let export = Path::new("/export");
+        assert!(trees_overlap(table, export, copy, true).unwrap());
+        assert!(!trees_overlap(table, export, Path::new("/independent"), true).unwrap());
+        assert!(!trees_overlap(table, Path::new("/mnt"), copy, false).unwrap());
+    }
+
+    #[test]
+    fn only_a_private_mount_in_a_container_needs_a_remedy() {
+        let private = "22 1 0:21 / / rw - overlay overlay rw\n\
+                       30 22 8:1 /mnt /mnt rw - ext4 /dev/sda1 rw\n";
+        let bidirectional = "22 1 0:21 / / rw - overlay overlay rw\n\
+                             30 22 8:1 /mnt /mnt rw shared:3 - ext4 /dev/sda1 rw\n";
+        let dir = Path::new("/mnt/infinidysk");
+        let k8s = container(Some(OsStr::new("10.43.0.1")), false, None).unwrap();
+        let remedy = private_remedy(k8s, private, dir).unwrap();
+        assert!(
+            remedy.contains("`mountPropagation: Bidirectional`"),
+            "{remedy}"
+        );
+        assert!(
+            remedy.contains("`securityContext.privileged: true`"),
+            "{remedy}"
+        );
+        assert!(!remedy.contains(":rshared"), "{remedy}");
+        assert_eq!(private_remedy(k8s, bidirectional, dir), None);
+        // Unknown propagation: no mount holds the path, or mountinfo was empty.
+        assert_eq!(private_remedy(k8s, "", dir), None);
+        assert_eq!(private_remedy(k8s, "garbage\n", dir), None);
+
+        let docker = container(None, true, None).unwrap();
+        assert_eq!(
+            private_remedy(docker, private, dir),
+            Some(
+                "bind its parent directory with `:rshared` (e.g. `/mnt:/mnt:rshared`) so the \
+                 host and other containers see it"
+            )
+        );
+        assert_eq!(private_remedy(docker, bidirectional, dir), None);
+
+        let other = container(None, false, Some(b"container=lxc\0")).unwrap();
+        let remedy = private_remedy(other, private, dir).unwrap();
+        assert!(remedy.contains(":rshared") && remedy.contains("mountPropagation: Bidirectional"));
+    }
+
+    #[test]
     fn callers_are_named_by_process_or_by_ids() {
         let status =
             "Name:\tPlex Transcoder\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t412\nPid:\t419\n";
         assert_eq!(parse_status(status), Some(("Plex Transcoder".into(), 412)));
         assert_eq!(parse_status("Name:\tx\n"), None);
+        assert_eq!(
+            parse_status("Name:\tMedia Server   \nTgid:\t7\n"),
+            Some(("Media Server   ".into(), 7)),
+            "trailing spaces stay for the length check"
+        );
         assert_eq!(
             caller_label(Some(named("player\u{1b}[31m", 412, None)), 419, 1000, 100),
             "player[31m (pid 412, tid 419) \u{b7} uid 1000 gid 100"
@@ -1721,7 +2516,61 @@ mod tests {
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
         let mine = parse_status(&read_proc(&format!("/proc/{me}/status")).unwrap()).unwrap();
-        assert_eq!(found.parent, Some(mine.0));
+        // The test binary's name passes the kernel's 15-byte limit, so the lookup reads it
+        // back from argv[0]; expect the same name.
+        assert_eq!(found.parent, Some(untruncated(me, &mine.0)));
+    }
+
+    #[test]
+    fn cut_names_take_the_file_name_of_argv0() {
+        let cmdline = Some("/usr/lib/mediaserver/Media Server Main\0--flag\0");
+        assert_eq!(full_name("Media Server Ma", cmdline), "Media Server Main");
+        assert_eq!(
+            full_name("Media Server Ma", Some("Media Server Main")),
+            "Media Server Main",
+            "argv[0] without a directory"
+        );
+        assert_eq!(
+            full_name("short", Some("/bin/shortened\0")),
+            "short",
+            "a name under the limit is whole"
+        );
+        assert_eq!(
+            full_name("worker-process-", Some("/usr/bin/supervisor\0")),
+            "worker-process-",
+            "argv[0] of another program keeps comm"
+        );
+        assert_eq!(full_name("worker-process-", None), "worker-process-");
+        assert_eq!(
+            full_name("Media Server \u{FFFD}", Some("/opt/Media Server Ünïcode\0")),
+            "Media Server Ünïcode",
+            "a cut inside a multibyte character still finds argv[0]"
+        );
+        assert_eq!(
+            full_name("Media Server", Some("/opt/Media Server Main\0")),
+            "Media Server",
+            "a 12-byte name is whole"
+        );
+        assert_eq!(
+            full_name("Media Servers1 ", Some("/opt/Media Servers1 Main\0")),
+            "Media Servers1 Main",
+            "a cut that ended in a space keeps its length"
+        );
+        assert_eq!(
+            full_name("Media Server   ", Some("/opt/Media Server   Main\0")),
+            "Media Server   Main",
+            "a cut that ended in several spaces keeps its length"
+        );
+        assert_eq!(
+            full_name("worker-process", Some("/opt/worker-process-full\0")),
+            "worker-process",
+            "a 14-byte name is whole"
+        );
+        assert_eq!(full_name("worker-process-", Some("")), "worker-process-");
+        assert_eq!(
+            full_name("worker-process-", Some("/bin/worker-process-\0")),
+            "worker-process-"
+        );
     }
 
     #[test]
@@ -1767,12 +2616,14 @@ mod tests {
     async fn a_read_waiting_its_turn_goes_once_the_reader_frees_without_a_read_ending() {
         let file = Arc::new(OpenFile {
             path: "f".into(),
+            fence: None,
             reader: tokio::sync::Mutex::new(Some(std::io::Cursor::new(vec![7_u8; 8192]))),
             pos: AtomicU64::new(0),
             waiting: Mutex::new(Vec::new()),
             order_span: 1 << 20,
             moved: Notify::new(),
             session: None,
+            read_failures: AtomicU64::new(0),
         });
         // Another waiter's busy probe, which no `moved` notify follows.
         let probe = file.reader.lock().await;
@@ -1787,7 +2638,7 @@ mod tests {
             .expect("the read went")
             .expect("no panic")
             .expect("read");
-        assert_eq!(bytes.len(), 4096);
+        assert_eq!(bytes.data.len(), 4096);
     }
 
     #[test]
@@ -1808,5 +2659,240 @@ mod tests {
         })
         .await;
         assert_eq!(result.err().map(libc::c_int::from), Some(-libc::EIO));
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the fixture keeps its handles alive through the assertions"
+    )]
+    async fn fuse_client_delete_maps_modes_and_outcomes() {
+        use infinidysk_core::ItemKind;
+        use infinidysk_db::{Item, UnownedDelete};
+
+        let fs = test_fs().await;
+        let db = fs.vfs.db().clone();
+        let content = db.item_by_path("/content").await.unwrap().unwrap();
+        let cat = Item::child(&content, "backlog", ItemKind::Directory).unwrap();
+        let job = Item::child(&cat, "my-job", ItemKind::Directory).unwrap();
+        let file = Item::child(&job, "a.mkv", ItemKind::NzbFile).unwrap();
+        let refused = Item::child(&cat, "refused", ItemKind::Directory).unwrap();
+        let not_ready = Item::child(&cat, "not-ready", ItemKind::Directory).unwrap();
+        let busy = Item::child(&cat, "busy", ItemKind::Directory).unwrap();
+        let gone = Item::child(&cat, "gone", ItemKind::Directory).unwrap();
+        let job_id = job.id;
+        let file_id = file.id;
+        db.insert(
+            &[
+                cat.clone(),
+                job.clone(),
+                file,
+                refused,
+                not_ready,
+                busy,
+                gone,
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let (content_ino, cat_ino, job_ino) = {
+            let mut table = lock(&fs.inodes);
+            (
+                table.remember("/content"),
+                table.remember("/content/backlog"),
+                table.remember("/content/backlog/my-job"),
+            )
+        };
+        let errno = |r: Result<()>| r.err().map(libc::c_int::from);
+
+        // Without the experiment: every directory under `/content` stays `0o555`, and deletes answer `EROFS`.
+        assert_eq!(
+            fs.attr(content_ino, &Node::Item(content.clone())).perm,
+            0o555
+        );
+        assert_eq!(fs.attr(cat_ino, &Node::Item(cat.clone())).perm, 0o555);
+        assert_eq!(fs.attr(job_ino, &Node::Item(job.clone())).perm, 0o555);
+        assert_eq!(
+            errno(
+                fs.unlink(Request::default(), job_ino, OsStr::new("a.mkv"))
+                    .await
+            ),
+            Some(-libc::EROFS)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("my-job"))
+                    .await
+            ),
+            Some(-libc::EROFS)
+        );
+
+        // Install a remover backed by `delete_unowned_exact` (plus sentinel folders for each error mapping).
+        let remover_db = db.clone();
+        fs.vfs
+            .set_remover(Box::new(move |item, recursive, delivery, _| {
+                assert!(!recursive, "FUSE deletes are never recursive");
+                assert_eq!(delivery, Delivery::Fuse);
+                let db = remover_db.clone();
+                Box::pin(async move {
+                    match item.name.as_str() {
+                        "refused" => Ok(Removal::Refused("an Arr uses this category")),
+                        "not-ready" => Ok(Removal::NotReady),
+                        "busy" => Ok(Removal::Busy),
+                        "gone" => Ok(Removal::NotFound),
+                        _ => Ok(
+                            match db.delete_unowned_exact(item.id, recursive, None).await? {
+                                UnownedDelete::Removed => Removal::Removed,
+                                UnownedDelete::NotFound => Removal::NotFound,
+                                UnownedDelete::NotEmpty => Removal::NotEmpty,
+                                UnownedDelete::Owned => {
+                                    Removal::Refused("an Arr imported this download")
+                                }
+                            },
+                        ),
+                    }
+                })
+            }));
+
+        // With the experiment on: `/content` stays `0o555`; categories and folders below become `0o775`.
+        assert_eq!(fs.attr(content_ino, &Node::Item(content)).perm, 0o555);
+        assert_eq!(fs.attr(cat_ino, &Node::Item(cat)).perm, 0o775);
+        assert_eq!(fs.attr(job_ino, &Node::Item(job)).perm, 0o775);
+
+        // POSIX file/dir checks and depth guard.
+        assert_eq!(
+            errno(
+                fs.unlink(Request::default(), cat_ino, OsStr::new("my-job"))
+                    .await
+            ),
+            Some(-libc::EISDIR)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), job_ino, OsStr::new("a.mkv"))
+                    .await
+            ),
+            Some(-libc::ENOTDIR)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), content_ino, OsStr::new("backlog"))
+                    .await
+            ),
+            Some(-libc::EACCES)
+        );
+
+        // Outcome errno mappings.
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("refused"))
+                    .await
+            ),
+            Some(-libc::EACCES)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("not-ready"))
+                    .await
+            ),
+            Some(-libc::EAGAIN)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("busy"))
+                    .await
+            ),
+            Some(-libc::EBUSY)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("gone"))
+                    .await
+            ),
+            Some(-libc::ENOENT)
+        );
+
+        // `rmdir` on a non-empty folder answers `ENOTEMPTY`; unlinking its file leaves the folder so `rmdir` succeeds.
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("my-job"))
+                    .await
+            ),
+            Some(-libc::ENOTEMPTY)
+        );
+        assert!(db.item(file_id).await.unwrap().is_some());
+        fs.unlink(Request::default(), job_ino, OsStr::new("a.mkv"))
+            .await
+            .unwrap();
+        assert_eq!(db.item(file_id).await.unwrap(), None);
+        assert!(db.item(job_id).await.unwrap().is_some());
+        fs.rmdir(Request::default(), cat_ino, OsStr::new("my-job"))
+            .await
+            .unwrap();
+        assert_eq!(db.item(job_id).await.unwrap(), None);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn fuse_lookup_resolves_legacy_dirs_and_files_as_readonly() {
+        use infinidysk_core::{ItemId, ItemKind};
+        use infinidysk_db::{HealthStatus, Item};
+
+        let fs = test_fs().await;
+        let db = fs.vfs.db().clone();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+        let mut media = Item::child(&tv, "1.mkv", ItemKind::NzbFile).unwrap();
+        media.size = Some(4096);
+        media.created_at = 1_700_000_000_000;
+        db.import_items_with_legacy_paths(
+            &[
+                (tv, HealthStatus::default()),
+                (media.clone(), HealthStatus::default()),
+            ],
+            &[],
+            &[("shows/season/1.mkv".to_owned(), media.id)],
+        )
+        .await
+        .unwrap();
+
+        let uses = Arc::new(AtomicU64::new(0));
+        fs.vfs.set_legacy_paths(Some(Arc::clone(&uses)));
+
+        // Step-by-step FUSE lookup walks synthetic intermediate directories to the legacy file.
+        let shows = fs
+            .lookup(Request::default(), ROOT, OsStr::new("shows"))
+            .await
+            .unwrap();
+        assert_eq!(shows.attr.kind, FileType::Directory);
+        assert_eq!(shows.attr.perm, 0o555);
+        let season = fs
+            .lookup(Request::default(), shows.attr.ino, OsStr::new("season"))
+            .await
+            .unwrap();
+        assert_eq!(season.attr.kind, FileType::Directory);
+        assert_eq!(uses.load(Ordering::Relaxed), 0);
+
+        let file = fs
+            .lookup(Request::default(), season.attr.ino, OsStr::new("1.mkv"))
+            .await
+            .unwrap();
+        assert_eq!(file.attr.kind, FileType::RegularFile);
+        assert_eq!(file.attr.size, 4096);
+        assert_eq!(uses.load(Ordering::Relaxed), 1);
+
+        // Legacy files respect `epoch_times` and stay read-only to FUSE unlink.
+        assert_eq!(modified(&Node::LegacyFile(media.clone()), true), 0);
+        assert_eq!(modified(&Node::LegacyFile(media), false), 1_700_000_000_000);
+        assert_eq!(
+            fs.unlink(Request::default(), season.attr.ino, OsStr::new("1.mkv"))
+                .await
+                .err()
+                .map(libc::c_int::from),
+            Some(-libc::EROFS)
+        );
+        db.close().await;
     }
 }

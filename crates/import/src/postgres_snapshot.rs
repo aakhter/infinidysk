@@ -518,9 +518,10 @@ SET client_encoding='UTF8';"#).execute(&mut source).await.unwrap();
             .parse::<jiff::civil::DateTime>()
             .unwrap();
         assert_eq!(
-            wall.to_zoned(timezone(&root).unwrap())
+            timezone(&root)
                 .unwrap()
-                .timestamp()
+                .to_timestamp(wall)
+                .unwrap()
                 .as_millisecond(),
             "2026-07-04T18:23:45.123Z"
                 .parse::<jiff::Timestamp>()

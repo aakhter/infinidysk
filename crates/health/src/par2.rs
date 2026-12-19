@@ -17,8 +17,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use infinidysk_core::{Par2Proof, Segments};
 use infinidysk_nntp::{BodyExpectation, Client, Lane, Workload};
-use infinidysk_par2::repair::{
-    self, Inspection, Limits, Reconstructor, RecoveryReader, RecoverySet, Verification,
+use infinidysk_par2::fork_repair::{
+    self as repair, Inspection, Limits, Reconstructor, RecoveryReader, RecoverySet, Verification,
     VerifiedRepair,
 };
 use tokio_util::sync::CancellationToken;

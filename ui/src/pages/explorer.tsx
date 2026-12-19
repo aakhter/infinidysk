@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownNarrowWide,
@@ -23,11 +24,14 @@ import {
   X,
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
+import type { TFunction } from "i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { api, body, type Schemas } from "../api/client";
+import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
-import { ago, bytes, duration, stamp } from "../format";
+import { ago, bytes, duration, fixed, millis, num, rate, stamp, typedCount, typedNumber } from "../format";
+import type { MessageKey } from "../i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -37,6 +41,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import {
   CheckStatus,
   checkRepairs,
@@ -44,6 +49,7 @@ import {
   Empty,
   Failure,
   healthStates,
+  healthTones,
   IconButton,
   InfoTip,
   Loading,
@@ -55,8 +61,11 @@ import {
   RowActions,
   Status,
 } from "../ui";
+import { uuid } from "../settings";
 import { CacheRangeMap } from "./cache-range-map";
 import { copyStreamLink, download, playable, Player } from "./player";
+import { FilePin, PinBadge } from "../pins";
+import { Par2Actions } from "../par2";
 
 type Entry = Schemas["FileEntry"];
 type Filters = NonNullable<operations["get_files"]["parameters"]["query"]>;
@@ -73,11 +82,12 @@ async function files(query: Filters) {
 }
 
 function HealthStatus({ entry, compact }: { entry: Entry; compact?: boolean }) {
+  const { t } = useTranslation();
   if (entry.item_id == null || entry.kind === "directory" || !entry.state) return null;
-  const [label, tone] = healthStates[entry.state];
+  // The table's Health column is a dot wide on phones; the label stays for screen readers.
   return (
-    <Status tone={tone} compact={compact}>
-      {label}
+    <Status tone={healthTones[entry.state]} compact={compact} dot={compact}>
+      {t(healthStates[entry.state])}
     </Status>
   );
 }
@@ -94,23 +104,40 @@ type Actions = {
   play: (entry: Entry) => void;
   select: (entry: Entry) => void;
   check: (id: string) => void;
+  remove: (entry: Entry) => void;
 };
 
 function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
+  const { t } = useTranslation();
   const file = entry.kind === "file";
   const id = entry.item_id;
   return (
     <RowActions
       name={entry.name}
       actions={[
-        file && playable(entry.name) && { label: "Play", icon: <Play />, onSelect: () => actions.play(entry) },
-        !!id && entry.path !== "/content" && { label: "Details", icon: <Info />, onSelect: () => actions.select(entry) },
-        file && { label: "Download", icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
-        !!id && file && { label: "Re-check health", icon: <Stethoscope />, onSelect: () => actions.check(id) },
+        file && playable(entry.name) && { label: t("explorer.action.play"), icon: <Play />, onSelect: () => actions.play(entry) },
+        !!id && entry.path !== "/content" && { label: t("explorer.action.details"), icon: <Info />, onSelect: () => actions.select(entry) },
+        file && { label: t("explorer.action.download"), icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
+        !!id && file && { label: t("explorer.action.recheck_health"), icon: <Stethoscope />, onSelect: () => actions.check(id) },
+        // Only library items; the same items under `/.ids` and the symlink folders are views of them.
+        !!id &&
+          entry.path.startsWith("/content/") && {
+            label: t("explorer.action.remove"),
+            icon: <Trash2 />,
+            destructive: true,
+            onSelect: () => actions.remove(entry),
+          },
       ]}
     />
   );
 }
+
+/** Breakpoints of the columns phones and tablets hide. Head, rows and message rows share them, so the column count always matches. */
+const column = {
+  nextCheck: "hidden lg:table-cell",
+  added: "hidden md:table-cell",
+  size: "hidden sm:table-cell",
+};
 
 function Cells({ entry, actions, name }: { entry: Entry; actions: Actions; name: ReactNode }) {
   return (
@@ -123,13 +150,13 @@ function Cells({ entry, actions, name }: { entry: Entry; actions: Actions; name:
           <HealthStatus entry={entry} compact />
         )}
       </TableCell>
-      <TableCell className="text-muted-foreground hidden lg:table-cell" title={entry.next_check ? stamp(entry.next_check) : undefined}>
+      <TableCell className={cn("text-muted-foreground", column.nextCheck)} title={entry.next_check ? stamp(entry.next_check) : undefined}>
         {entry.next_check ? ago(entry.next_check) : ""}
       </TableCell>
-      <TableCell className="text-muted-foreground hidden md:table-cell" title={entry.added ? stamp(entry.added) : undefined}>
+      <TableCell className={cn("text-muted-foreground", column.added)} title={entry.added ? stamp(entry.added) : undefined}>
         {entry.added ? ago(entry.added) : ""}
       </TableCell>
-      <TableCell className="hidden text-right tabular-nums sm:table-cell">
+      <TableCell className={cn("text-right tabular-nums", column.size)}>
         {entry.size != null ? bytes(entry.size) : <span className="text-muted-foreground">–</span>}
       </TableCell>
       <TableCell>
@@ -147,6 +174,7 @@ function Name({ entry, detail }: { entry: Entry; detail?: ReactNode }) {
         <span className="block truncate" title={entry.name}>
           <ReleaseName name={entry.name} />
         </span>
+        {entry.pin_state && <PinBadge state={entry.pin_state} />}
         {detail}
       </span>
     </span>
@@ -156,6 +184,40 @@ function Name({ entry, detail }: { entry: Entry; detail?: ReactNode }) {
 // Tree indents scale with `--depth`, tighter on phones so names keep their room.
 const indent = "pl-[calc(var(--depth)*0.75rem)] sm:pl-[calc(var(--depth)*1.25rem)]";
 const inset = "pl-[calc(var(--depth)*0.75rem+1.75rem)] sm:pl-[calc(var(--depth)*1.25rem+1.75rem)]";
+
+/**
+ * A row with one message under Name and Health, in the tree or the list. A single cell spanning all six columns would
+ * bring back the columns phones hide (a `table-fixed` table counts them) and squeeze the names, so the other cells keep
+ * their breakpoints.
+ */
+function MessageRow({
+  depth,
+  className,
+  rowClassName,
+  children,
+}: {
+  depth: number;
+  className?: string;
+  rowClassName?: string;
+  children: ReactNode;
+}) {
+  return (
+    <TableRow className={rowClassName}>
+      <TableCell colSpan={2} style={{ "--depth": depth } as CSSProperties} className={cn("whitespace-normal", className)}>
+        {children}
+      </TableCell>
+      <TableCell className={column.nextCheck} />
+      <TableCell className={column.added} />
+      <TableCell className={column.size} />
+      <TableCell />
+    </TableRow>
+  );
+}
+
+// An open folder's toggle carries `aria-expanded`, which the row's open-menu tint also matches. Keep that tint for
+// hover, selection and an open row menu only, so open folders do not look hovered.
+const treeRow =
+  "[&:has([data-tree-toggle][aria-expanded=true]):not(:hover):not([data-state=selected]):not(:has([aria-haspopup][aria-expanded=true]))]:bg-transparent";
 
 /** One directory's children in tree mode, each expandable in place. */
 function TreeRows({
@@ -174,21 +236,29 @@ function TreeRows({
   /** At the root, false shows only `/content`. */
   system?: boolean;
 }) {
+  const { t } = useTranslation();
   const [limit, setLimit] = useState(LIMIT);
   const [open, setOpen] = useState<Set<string>>(() => new Set(depth === 0 ? ["/content"] : []));
   const page = useQuery({
     queryKey: ["files", { path, ...sort, limit }],
     queryFn: () => files({ path, ...sort, limit }),
     placeholderData: keepPreviousData,
+    refetchInterval: (q) => q.state.data?.entries.some((e) => e.pin_state === "pinning" || e.pin_state === "queued") ? 5000 : 30000,
   });
   const depthVar = { "--depth": depth } as CSSProperties;
-  if (page.isPending || page.isError)
+  // A failed poll keeps the cached rows mounted, so expanded folders stay open.
+  const failure = page.isError && (
+    <MessageRow depth={depth} className={cn(indent, "text-destructive break-words")}>
+      <span lang="en">{page.error.message}</span>
+    </MessageRow>
+  );
+  if (!page.data)
     return (
-      <TableRow>
-        <TableCell colSpan={6} style={depthVar} className={cn(indent, page.isError ? "text-destructive" : "text-muted-foreground")}>
-          {page.isError ? page.error.message : "Loading…"}
-        </TableCell>
-      </TableRow>
+      failure || (
+        <MessageRow depth={depth} className={cn(indent, "text-muted-foreground")}>
+          {t("explorer.loading")}
+        </MessageRow>
+      )
     );
   const toggle = (p: string) =>
     setOpen((o) => {
@@ -199,17 +269,24 @@ function TreeRows({
   const entries = system ? page.data.entries : page.data.entries.filter((e) => e.path === "/content");
   return (
     <>
+      {failure}
       {entries.map((entry) => {
         const dir = entry.kind === "directory";
         const expanded = open.has(entry.path);
         return [
-          <TableRow key={entry.path} data-state={selected && entry.item_id === selected ? "selected" : undefined}>
+          <TableRow
+            key={entry.path}
+            className={dir ? treeRow : undefined}
+            data-state={selected && entry.item_id === selected ? "selected" : undefined}
+          >
             <Cells
               entry={entry}
               actions={actions}
               name={
                 <button
                   type="button"
+                  data-tree-toggle={dir || undefined}
+                  aria-expanded={dir ? expanded : undefined}
                   style={depthVar}
                   className={cn(indent, "flex w-full min-w-0 items-center gap-1 text-left")}
                   onClick={() => (dir ? toggle(entry.path) : entry.item_id && actions.select(entry))}
@@ -241,21 +318,19 @@ function TreeRows({
         ];
       })}
       {page.data.total > page.data.entries.length && (
-        <TableRow>
-          <TableCell colSpan={6} style={depthVar} className={inset}>
-            <Button variant="ghost" size="xs" onClick={() => setLimit((l) => l + LIMIT)} disabled={page.isFetching}>
-              Load {Math.min(LIMIT, page.data.total - page.data.entries.length)} more of{" "}
-              {page.data.total - page.data.entries.length}
-            </Button>
-          </TableCell>
-        </TableRow>
+        <MessageRow depth={depth} className={inset}>
+          <Button variant="ghost" size="xs" onClick={() => setLimit((l) => l + LIMIT)} disabled={page.isFetching}>
+            {t("explorer.tree.load_more", {
+              shown: Math.min(LIMIT, page.data.total - page.data.entries.length),
+              count: page.data.total - page.data.entries.length,
+            })}
+          </Button>
+        </MessageRow>
       )}
       {page.data.total === 0 && (
-        <TableRow>
-          <TableCell colSpan={6} style={depthVar} className={cn(inset, "text-muted-foreground")}>
-            Empty
-          </TableCell>
-        </TableRow>
+        <MessageRow depth={depth} className={cn(inset, "text-muted-foreground")}>
+          {t("explorer.tree.empty")}
+        </MessageRow>
       )}
     </>
   );
@@ -270,53 +345,83 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-const outcomes: Record<Schemas["AnalysisOutcome"], string> = {
-  discovered: "Analyzed",
-  no_streams: "No audio or video found",
-  unsupported: "Not a format analysis reads",
-  inconclusive: "Analysis failed",
+const outcomes: Record<Schemas["AnalysisOutcome"], MessageKey> = {
+  discovered: "explorer.media.outcome.discovered",
+  no_streams: "explorer.media.outcome.no_streams",
+  unsupported: "explorer.media.outcome.unsupported",
+  inconclusive: "explorer.media.outcome.inconclusive",
 };
 
+/** Stream kinds as ffprobe names them. */
+type StreamKind = "video" | "audio" | "subtitle" | "data" | "attachment";
+
+const streamKinds: Record<StreamKind, MessageKey> = {
+  video: "explorer.media.kind.video",
+  audio: "explorer.media.kind.audio",
+  subtitle: "explorer.media.kind.subtitle",
+  data: "explorer.media.kind.data",
+  attachment: "explorer.media.kind.attachment",
+};
+
+/** The name of a stream kind; one the UI does not know shows as ffprobe names it. */
+function kindName(t: TFunction, kind: string): string {
+  return Object.hasOwn(streamKinds, kind) ? t(streamKinds[kind as StreamKind]) : kind;
+}
+
 /** One stream as a compact line: "Video · hevc Main 10 · 3840×2160 · 23.976 fps · HDR (PQ)". */
-function streamLine(s: Schemas["MediaStream"]): string {
+function streamLine(t: TFunction, s: Schemas["MediaStream"]): string {
   const parts = [
-    s.kind.charAt(0).toUpperCase() + s.kind.slice(1),
+    kindName(t, s.kind),
     [s.codec, s.profile].filter(Boolean).join(" "),
     s.width && s.height ? `${s.width}×${s.height}` : null,
-    s.frame_rate ? `${Number(s.frame_rate.toFixed(3))} fps` : null,
+    s.frame_rate ? `${fixed(s.frame_rate, 3, true)} fps` : null,
     s.hdr ? `HDR (${s.hdr.toUpperCase()})` : null,
-    s.channel_layout ?? (s.channels ? `${s.channels} ch` : null),
-    s.sample_rate ? `${s.sample_rate / 1000} kHz` : null,
-    s.bps ? `${bytes(s.bps)}/s` : null,
+    s.channel_layout ?? (s.channels ? t("explorer.media.channels", { count: s.channels }) : null),
+    s.sample_rate ? `${fixed(s.sample_rate / 1000, 3, true)} kHz` : null,
+    s.bps ? rate(s.bps) : null,
     s.language,
     s.title,
-    s.default ? "default" : null,
-    s.forced ? "forced" : null,
+    s.default ? t("explorer.media.default") : null,
+    s.forced ? t("explorer.media.forced") : null,
   ];
   return parts.filter(Boolean).join(" · ");
 }
 
 /** All subtitle streams as one line: "3 subtitles · subrip · eng, spa (Latin American), fre forced". */
-function subtitleLine(subs: Schemas["MediaStream"][]): string {
+function subtitleLine(t: TFunction, subs: Schemas["MediaStream"][]): string {
   const codecs = [...new Set(subs.map((s) => s.codec))].join(", ");
   const tracks = subs.map((s) =>
-    [s.language ?? "und", s.title && `(${s.title})`, s.forced && "forced"].filter(Boolean).join(" "),
+    [s.language ?? "und", s.title && `(${s.title})`, s.forced && t("explorer.media.forced")].filter(Boolean).join(" "),
   );
-  return [`${subs.length} subtitle${subs.length === 1 ? "" : "s"}`, codecs, tracks.join(", ")].join(" · ");
+  return [t("explorer.media.subtitles", { count: subs.length }), codecs, tracks.join(", ")].join(" · ");
+}
+
+/** An analysis outcome with the reason ffprobe gave, which stays English: "Analysis failed: <reason>". */
+function OutcomeReason({ outcome, reason }: { outcome: Exclude<Schemas["AnalysisOutcome"], "discovered">; reason: string }) {
+  const components = { reason: <span lang="en" /> };
+  switch (outcome) {
+    case "no_streams":
+      return <Trans i18nKey="explorer.media.outcome_reason.no_streams" values={{ reason }} components={components} />;
+    case "unsupported":
+      return <Trans i18nKey="explorer.media.outcome_reason.unsupported" values={{ reason }} components={components} />;
+    case "inconclusive":
+      return <Trans i18nKey="explorer.media.outcome_reason.inconclusive" values={{ reason }} components={components} />;
+  }
 }
 
 function Media({ media }: { media: Schemas["MediaView"] }) {
+  const { t } = useTranslation();
   const { info, defect } = media;
   const subs = info?.streams.filter((s) => s.kind === "subtitle") ?? [];
   return (
     <div>
       <h3 className="text-muted-foreground mb-1.5 flex items-center gap-1.5 text-xs font-medium tracking-wide uppercase">
-        Media
-        <InfoTip label="About media analysis">Analyze reads the container with ffprobe and lists its streams.</InfoTip>
+        {t("explorer.media.title")}
+        <InfoTip label={t("explorer.media.about")}>{t("explorer.media.hint")}</InfoTip>
       </h3>
       {defect && (
         <p className="text-destructive mb-1.5">
-          Broken container: the box at byte {defect.offset_bytes.toLocaleString()} claims {bytes(defect.claimed_bytes)}.
+          {t("explorer.media.defect", { offset: defect.offset_bytes, size: bytes(defect.claimed_bytes) })}
         </p>
       )}
       {info ? (
@@ -324,36 +429,35 @@ function Media({ media }: { media: Schemas["MediaView"] }) {
           <p>
             {info.container}
             {info.duration_ms != null && ` · ${duration(Math.round(info.duration_ms / 1000))}`}
-            {info.bps != null && ` · ${bytes(info.bps)}/s`}
+            {info.bps != null && ` · ${rate(info.bps)}`}
           </p>
           <ul className="mt-1 space-y-0.5">
             {info.streams
               .filter((s) => s.kind !== "subtitle")
               .map((s, i) => (
                 <li key={i} className="text-muted-foreground text-xs">
-                  {streamLine(s)}
+                  {streamLine(t, s)}
                 </li>
               ))}
-            {subs.length > 0 && <li className="text-muted-foreground text-xs">{subtitleLine(subs)}</li>}
+            {subs.length > 0 && <li className="text-muted-foreground text-xs">{subtitleLine(t, subs)}</li>}
           </ul>
         </>
       ) : (
         !media.pending &&
         !media.outcome && (
           <p className="text-muted-foreground">
-            {media.available ? "Not analyzed yet." : "Install ffprobe to analyze media."}
+            {media.available ? t("explorer.media.not_analyzed") : t("explorer.media.no_ffprobe")}
           </p>
         )
       )}
       {media.pending ? (
-        <p className="text-muted-foreground mt-1 text-xs">Analysis queued; it runs while nothing is streaming or importing.</p>
+        <p className="text-muted-foreground mt-1 text-xs">{t("explorer.media.queued")}</p>
       ) : (
         media.outcome &&
         media.outcome !== "discovered" && (
           <p className="text-muted-foreground mt-1 text-xs" title={media.attempted_at ? stamp(media.attempted_at) : undefined}>
-            {outcomes[media.outcome]}
-            {media.reason && `: ${media.reason}`}
-            {media.attempted_at && ` (${ago(media.attempted_at)})`}
+            {media.reason ? <OutcomeReason outcome={media.outcome} reason={media.reason} /> : t(outcomes[media.outcome])}
+            {media.attempted_at && <> {t("explorer.media.attempted", { time: ago(media.attempted_at) })}</>}
           </p>
         )
       )}
@@ -361,11 +465,8 @@ function Media({ media }: { media: Schemas["MediaView"] }) {
   );
 }
 
-// Cached and local reads round down to 0 ms.
-const firstByte = (ms: number) => (ms < 1 ? "<1 ms" : `${ms} ms`);
-const stallCount = (n: number) => `${n} ${n === 1 ? "stall" : "stalls"}`;
-
 function ReadHistory({ id }: { id: string }) {
+  const { t } = useTranslation();
   const reads = useQuery({
     queryKey: ["file-reads", id],
     queryFn: () => body(api.GET("/api/v1/files/{id}/reads", { params: { path: { id } } })),
@@ -376,19 +477,22 @@ function ReadHistory({ id }: { id: string }) {
   const waits = list.flatMap((r) => (r.first_byte_ms == null ? [] : [r.first_byte_ms])).sort((a, b) => a - b);
   return (
     <div>
-      <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Reads</h3>
+      <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">{t("explorer.reads.title")}</h3>
       {reads.isPending ? (
-        <p className="text-muted-foreground">Loading…</p>
+        <p className="text-muted-foreground">{t("explorer.loading")}</p>
       ) : reads.isError ? (
-        <p className="text-destructive">{reads.error.message}</p>
+        <p lang="en" className="text-destructive">
+          {reads.error.message}
+        </p>
       ) : list.length === 0 ? (
-        <p className="text-muted-foreground">Not read in the last 90 days.</p>
+        <p className="text-muted-foreground">{t("explorer.reads.none")}</p>
       ) : (
         <>
           <p>
-            {list.length} {list.length === 1 ? "open" : "opens"} · {bytes(served)} read
-            {waits.length > 0 && ` · stream first byte ${firstByte(waits[Math.floor(waits.length / 2)]!)} median`}
-            {stalls > 0 && <span className="text-warning-text"> · {stallCount(stalls)}</span>}
+            {t("explorer.reads.opens", { count: list.length })} · {t("explorer.reads.served", { size: bytes(served) })}
+            {waits.length > 0 &&
+              ` · ${t("explorer.reads.first_byte", { time: millis(waits[Math.floor(waits.length / 2)]!) })}`}
+            {stalls > 0 && <span className="text-warning-text"> · {t("explorer.reads.stalls", { count: stalls })}</span>}
           </p>
           <ul className="mt-1 space-y-0.5">
             {list.slice(0, 8).map((r) => (
@@ -398,9 +502,9 @@ function ReadHistory({ id }: { id: string }) {
                 </span>
                 <span className="min-w-0 truncate" title={r.client}>
                   {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · {bytes(r.served)}
-                  {r.first_byte_ms != null && ` · ${firstByte(r.first_byte_ms)}`}
-                  {r.stalls > 0 && ` · ${stallCount(r.stalls)}`}
-                  {r.end_reason === "eof" && " · to the end"}
+                  {r.first_byte_ms != null && ` · ${millis(r.first_byte_ms)}`}
+                  {r.stalls > 0 && ` · ${t("explorer.reads.stalls", { count: r.stalls })}`}
+                  {r.end_reason === "eof" && ` · ${t("explorer.reads.to_end")}`}
                 </span>
               </li>
             ))}
@@ -411,104 +515,242 @@ function ReadHistory({ id }: { id: string }) {
   );
 }
 
-function Remove({ id, onRemoved }: { id: string; onRemoved: () => void }) {
-  const [open, setOpen] = useState(false);
+function removalPreview(id: string) {
+  return body(api.GET("/api/v1/files/{id}/removal", { params: { path: { id } } }));
+}
+
+/**
+ * Confirms removing one library item, with a preview of what goes. For a file in a folder below a category, it
+ * offers removing that whole folder instead.
+ */
+export function RemoveDialog({
+  id,
+  open,
+  onOpenChange,
+  onRemoved,
+}: {
+  id: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Gets the removed item IDs (the dialog's item and the removed target, which is its folder for a whole-folder
+   * removal) and the removed path. */
+  onRemoved: (ids: string[], path: string) => void;
+}) {
+  const { t } = useTranslation();
   const [forget, setForget] = useState(false);
-  const preview = useQuery({
-    queryKey: ["removal", id],
-    queryFn: () => body(api.GET("/api/v1/files/{id}/removal", { params: { path: { id } } })),
-    enabled: open,
+  const [scope, setScope] = useState<"file" | "folder">("file");
+  const [typed, setTyped] = useState("");
+  const item = useQuery({ queryKey: ["removal", id], queryFn: () => removalPreview(id), enabled: open });
+  const folderId = item.data?.folder ?? undefined;
+  const folder = useQuery({
+    queryKey: ["removal", folderId],
+    queryFn: () => removalPreview(folderId!),
+    enabled: open && !!folderId && scope === "folder",
   });
+  const whole = !!folderId && scope === "folder";
+  const preview = whole ? folder : item;
+  const target = whole ? folderId : id;
+  // Each time the dialog is open is one session, and closing it ends the session. A removal remembers the session it
+  // started in. When it finishes, it always reports the removed path, but it only closes the dialog if its session is
+  // still the current one. A request that outlives its dialog (closed, or closed and opened again for the same or
+  // another item) cannot close or reset a newer one. Unmounting ends the session too.
+  const session = useRef(0);
+  useEffect(
+    () => () => {
+      session.current += 1;
+    },
+    [],
+  );
+  const client = useQueryClient();
+  // Event handlers can run before React renders the pending mutation state.
+  const pendingSession = useRef<number | null>(null);
   const remove = useMutation({
-    mutationFn: () => body(api.DELETE("/api/v1/files/{id}", { params: { path: { id }, query: { forget_history: forget } } })),
-    onSuccess: () => {
-      toast.success("Removed");
-      setOpen(false);
-      onRemoved();
+    // `files` is the count the user confirmed; the server refuses with 409 if the item holds a different number now.
+    mutationFn: async (v: { id: string; path: string; files: number; forget: boolean; session: number }) => {
+      await body(
+        api.DELETE("/api/v1/files/{id}", {
+          params: { path: { id: v.id }, query: { forget_history: v.forget, files: v.files } },
+        }),
+      );
+      return v;
+    },
+    onSuccess: ({ id: target, path, session: started }) => {
+      toast.success(t("explorer.remove.done"));
+      if (started === session.current) close();
+      onRemoved([id, target], path);
+    },
+    onError: (error, { path, session: started }) => {
+      // The dialog that would show this failure is gone, so report it here.
+      if (started !== session.current) {
+        toast.error(
+          <Trans i18nKey="explorer.remove.failed" values={{ path, error: error.message }} components={{ error: <span lang="en" /> }} />,
+        );
+        return;
+      }
+      // What the item holds changed since the preview: count again and ask for the new count.
+      if (error instanceof HttpError && error.status === 409) {
+        setTyped("");
+        void client.invalidateQueries({ queryKey: ["removal"] });
+      }
+    },
+    onSettled: (_result, _error, request) => {
+      if (pendingSession.current === request.session) pendingSession.current = null;
     },
   });
+  function close() {
+    session.current += 1;
+    onOpenChange(false);
+    remove.reset();
+    setScope("file");
+    setForget(false);
+    setTyped("");
+  }
   const p = preview.data;
-  const deletable = !!p && !p.kept;
+  // Removing several files at once is a bulk delete, so it asks for the file count to be typed first. This covers a
+  // folder opened directly as well as the whole-folder choice for a file.
+  const bulk = !!p && p.files > 1;
+  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching && (!bulk || typedCount(typed, p.files));
   return (
-    <>
-      <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-        <Trash2 />
-        Remove
-      </Button>
-      <Dialog
-        open={open}
-        onOpenChange={(next) => {
-          setOpen(next);
-          if (!next) remove.reset();
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Remove from the library?</DialogTitle>
-            <DialogDescription>
-              {preview.isPending
-                ? "Counting what this removes…"
-                : preview.isError
-                  ? "Could not count what this removes."
-                  : p!.kept === "configured"
-                    ? <>
-                        This category is still offered to download clients, so the folder would come back. Remove it
-                        under{" "}
-                        <Link to="/settings/download-client" className="text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0">
-                          Download client
-                        </Link>{" "}
-                        first.
-                      </>
-                    : p!.kept === "not_empty"
-                      ? "A category folder can be removed once no files are left in it. Remove the items inside it first."
-                      : p!.kept === "root"
-                        ? "This folder is part of the library layout and stays."
-                        : p!.files === 0
-                          ? "There are no files in this folder."
-                          : `${p!.files} ${p!.files === 1 ? "file" : "files"}${p!.directories > 1 ? ` in ${p!.directories} folders` : ""}, ${bytes(p!.bytes)}.${p!.links.length > 0 ? " Library symlinks pointing at it through the mount will break." : ""}`}
-            </DialogDescription>
-          </DialogHeader>
-          {preview.isError && <Failure error={preview.error} />}
-          {p && !p.kept && (
-            <div className="min-w-0 space-y-3">
-              <p className="text-muted-foreground font-mono text-xs break-all">{p.path}</p>
-              {p.job && (
-                <div className="flex items-center gap-2">
-                  <Switch id="forget" checked={forget} onCheckedChange={setForget} />
-                  <Label htmlFor="forget">Also remove it from the download history</Label>
-                </div>
-              )}
-            </div>
+    <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t("explorer.remove.title")}</DialogTitle>
+          {folderId && (
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              aria-label={t("explorer.remove.scope")}
+              className="w-full"
+              value={scope}
+              onValueChange={(v) => {
+                if (!v || pendingSession.current === session.current) return;
+                setScope(v as "file" | "folder");
+                setTyped("");
+                remove.reset();
+              }}
+            >
+              <ToggleGroupItem value="file" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary flex-1">
+                {t("explorer.remove.only_file")}
+              </ToggleGroupItem>
+              <ToggleGroupItem value="folder" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary flex-1">
+                {t("explorer.remove.whole_folder")}
+              </ToggleGroupItem>
+            </ToggleGroup>
           )}
-          {remove.isError && <Failure error={remove.error} />}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" disabled={!deletable || remove.isPending} onClick={() => remove.mutate()}>
-              {remove.isPending && <Loader2 className="animate-spin" />}
-              Remove
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
+          <DialogDescription>
+            {preview.isPending
+              ? t("explorer.remove.counting")
+              : preview.isError
+                ? t("explorer.remove.count_failed")
+                : p!.kept === "configured"
+                  ? (
+                      <Trans
+                        i18nKey="explorer.remove.kept_configured"
+                        components={{
+                          link: (
+                            <Link
+                              to="/settings/download-client"
+                              className="text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0"
+                            />
+                          ),
+                        }}
+                      />
+                    )
+                  : p!.kept === "not_empty"
+                    ? t("explorer.remove.kept_not_empty")
+                    : p!.kept === "root"
+                      ? t("explorer.remove.kept_root")
+                      : p!.files === 0
+                        ? t("explorer.remove.no_files")
+                        : [
+                            p!.directories > 1
+                              ? t("explorer.remove.summary_files_in_folders", {
+                                  count: p!.files,
+                                  in_folders: t("explorer.remove.summary_in_folders", { count: p!.directories }),
+                                  size: bytes(p!.bytes),
+                                })
+                              : t("explorer.remove.summary", { count: p!.files, size: bytes(p!.bytes) }),
+                            p!.links.length > 0 && t("explorer.remove.links_break"),
+                          ]
+                            .filter(Boolean)
+                            .join(" ")}
+          </DialogDescription>
+        </DialogHeader>
+        {preview.isError && <Failure error={preview.error} />}
+        {p && !p.kept && (
+          <div className="min-w-0 space-y-3">
+            <p className="text-muted-foreground font-mono text-xs break-all">{p.path}</p>
+            {p.job && (
+              <div className="flex items-center gap-2">
+                <Switch id="forget" checked={forget} onCheckedChange={setForget} />
+                <Label htmlFor="forget">{t("explorer.remove.forget")}</Label>
+              </div>
+            )}
+            {bulk && (
+              <div className="space-y-1.5">
+                <Label htmlFor="remove-count">
+                  {/* Plain digits, as the text to type. The count with digit grouping is accepted too. */}
+                  <Trans
+                    i18nKey="common.type_to_confirm"
+                    values={{ expected: String(p.files) }}
+                    components={{ code: <span className="font-mono" /> }}
+                  />
+                </Label>
+                <Input id="remove-count" value={typed} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
+              </div>
+            )}
+          </div>
+        )}
+        {remove.isError && <Failure error={remove.error} />}
+        <DialogFooter>
+          <Button variant="outline" onClick={close}>
+            {t("common.cancel")}
+          </Button>
+          <Button variant="destructive" disabled={!deletable || remove.isPending}
+            onClick={() => {
+              const started = session.current;
+              if (!deletable || pendingSession.current === started) return;
+              pendingSession.current = started;
+              remove.mutate({ id: target, path: p.path, files: p.files, forget, session: started });
+            }}
+          >
+            {remove.isPending && <Loader2 className="animate-spin" />}
+            {folderId
+              ? whole
+                ? t("explorer.remove.confirm_folder")
+                : t("explorer.remove.confirm_file")
+              : t("explorer.remove.confirm")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
+
+/** The state of the import job behind a file. */
+const jobStates: Record<Schemas["JobState"], MessageKey> = {
+  completed: "explorer.details.job_completed",
+  failed: "explorer.details.job_failed",
+};
 
 export function Details({
   id,
   actions,
   onClose,
-  onRemoved,
+  onRemove,
   embedded = false,
 }: {
   embedded?: boolean;
   id: string;
-  actions: Actions;
+  actions: Pick<Actions, "check" | "play">;
   onClose: () => void;
-  onRemoved: () => void;
+  /**
+   * Opens the removal dialog. Explorer owns it, so a removal that closes these details cannot take a newer
+   * confirmation with them.
+   */
+  onRemove: (id: string) => void;
 }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const details = useQuery({
     queryKey: ["file", id],
@@ -518,7 +760,7 @@ export function Details({
   const analyze = useMutation({
     mutationFn: () => body(api.POST("/api/v1/files/{id}/analyze", { params: { path: { id } } })),
     onSuccess: () => {
-      toast.success("Analysis queued");
+      toast.success(t("explorer.details.analysis_queued"));
       void client.invalidateQueries({ queryKey: ["file", id] });
     },
     onError: (e) => toast.error(e.message),
@@ -526,7 +768,7 @@ export function Details({
   const repair = useMutation({
     mutationFn: () => body(api.POST("/api/v1/files/{id}/repair", { params: { path: { id } } })),
     onSuccess: () => {
-      toast.success("Repair started");
+      toast.success(t("explorer.details.repair_started"));
       void client.invalidateQueries({ queryKey: ["files"] });
       void client.invalidateQueries({ queryKey: ["file", id] });
     },
@@ -537,109 +779,108 @@ export function Details({
       const fresh = await body(api.GET("/api/v1/files/{id}", { params: { path: { id } } }));
       if (!fresh.source_revision || fresh.source_revision !== details.data?.source_revision || fresh.entry.size !== details.data?.entry.size)
         throw new Error("The source changed. Refresh file details before warming.");
-      return body(api.POST("/api/v1/prefetch", { body: { item: id, ranges: [], priority: 50, intent: crypto.randomUUID() } }));
+      return body(api.POST("/api/v1/prefetch", { body: { item: id, ranges: [], priority: 50, intent: uuid() } }));
     },
     onSuccess: () => {
       toast.success("File queued for warming");
       void client.invalidateQueries({ queryKey: ["prefetch"] });
     },
   });
-  const card = useRef<HTMLDivElement>(null);
+  // The item is gone, for example removed with its folder while these details were still loading.
+  const gone = details.error instanceof HttpError && details.error.status === 404;
   useEffect(() => {
-    if (embedded) return;
-    card.current?.scrollIntoView({
-      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-      block: "nearest",
-    });
-  }, [details.isSuccess, embedded]);
+    if (gone && !embedded) onClose();
+  }, [gone, onClose, embedded]);
+  const entry = details.data?.entry;
 
-  const Container = embedded ? "div" : Panel;
-  return (
-    <Container ref={card} className={embedded ? "min-w-0 wrap-anywhere" : "mt-4 scroll-mt-4 p-4"}>
-      {details.isPending ? (
-        <Loading />
-      ) : details.isError ? (
-        <Failure error={details.error} />
-      ) : (
-        (() => {
-          const { entry, checks, job, links, segments, contents, has_nzb, media } = details.data;
-          const file = entry.kind === "file";
-          return (
-            <div className="space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <h2 className={cn("font-medium", embedded ? "wrap-anywhere" : "truncate")} title={entry.name}>
-                    <ReleaseName name={entry.name} />
-                  </h2>
-                  <p className={cn("text-muted-foreground font-mono text-xs", embedded ? "break-all" : "truncate")} title={entry.path}>
-                    {entry.path}
-                  </p>
-                </div>
-                <IconButton label="Close details" onClick={onClose}>
-                  <X />
-                </IconButton>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {file && playable(entry.name) && (
-                  <Button size="sm" onClick={() => actions.play(entry)}>
-                    <Play />
-                    Play
-                  </Button>
-                )}
-                {file && (
-                  <Button variant="outline" size="sm" onClick={() => void download(entry.path, entry.name)}>
-                    <Download />
-                    Download
-                  </Button>
-                )}
-                {file && (
-                  <Button variant="outline" size="sm" onClick={() => void copyStreamLink(entry.path)}>
-                    <Copy />
-                    Copy stream link
-                  </Button>
-                )}
-                {has_nzb && (
-                  <Button variant="outline" size="sm" asChild>
-                    <a href={`/api/v1/files/${id}/nzb`} download>
-                      <FileArchive />
-                      Export NZB
-                    </a>
-                  </Button>
-                )}
-                {file && (
-                  <>
-                    <Button variant="outline" size="sm" onClick={() => actions.check(id)}>
-                      <Stethoscope />
-                      Re-check
+  // A sheet from the right (DESIGN.md › Modality: detail views), so the list keeps its place.
+  const content = details.isPending ? (
+            <Loading />
+          ) : details.isError ? (
+            <Failure error={details.error} />
+          ) : (
+            (() => {
+              const { entry, checks, job, links, segments, contents, has_nzb, media } = details.data;
+              const file = entry.kind === "file";
+              return (
+                <div className="space-y-6">
+                  <div className="flex flex-wrap gap-2">
+                    {file && playable(entry.name) && (
+                      // The player is a dialog of its own; close these details first so modals never stack.
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          if (!embedded) onClose();
+                          actions.play(entry);
+                        }}
+                      >
+                        <Play />
+                        {t("explorer.action.play")}
+                      </Button>
+                    )}
+                    {file && (
+                      <Button variant="outline" size="sm" onClick={() => void download(entry.path, entry.name)}>
+                        <Download />
+                        {t("explorer.action.download")}
+                      </Button>
+                    )}
+                    {file && (
+                      <Button variant="outline" size="sm" onClick={() => void copyStreamLink(entry.path)}>
+                        <Copy />
+                        {t("explorer.details.copy_link")}
+                      </Button>
+                    )}
+                    {has_nzb && (
+                      <Button variant="outline" size="sm" asChild>
+                        <a href={`/api/v1/files/${id}/nzb`} download>
+                          <FileArchive />
+                          {t("explorer.details.export_nzb")}
+                        </a>
+                      </Button>
+                    )}
+                    {file && (
+                      <>
+                        <Button variant="outline" size="sm" onClick={() => actions.check(id)}>
+                          <Stethoscope />
+                          {t("explorer.details.recheck")}
+                        </Button>
+                        <ConfirmButton
+                          variant="outline"
+                          disabled={repair.isPending || details.data.repair_allowed !== true}
+                          label={
+                            <>
+                              <Wrench />
+                              {t("explorer.details.repair")}
+                            </>
+                          }
+                          title={t("explorer.details.repair_title")}
+                          message={t("explorer.details.repair_message")}
+                          confirm={t("explorer.details.repair")}
+                          onConfirm={() => repair.mutate()}
+                        />
+                        {details.data.repair_allowed !== true && (
+                          <p className="text-sm text-muted-foreground">
+                            {details.data.repair_allowed === false
+                              ? "Replacement requires a managed library path."
+                              : "Repair authority is unavailable. Reload file details before requesting replacement."}
+                          </p>
+                        )}
+                      </>
+                    )}
+                    {media?.available && (
+                      <Button variant="outline" size="sm" disabled={analyze.isPending || media.pending} onClick={() => analyze.mutate()}>
+                        <ScanSearch />
+                        {media.info || media.outcome ? t("explorer.details.reanalyze") : t("explorer.details.analyze")}
+                      </Button>
+                    )}
+                    <Button variant="outline" size="sm" onClick={() => onRemove(id)}>
+                      <Trash2 />
+                      {t("explorer.action.remove")}
                     </Button>
-                    <ConfirmButton
-                      variant="outline"
-                      disabled={repair.isPending || details.data.repair_allowed !== true}
-                      label={
-                        <>
-                          <Wrench />
-                          Repair via Arr
-                        </>
-                      }
-                      title="Repair via Arr?"
-                      message="The Arr that imported this file is asked for a replacement, even if this one still plays. The file is hidden until the replacement arrives."
-                      confirm="Repair via Arr"
-                      onConfirm={() => repair.mutate()}
-                    />
-                    {details.data.repair_allowed !== true && <p className="text-sm text-muted-foreground">{details.data.repair_allowed === false ? "This source has no managed library mapping. Read-only scan folders cannot authorize replacement." : "Repair authority is unavailable. Reload file details before requesting replacement."}</p>}
-                  </>
-                )}
-                {media?.available && (
-                  <Button variant="outline" size="sm" disabled={analyze.isPending || media.pending} onClick={() => analyze.mutate()}>
-                    <ScanSearch />
-                    {media.info || media.outcome ? "Re-analyze" : "Analyze"}
-                  </Button>
-                )}
-                <Remove id={id} onRemoved={onRemoved} />
-              </div>
+                  </div>
               {file && (
-                <section className="space-y-3" aria-label="Cached byte ranges">
-                  <h3 className="font-medium">Cached byte ranges</h3>
+                <section className="space-y-3" aria-label={i18n.t("explorer.cached_byte_ranges")}>
+                  <h3 className="font-medium">{i18n.t("explorer.cached_byte_ranges")}</h3>
                   {details.data.cache_available && !details.data.cache_warning ? (
                     <CacheRangeMap size={entry.size ?? 0} ranges={details.data.cached_ranges} />
                   ) : <p className="text-muted-foreground">{details.data.cache_warning || "Cache coverage is unavailable for this file."}</p>}
@@ -647,105 +888,158 @@ export function Details({
                     {warm.isPending ? "Queuing…" : "Warm file"}
                   </Button>
                   {warm.error && <Failure error={warm.error} />}
-                  {warm.isSuccess && <p role="status">File queued for warming.</p>}
+                  {warm.isSuccess && <p role="status">{i18n.t("explorer.file_queued_for_warming")}</p>}
                 </section>
               )}
-              <div className="grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-2">
-                <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] content-start gap-x-4 gap-y-1.5">
-                  <Fact label="Kind">
-                    {entry.kind === "directory" ? "Folder" : entry.storage === "multipart" ? "Archive or multipart file" : "File"}
-                  </Fact>
-                  <Fact label="Size">{entry.size != null ? bytes(entry.size) : "–"}</Fact>
-                  {entry.kind !== "directory" && (
-                    <Fact label="Encrypted">{entry.encrypted ? "Yes, decrypted on read" : "No"}</Fact>
-                  )}
-                  {contents && (
-                    <Fact label="Contents">
-                      {contents.files} files in {contents.directories} folders, {bytes(contents.bytes)}
-                    </Fact>
-                  )}
-                  {entry.added && <Fact label="Added">{stamp(entry.added)}</Fact>}
-                  <Fact label="Health">
-                    <HealthStatus entry={entry} />
-                  </Fact>
-                  {entry.last_check && <Fact label="Last check">{stamp(entry.last_check)}</Fact>}
-                  {entry.next_check && <Fact label="Next check">{stamp(entry.next_check)}</Fact>}
-                  {details.data.source_revision && <Fact label="Source revision"><span className="break-all font-mono text-xs">{details.data.source_revision}</span></Fact>}
-                  {details.data.cache_warning && <Fact label="Cache"><span className="text-warning-text">{details.data.cache_warning}</span></Fact>}
-                  {details.data.cache_available && !details.data.cache_warning && <Fact label="Native cache">{bytes(details.data.cached_ranges.reduce((n, r) => n + r.end - r.start, 0))} committed in {details.data.cached_ranges.length} ranges</Fact>}
-                  {details.data.regrab && <Fact label="Replacement">{details.data.regrab.stage.replaceAll("_", " ")} · revision {details.data.regrab.revision}{details.data.regrab.command_id != null && <> · command {details.data.regrab.command_id}</>}</Fact>}
-                  {segments && (
-                    <Fact label="Segments">
-                      {segments.segments.toLocaleString()}
-                      {segments.parts > 1 && ` in ${segments.parts} parts`}
-                      {segments.missing > 0 && <span className="text-destructive"> · {segments.missing} missing</span>}
-                      {segments.corrupt > 0 && <span className="text-destructive"> · {segments.corrupt} corrupt</span>}
-                    </Fact>
-                  )}
-                  {job && (
-                    <Fact label="Job">
-                      <span className="break-all">{job.name}</span>
-                      <span className="text-muted-foreground"> · {job.status}</span>
-                    </Fact>
-                  )}
-                  {job && <Fact label="NZB">{job.file_name}</Fact>}
-                  {(job?.category ?? entry.category) && <Fact label="Category">{job?.category ?? entry.category}</Fact>}
-                  <Fact label="ID">
-                    <span className="font-mono text-xs">{id}</span>
-                  </Fact>
-                </dl>
-                <div className="min-w-0 space-y-4">
-                  {media && <Media media={media} />}
+                  {file && <FilePin key={id} id={id} />}
+                  {file && <Par2Actions id={id} hasNzb={has_nzb} />}
                   {file && <ReadHistory id={id} />}
-                  {(details.data.plex.matches.length > 0 || details.data.plex.warning) && <div><h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Plex classification</h3>{details.data.plex.stale && <p className="text-warning-text text-xs">Stale Plex snapshot</p>}{details.data.plex.warning && <p className="text-warning-text text-sm">{details.data.plex.warning}</p>}<ul className="space-y-2">{details.data.plex.matches.map((m) => <li key={`${m.server}:${m.key}`} className="break-words text-sm"><span className="font-medium">{m.show_title ? `${m.show_title} · ` : ""}{m.title}</span>{m.year != null && <> ({m.year})</>}{m.season != null && <> · season {m.season}</>}{m.episode != null && <> · episode {m.episode}</>}<p className="text-muted-foreground text-xs">{m.matched_by === "filename" ? "Filename match" : m.matched_by === "indexed_path" ? "Indexed library path" : "Mapped path"} · <span className="break-all">{m.server}</span></p></li>)}</ul></div>}
-                  {details.data.library_links.length > 0 && <div><h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Indexed library links</h3><ul className="space-y-1">{details.data.library_links.map((l) => <li key={l.path} className="break-all font-mono text-xs">{l.path}{l.stale && <span className="text-warning-text"> · stale index</span>}</li>)}</ul></div>}
-                  {details.data.playback.length > 0 && <div><h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Playback bursts</h3><ul className="space-y-2">{details.data.playback.map((r) => <li key={r.id} className="text-sm"><span className="break-all">{r.client}</span> · {r.delivery} · {r.active_handles ? "active" : "recent"}<p className="text-muted-foreground text-xs">{r.handles} handles · {bytes(r.served_bytes)} served · {bytes(r.native_cache_bytes)} from native cache{r.player && <> · player {r.player}</>}</p>{r.plex_sessions.length > 0 && <div className="text-muted-foreground mt-1 text-xs"><p>Plex reports these selected sessions for this source; the read itself does not identify a viewer.</p><ul>{r.plex_sessions.map((p,i)=><li key={i} className="break-all">{p.context.viewer_name || p.viewer}{p.context.player && <> on {p.context.player}</>} · {p.context.state} · observed {new Date(p.observed_at).toLocaleTimeString()}</li>)}</ul></div>}</li>)}</ul></div>}
-
-                  <div>
-                    <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Mount paths</h3>
-                    {links.length === 0 ? (
-                      <p className="text-muted-foreground">No stable mount path; library symlinks cannot point here.</p>
-                    ) : (
-                      <ul className="space-y-0.5">
-                        {links.map((l) => (
-                          <li key={l} className={cn("font-mono text-xs", embedded ? "break-all" : "truncate")} title={l}>
-                            {l}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                  <div>
-                    <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Health history</h3>
-                    {checks.length === 0 ? (
-                      <p className="text-muted-foreground">Not checked yet.</p>
-                    ) : (
-                      <ul className="space-y-1">
-                        {checks.map((c) => (
-                          <li key={c.created_at} className="flex items-baseline gap-3">
-                            <span className="text-muted-foreground w-28 shrink-0" title={stamp(c.created_at)}>
-                              {ago(c.created_at)}
-                            </span>
-                            <span className="min-w-0">
-                              <CheckStatus check={c} />
-                              {c.message && <span className="text-muted-foreground block text-xs">{c.message}</span>}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                  {(details.data.plex.matches.length > 0 || details.data.plex.warning) && <div><h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">{i18n.t("explorer.plex_classification")}</h3>{details.data.plex.stale && <p className="text-warning-text text-xs">{i18n.t("explorer.stale_plex_snapshot")}</p>}{details.data.plex.warning && <p className="text-warning-text text-sm">{details.data.plex.warning}</p>}<ul className="space-y-2">{details.data.plex.matches.map((m) => <li key={`${m.server}:${m.key}`} className="break-words text-sm"><span className="font-medium">{m.show_title ? `${m.show_title} · ` : ""}{m.title}</span>{m.year != null && <> ({m.year})</>}{m.season != null && <>{" "}{i18n.t("explorer.season")}{" "}{m.season}</>}{m.episode != null && <>{" "}{i18n.t("explorer.episode")}{" "}{m.episode}</>}<p className="text-muted-foreground text-xs">{m.matched_by === "filename" ? "Filename match" : m.matched_by === "indexed_path" ? "Indexed library path" : "Mapped path"} · <span className="break-all">{m.server}</span></p></li>)}</ul></div>}
+                  {details.data.library_links.length > 0 && <div><h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">{i18n.t("explorer.indexed_library_links")}</h3><ul className="space-y-1">{details.data.library_links.map((l) => <li key={l.path} className="break-all font-mono text-xs">{l.path}{l.stale && <span className="text-warning-text">{" "}{i18n.t("explorer.stale_index")}</span>}</li>)}</ul></div>}
+                  {details.data.playback.length > 0 && <div><h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">{i18n.t("explorer.playback_bursts")}</h3><ul className="space-y-2">{details.data.playback.map((r) => <li key={r.id} className="text-sm"><span className="break-all">{r.client}</span> · {r.delivery} · {r.active_handles ? "active" : "recent"}<p className="text-muted-foreground text-xs">{r.handles}{" "}{i18n.t("explorer.handles")}{" "}{bytes(r.served_bytes)}{" "}{i18n.t("explorer.served")}{" "}{bytes(r.native_cache_bytes)}{" "}{i18n.t("explorer.from_native_cache")}{r.player && <>{" "}{i18n.t("explorer.player")}{" "}{r.player}</>}</p>{r.plex_sessions.length > 0 && <div className="text-muted-foreground mt-1 text-xs"><p>{i18n.t("explorer.plex_reports_these_selected_sessions_for_this")}</p><ul>{r.plex_sessions.map((p,i)=><li key={i} className="break-all">{p.context.viewer_name || p.viewer}{p.context.player && <>{" "}{i18n.t("explorer.on")}{" "}{p.context.player}</>} · {p.context.state}{" "}{i18n.t("explorer.observed")}{" "}{new Date(p.observed_at).toLocaleTimeString()}</li>)}</ul></div>}</li>)}</ul></div>}
+                  <div className="grid gap-6">
+                    <dl className="grid grid-cols-[auto_1fr] content-start gap-x-4 gap-y-1.5">
+                      <Fact label={t("explorer.details.kind")}>
+                        {entry.kind === "directory"
+                          ? t("explorer.details.kind_folder")
+                          : entry.storage === "multipart"
+                            ? t("explorer.details.kind_multipart")
+                            : t("explorer.details.kind_file")}
+                      </Fact>
+                      {/* A folder has no size of its own; Contents gives its total. */}
+                      {(entry.size != null || entry.kind !== "directory") && (
+                        <Fact label={t("explorer.details.size")}>{entry.size != null ? bytes(entry.size) : "–"}</Fact>
+                      )}
+                      {entry.kind !== "directory" && (
+                        <Fact label={t("explorer.details.encrypted")}>
+                          {entry.encrypted ? t("explorer.details.encrypted_yes") : t("explorer.details.encrypted_no")}
+                        </Fact>
+                      )}
+                      {contents && (
+                        <Fact label={t("explorer.details.contents")}>
+                          {t("explorer.details.contents_files_in_folders", {
+                            count: contents.files,
+                            in_folders: t("explorer.details.contents_in_folders", { count: contents.directories }),
+                            size: bytes(contents.bytes),
+                          })}
+                        </Fact>
+                      )}
+                      {entry.added && <Fact label={t("explorer.details.added")}>{stamp(entry.added)}</Fact>}
+                      {entry.kind !== "directory" && entry.state && (
+                        <Fact label={t("explorer.details.health")}>
+                          <HealthStatus entry={entry} />
+                        </Fact>
+                      )}
+                      {entry.last_check && <Fact label={t("explorer.details.last_check")}>{stamp(entry.last_check)}</Fact>}
+                      {entry.next_check && <Fact label={t("explorer.details.next_check")}>{stamp(entry.next_check)}</Fact>}
+                  {details.data.source_revision && <Fact label={i18n.t("explorer.source_revision")}><span className="break-all font-mono text-xs">{details.data.source_revision}</span></Fact>}
+                  {details.data.cache_warning && <Fact label={i18n.t("explorer.cache")}><span className="text-warning-text">{details.data.cache_warning}</span></Fact>}
+                  {details.data.cache_available && !details.data.cache_warning && <Fact label={i18n.t("explorer.native_cache")}>{bytes(details.data.cached_ranges.reduce((n, r) => n + r.end - r.start, 0))}{" "}{i18n.t("explorer.committed_in")}{" "}{details.data.cached_ranges.length}{" "}{i18n.t("explorer.ranges")}</Fact>}
+                  {details.data.regrab && <Fact label={i18n.t("explorer.replacement")}>{details.data.regrab.stage.replaceAll("_", " ")}{" "}{i18n.t("explorer.revision")}{" "}{details.data.regrab.revision}{details.data.regrab.command_id != null && <>{" "}{i18n.t("explorer.command")}{" "}{details.data.regrab.command_id}</>}</Fact>}
+                      {segments && (
+                        <Fact label={t("explorer.details.segments")}>
+                          {segments.parts > 1
+                            ? t("explorer.details.segments_parts", { segments: segments.segments, count: segments.parts })
+                            : num(segments.segments)}
+                          {segments.missing > 0 && (
+                            <span className="text-destructive"> · {t("explorer.details.missing", { count: segments.missing })}</span>
+                          )}
+                          {segments.corrupt > 0 && (
+                            <span className="text-destructive"> · {t("explorer.details.corrupt", { count: segments.corrupt })}</span>
+                          )}
+                        </Fact>
+                      )}
+                      {job && (
+                        <Fact label={t("explorer.details.job")}>
+                          <span className="break-all">{job.name}</span>
+                          <span className="text-muted-foreground"> · {t(jobStates[job.status])}</span>
+                        </Fact>
+                      )}
+                      {job && <Fact label={t("explorer.details.nzb")}>{job.file_name}</Fact>}
+                      {(job?.category ?? entry.category) && (
+                        <Fact label={t("explorer.details.category")}>{job?.category ?? entry.category}</Fact>
+                      )}
+                      <Fact label={t("explorer.details.id")}>
+                        <span className="font-mono text-xs">{id}</span>
+                      </Fact>
+                    </dl>
+                    <div className="min-w-0 space-y-4">
+                      {media && <Media media={media} />}
+                      {file && <ReadHistory id={id} />}
+                      <div>
+                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">
+                          {t("explorer.details.mount_paths")}
+                        </h3>
+                        {links.length === 0 ? (
+                          <p className="text-muted-foreground">{t("explorer.details.no_mount_path")}</p>
+                        ) : (
+                          <ul className="space-y-0.5">
+                            {links.map((l) => (
+                              <li key={l} className="font-mono text-xs break-all">
+                                {l}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                      <div>
+                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">
+                          {t("explorer.details.health_history")}
+                        </h3>
+                        {checks.length === 0 ? (
+                          <p className="text-muted-foreground">{t("explorer.details.not_checked")}</p>
+                        ) : (
+                          <ul className="space-y-1">
+                            {checks.map((c) => (
+                              <li key={c.created_at} className="flex items-baseline gap-3">
+                                <span className="text-muted-foreground w-28 shrink-0" title={stamp(c.created_at)}>
+                                  {ago(c.created_at)}
+                                </span>
+                                <span className="min-w-0">
+                                  <CheckStatus check={c} />
+                                  {c.message && (
+                                    <span lang="en" className="text-muted-foreground block text-xs break-words">
+                                      {c.message}
+                                    </span>
+                                  )}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </div>
+              );
+            })()
           );
-        })()
-      )}
-    </Container>
+  if (embedded) {
+    return (
+      <div className="min-w-0 space-y-4 wrap-anywhere">
+        {entry && <div>
+          <h2 className="font-medium"><ReleaseName name={entry.name} /></h2>
+          <p className="text-muted-foreground font-mono text-xs break-all">{entry.path}</p>
+        </div>}
+        {content}
+      </div>
+    );
+  }
+  return (
+    <Sheet open onOpenChange={(open) => !open && onClose()}>
+      <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
+        <SheetHeader className="border-b pr-12">
+          <SheetTitle className="wrap-anywhere">{entry ? <ReleaseName name={entry.name} /> : t("explorer.details.title")}</SheetTitle>
+          <SheetDescription className="font-mono text-xs break-all">{entry?.path ?? "\u00a0"}</SheetDescription>
+        </SheetHeader>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">{content}</div>
+      </SheetContent>
+    </Sheet>
   );
 }
 
 export function Explorer() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   // Links from other pages open one file (`?item=<id>&search=<name>`), or search and open a lone hit.
   const [params] = useSearchParams();
@@ -764,9 +1058,31 @@ export function Explorer() {
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string | undefined>(params.get("item") ?? undefined);
   const [playing, setPlaying] = useState<Entry>();
+  // Details and the player unmount on close, so Radix cannot hand focus back. Keep the row control that opened the
+  // first of them, and return focus to it once both are closed: Details → Play → Escape lands on the row too.
+  const returnTo = useRef<Element | null>(null);
+  const remember = () => {
+    if (selected || playing) return;
+    const active = document.activeElement;
+    // An item in a row's More actions menu unmounts with the menu; its trigger stays.
+    const trigger = active?.closest('[role="menu"]')?.getAttribute("aria-labelledby");
+    returnTo.current = (trigger && document.getElementById(trigger)) || active;
+  };
+  const layered = !!selected || !!playing;
+  useEffect(() => {
+    if (layered) return;
+    const target = returnTo.current;
+    returnTo.current = null;
+    if (!(target instanceof HTMLElement)) return;
+    requestAnimationFrame(() => {
+      const lost = !document.activeElement || document.activeElement === document.body;
+      if (lost && target.isConnected) target.focus();
+    });
+  }, [layered]);
+  const [removing, setRemoving] = useState<string>();
   const [system, setSystem] = useState(false);
 
-  const minBytes = Number.parseFloat(minSize) * 1e9;
+  const minBytes = typedNumber(minSize) * 1e9;
   const filters: Filters = {
     search: search.trim() || undefined,
     state: health === ANY ? undefined : (health as Filters["state"]),
@@ -794,6 +1110,7 @@ export function Explorer() {
     queryFn: () => files(listQuery),
     enabled: flat,
     placeholderData: keepPreviousData,
+    refetchInterval: (q) => q.state.data?.entries.some((e) => e.pin_state === "pinning" || e.pin_state === "queued") ? 5000 : 30000,
   });
   const [pick, setPick] = useState(params.has("search") && !params.has("item"));
   if (pick && list.data && !list.isPlaceholderData) {
@@ -805,13 +1122,34 @@ export function Explorer() {
     set(v);
     setOffset(0);
   };
+  // A removal can take the open details item with it; close them when they show a removed item, or when their path is
+  // at or under the removed path. Details still loading have no cached path; the refetch below gets a 404 for those,
+  // and Details closes itself.
+  const removed = (ids: string[], path: string) => {
+    // Read the current selection, not the one from the render where the removal started.
+    setSelected((current) => {
+      if (current && ids.includes(current)) return undefined;
+      const open = current && client.getQueryData<Schemas["FileDetails"]>(["file", current])?.entry.path;
+      return open && (open === path || open.startsWith(`${path}/`)) ? undefined : current;
+    });
+    void client.invalidateQueries({ queryKey: ["files"] });
+    void client.invalidateQueries({ queryKey: ["file"] });
+    void client.invalidateQueries({ queryKey: ["removal"] });
+  };
   const actions: Actions = {
-    play: setPlaying,
-    select: (e) => setSelected(e.item_id ?? undefined),
+    play: (e) => {
+      remember();
+      setPlaying(e);
+    },
+    remove: (e) => setRemoving(e.item_id ?? undefined),
+    select: (e) => {
+      remember();
+      setSelected(e.item_id ?? undefined);
+    },
     check: (id) =>
       void body(api.POST("/api/v1/files/{id}/check", { params: { path: { id } } }))
         .then(() => {
-          toast.success("Health check started");
+          toast.success(t("explorer.toast.check_started"));
           window.setTimeout(() => {
             void client.invalidateQueries({ queryKey: ["files"] });
             void client.invalidateQueries({ queryKey: ["file", id] });
@@ -834,15 +1172,16 @@ export function Explorer() {
   const header = (
     <TableHeader>
       <TableRow>
-        <TableHead>Name</TableHead>
+        <TableHead>{t("explorer.column.name")}</TableHead>
         <TableHead className="w-8 sm:w-32">
-          <span className="sr-only sm:not-sr-only">Health</span>
+          <span className="sr-only sm:not-sr-only">{t("explorer.column.health")}</span>
         </TableHead>
-        <TableHead className="hidden w-28 lg:table-cell">Next check</TableHead>
-        <TableHead className="hidden w-28 md:table-cell">Added</TableHead>
-        <TableHead className="hidden w-24 text-right sm:table-cell">Size</TableHead>
+        {/* Long labels (German) wrap instead of running into the next head; a wider column would cost Name its room. */}
+        <TableHead className={cn("w-28 whitespace-normal", column.nextCheck)}>{t("explorer.column.next_check")}</TableHead>
+        <TableHead className={cn("w-28 whitespace-normal", column.added)}>{t("explorer.column.added")}</TableHead>
+        <TableHead className={cn("w-24 text-right", column.size)}>{t("explorer.column.size")}</TableHead>
         <TableHead className="w-20">
-          <span className="sr-only">Actions</span>
+          <span className="sr-only">{t("common.actions")}</span>
         </TableHead>
       </TableRow>
     </TableHeader>
@@ -850,14 +1189,14 @@ export function Explorer() {
 
   return (
     <>
-      <PageHeader title="Explorer" description="Everything in the library, as served over WebDAV and the mount" />
+      <PageHeader title={t("explorer.title")} description={t("explorer.description")} />
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <div className="relative min-w-full flex-1 sm:min-w-56">
           <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" aria-hidden />
           <Input
             className="pl-8"
-            placeholder="Search file names"
-            aria-label="Search file names"
+            placeholder={t("explorer.search")}
+            aria-label={t("explorer.search")}
             value={search}
             onChange={(e) => reset(setSearch)(e.target.value)}
           />
@@ -865,122 +1204,119 @@ export function Explorer() {
         {/* Grouped so phones get one row for filtering and one for viewing instead of a ragged wrap. */}
         <div className="flex items-center gap-2">
           <Select value={health} onValueChange={reset(setHealth)}>
-            <SelectTrigger className="w-36" aria-label="Health">
+            <SelectTrigger className="w-36" aria-label={t("explorer.filter.health")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={ANY}>Any health</SelectItem>
-              {Object.entries(healthStates).map(([value, [label]]) => (
+              <SelectItem value={ANY}>{t("explorer.filter.any_health")}</SelectItem>
+              {Object.entries(healthStates).map(([value, label]) => (
                 <SelectItem key={value} value={value}>
-                  {label}
+                  {t(label)}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
           <Button variant={showFilters ? "secondary" : "outline"} onClick={() => setShowFilters((s) => !s)}>
             <SlidersHorizontal />
-            Filters
+            {t("explorer.filter.button")}
           </Button>
         </div>
         <div className="flex items-center gap-2">
           <ToggleGroup
             type="single"
             variant="outline"
-            aria-label="View"
+            aria-label={t("explorer.view.label")}
             value={flat ? "list" : "tree"}
             onValueChange={(v) => v && setMode(v as "tree" | "list")}
           >
             <ToggleGroupItem value="tree" disabled={filtered} className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary px-3">
-              Tree
+              {t("explorer.view.tree")}
             </ToggleGroupItem>
             <ToggleGroupItem value="list" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary px-3">
-              List
+              {t("explorer.view.list")}
             </ToggleGroupItem>
           </ToggleGroup>
           <Select value={sort} onValueChange={(v) => reset(setSort)(v as typeof sort)}>
-            <SelectTrigger className="w-28 sm:w-32" aria-label="Sort by">
+            <SelectTrigger className="w-28 sm:w-32" aria-label={t("explorer.sort.label")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="name">Name</SelectItem>
-              <SelectItem value="size">Size</SelectItem>
-              <SelectItem value="added">Added</SelectItem>
+              <SelectItem value="name">{t("explorer.sort.name")}</SelectItem>
+              <SelectItem value="size">{t("explorer.sort.size")}</SelectItem>
+              <SelectItem value="added">{t("explorer.sort.added")}</SelectItem>
             </SelectContent>
           </Select>
           <IconButton
             variant="outline"
             size="icon"
-            label={order === "asc" ? "Sort descending" : "Sort ascending"}
+            label={order === "asc" ? t("explorer.sort.descending") : t("explorer.sort.ascending")}
             onClick={() => reset(setOrder)(order === "asc" ? "desc" : "asc")}
           >
             {order === "asc" ? <ArrowUpNarrowWide /> : <ArrowDownNarrowWide />}
           </IconButton>
-          <IconButton variant="outline" size="icon" label="Refresh" onClick={() => void client.invalidateQueries({ queryKey: ["files"] })}>
+          <IconButton variant="outline" size="icon" label={t("explorer.refresh")} onClick={() => void client.invalidateQueries({ queryKey: ["files"] })}>
             <RefreshCw />
           </IconButton>
         </div>
         {!flat && (
           <div className="flex items-center gap-2">
             <Switch id="system" checked={system} onCheckedChange={setSystem} />
-            <Label htmlFor="system">System folders</Label>
-            <InfoTip label="About system folders">
-              Shows /nzbs, /.ids, /completed-symlinks and the README. These are for WebDAV, the mount and the Arrs; most
-              actions are unavailable for them here.
-            </InfoTip>
+            <Label htmlFor="system">{t("explorer.system.label")}</Label>
+            <InfoTip label={t("explorer.system.about")}>{t("explorer.system.hint")}</InfoTip>
           </div>
         )}
       </div>
       {showFilters && (
         <div className="bg-card mb-3 flex flex-wrap items-end gap-3 rounded-lg border p-3">
           <div className="space-y-1">
-            <Label htmlFor="kind">Kind</Label>
+            <Label htmlFor="kind">{t("explorer.filter.kind")}</Label>
             <Select value={kind} onValueChange={reset(setKind)}>
               <SelectTrigger id="kind" className="w-40">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ANY}>Any kind</SelectItem>
-                <SelectItem value="nzb_file">Plain file</SelectItem>
-                <SelectItem value="multipart">Archive or multipart</SelectItem>
-                <SelectItem value="directory">Folder</SelectItem>
+                <SelectItem value={ANY}>{t("explorer.filter.any_kind")}</SelectItem>
+                <SelectItem value="nzb_file">{t("explorer.filter.kind_file")}</SelectItem>
+                <SelectItem value="multipart">{t("explorer.filter.kind_multipart")}</SelectItem>
+                <SelectItem value="directory">{t("explorer.filter.kind_folder")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1">
-            <Label htmlFor="repair">Repair</Label>
+            <Label htmlFor="repair">{t("explorer.filter.repair")}</Label>
             <Select value={repair} onValueChange={reset(setRepair)}>
               <SelectTrigger id="repair" className="w-36">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ANY}>Any repair</SelectItem>
+                <SelectItem value={ANY}>{t("explorer.filter.any_repair")}</SelectItem>
                 {Object.entries(checkRepairs).map(([value, label]) => (
                   <SelectItem key={value} value={value}>
-                    {label ?? "None"}
+                    {label ? t(label) : t("explorer.filter.repair_none")}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1">
-            <Label htmlFor="encryption">Encryption</Label>
+            <Label htmlFor="encryption">{t("explorer.filter.encryption")}</Label>
             <Select value={encrypted} onValueChange={reset(setEncrypted)}>
               <SelectTrigger id="encryption" className="w-36">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ANY}>Any encryption</SelectItem>
-                <SelectItem value="yes">Encrypted</SelectItem>
-                <SelectItem value="no">Not encrypted</SelectItem>
+                <SelectItem value={ANY}>{t("explorer.filter.any_encryption")}</SelectItem>
+                <SelectItem value="yes">{t("explorer.filter.encrypted")}</SelectItem>
+                <SelectItem value="no">{t("explorer.filter.not_encrypted")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1">
-            <Label htmlFor="category">Category</Label>
+            <Label htmlFor="category">{t("explorer.filter.category")}</Label>
             <Input id="category" className="w-36" value={category} onChange={(e) => reset(setCategory)(e.target.value)} />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="min-size">Min size (GB)</Label>
+            <Label htmlFor="min-size">{t("explorer.filter.min_size")}</Label>
             <Input
               id="min-size"
               className="w-28"
@@ -990,23 +1326,23 @@ export function Explorer() {
             />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="added">Added</Label>
+            <Label htmlFor="added">{t("explorer.filter.added")}</Label>
             <Select value={within} onValueChange={reset(setWithin)}>
               <SelectTrigger id="added" className="w-36">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ANY}>Any time</SelectItem>
-                <SelectItem value="24h">Last 24 hours</SelectItem>
-                <SelectItem value="7d">Last 7 days</SelectItem>
-                <SelectItem value="30d">Last 30 days</SelectItem>
+                <SelectItem value={ANY}>{t("explorer.filter.any_time")}</SelectItem>
+                <SelectItem value="24h">{t("explorer.filter.last_24h")}</SelectItem>
+                <SelectItem value="7d">{t("explorer.filter.last_7d")}</SelectItem>
+                <SelectItem value="30d">{t("explorer.filter.last_30d")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           {filtered && (
             <Button variant="ghost" onClick={clearFilters}>
               <X />
-              Clear filters
+              {t("common.clear_filters")}
             </Button>
           )}
         </div>
@@ -1017,12 +1353,18 @@ export function Explorer() {
         ) : list.isError ? (
           <Failure error={list.error} />
         ) : list.data.total === 0 && !filtered ? (
-          <Empty title="The library is empty">Files show up here once a download is imported.</Empty>
+          <Empty title={t("explorer.empty.title")}>{t("explorer.empty.description")}</Empty>
         ) : (
           <>
             {list.data.total > 0 && (
               <p className="text-muted-foreground mb-2 tabular-nums">
-                {list.data.total.toLocaleString()} matching · showing {offset + 1}–{offset + list.data.entries.length}
+                {offset === 0 && list.data.entries.length >= list.data.total
+                  ? t("explorer.list.matching", { count: list.data.total })
+                  : t("explorer.list.showing", {
+                      count: list.data.total,
+                      first: offset + 1,
+                      last: offset + list.data.entries.length,
+                    })}
               </p>
             )}
             <Panel className={cn(list.isFetching && "opacity-80")}>
@@ -1030,17 +1372,17 @@ export function Explorer() {
                 {header}
                 <TableBody>
                   {list.data.total === 0 && (
-                    <TableRow className="[&>td]:hover:bg-inherit">
-                      <TableCell colSpan={6} className="py-10 text-center whitespace-normal">
-                        <p className="font-medium">No results found</p>
-                        <p className="text-muted-foreground mt-1">
-                          {filters.search ? <>No files match “{filters.search}” with these filters.</> : "No files match these filters."}
-                        </p>
-                        <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
-                          Clear filters
-                        </Button>
-                      </TableCell>
-                    </TableRow>
+                    <MessageRow depth={0} rowClassName="[&>td]:hover:bg-inherit" className="py-10">
+                      <p className="font-medium">{t("common.no_results")}</p>
+                      <p className="text-muted-foreground mt-1">
+                        {filters.search
+                          ? t("explorer.list.no_match", { term: filters.search })
+                          : t("explorer.list.no_match_filters")}
+                      </p>
+                      <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
+                        {t("common.clear_filters")}
+                      </Button>
+                    </MessageRow>
                   )}
                   {list.data.entries.map((entry) => (
                     <TableRow key={entry.path} data-state={entry.item_id === selected ? "selected" : undefined}>
@@ -1088,10 +1430,16 @@ export function Explorer() {
           id={selected}
           actions={actions}
           onClose={() => setSelected(undefined)}
-          onRemoved={() => {
-            setSelected(undefined);
-            void client.invalidateQueries({ queryKey: ["files"] });
-          }}
+          onRemove={setRemoving}
+        />
+      )}
+      {removing && (
+        <RemoveDialog
+          key={`remove-${removing}`}
+          id={removing}
+          open
+          onOpenChange={(open) => !open && setRemoving(undefined)}
+          onRemoved={removed}
         />
       )}
       {playing && <Player entry={playing} onClose={() => setPlaying(undefined)} />}

@@ -35,7 +35,7 @@ struct Saved {
     #[serde(default)]
     observation: Option<String>,
 }
-#[utoipa::path(get,operation_id="regrab_status",path="/api/v1/health/regrabs/{id}",params(("id"=Uuid,Path)),responses((status=200,body=Option<Status>)))]
+#[utoipa::path(get,operation_id="regrab_status", tag = "health", summary = "Read a replacement request",path="/api/v1/health/regrabs/{id}",params(("id"=Uuid,Path)),responses((status=200,body=Option<Status>)))]
 pub async fn status(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
@@ -108,7 +108,7 @@ pub struct Control {
     pub revision: i64,
     pub operation: Operation,
 }
-#[utoipa::path(post,operation_id="regrab_control",path="/api/v1/health/regrabs/{id}",request_body=Control,params(("id"=Uuid,Path)),responses((status=200,body=Option<Status>)))]
+#[utoipa::path(post,operation_id="regrab_control", tag = "health", summary = "Observe, abandon, or resume a replacement request",path="/api/v1/health/regrabs/{id}",request_body=Control,params(("id"=Uuid,Path)),responses((status=200,body=Option<Status>)))]
 pub async fn control(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
@@ -157,7 +157,7 @@ pub struct Page {
     pub entries: Vec<Status>,
     pub next: Option<Cursor>,
 }
-#[utoipa::path(get,operation_id="regrab_list",path="/api/v1/health/regrabs",params(PageQuery),responses((status=200,body=Page)))]
+#[utoipa::path(get,operation_id="regrab_list", tag = "health", summary = "List journaled replacement requests",path="/api/v1/health/regrabs",params(PageQuery),responses((status=200,body=Page)))]
 pub async fn list(
     State(admin): State<Arc<Admin>>,
     Query(query): Query<PageQuery>,
@@ -200,7 +200,7 @@ pub struct LegacyRepairStatus {
     retired_at: Option<i64>,
     source_present: bool,
 }
-#[utoipa::path(get,operation_id="legacy_repair_status",path="/api/v1/health/legacy-repairs",responses((status=200,body=Vec<LegacyRepairStatus>)))]
+#[utoipa::path(get,operation_id="legacy_repair_status", tag = "health", summary = "List imported repair holds",path="/api/v1/health/legacy-repairs",responses((status=200,body=Vec<LegacyRepairStatus>)))]
 pub async fn legacy_status(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<Vec<LegacyRepairStatus>>, Fail> {

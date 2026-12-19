@@ -1,6 +1,6 @@
 //! Private, resumable pointer scans. Worker nonces fence late filesystem work;
 //! incomplete generations cannot replace the last complete public link index.
-use super::{Db, Error, Pool, catalogue::Link, now_ms};
+use super::{Db, Error, Pool, catalogue::Link, now_ms, on};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Component, Path};

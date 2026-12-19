@@ -5,7 +5,7 @@ use bytes::Bytes;
 use infinidysk_nntp::Body;
 use infinidysk_nntp::Client;
 use infinidysk_par2::Id;
-use infinidysk_par2::repair::{self, VerifiedRepair};
+use infinidysk_par2::fork_repair::{self as repair, VerifiedRepair};
 use std::{collections::BTreeSet, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
@@ -186,6 +186,7 @@ impl Plan {
             articles.push(VerifiedArticle {
                 id: segment.id.clone(),
                 body: Body {
+                    announced: assembled.len() as u64,
                     data: Bytes::from(assembled),
                     offset: start,
                     file_size: source.segments.size(),

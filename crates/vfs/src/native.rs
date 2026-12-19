@@ -196,6 +196,22 @@ impl NativeReader {
         }
         Poll::Ready(Ok(()))
     }
+    pub(crate) fn poll_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        let remaining = usize::try_from(self.end.saturating_sub(self.pos)).unwrap_or(usize::MAX);
+        let mut bytes = vec![0; max.min(remaining).min(BLOCK_BYTES)];
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(None));
+        }
+        let mut buf = ReadBuf::new(&mut bytes);
+        ready!(self.read(cx, &mut buf))?;
+        let len = buf.filled().len();
+        bytes.truncate(len);
+        Poll::Ready(Ok((len != 0).then(|| Bytes::from(bytes))))
+    }
 }
 impl AsyncRead for NativeReader {
     fn poll_read(

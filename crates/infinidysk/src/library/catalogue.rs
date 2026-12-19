@@ -106,7 +106,7 @@ fn walk(root: &Path, known: &Known, cancel: &CancellationToken) -> io::Result<Ve
                 {
                     pending.push((path, depth + 1));
                 }
-            } else if let Some(link) = classify(&path, &meta, known) {
+            } else if let Some(link) = classify(&path, &meta, known)? {
                 path_bytes = path_bytes.saturating_add(link.pointer.text().len());
                 if found.len() >= MAX_LINKS || path_bytes > MAX_PATH_BYTES {
                     return Err(io::Error::other("library snapshot exceeds memory bound"));
@@ -168,11 +168,9 @@ impl Library {
         Known {
             skip: protected(settings, &mounts),
             mount_dirs: mounts,
-            keys: std::iter::once(settings.imports.strm_key.0.clone())
-                .chain(previous.into_iter().map(|k| k.key))
-                .filter(|k| !k.is_empty())
-                .collect(),
-            legacy: self.legacy_accepted(),
+            mount_dir: settings.mount.dir.trim_end_matches('/').to_owned(),
+            public_url: settings.network.public_url.clone(),
+            ..self.strm_signatures(settings, previous)
         }
     }
     pub(crate) async fn run_catalogue(self: Arc<Self>) {
@@ -415,7 +413,7 @@ pub(crate) async fn roots(admin: &Admin) -> Result<Vec<RootView>, Fail> {
         })
         .collect())
 }
-#[utoipa::path(get,operation_id="library_catalogue_roots",path="/api/v1/library/catalogue",responses((status=200,body=Vec<RootView>)))]
+#[utoipa::path(get,operation_id="library_catalogue_roots", tag = "library", summary = "List indexed library roots",path="/api/v1/library/catalogue",responses((status=200,body=Vec<RootView>)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Result<Json<Vec<RootView>>, Fail> {
     Ok(Json(roots(&admin).await?))
 }
@@ -424,7 +422,7 @@ pub async fn status(State(admin): State<Arc<Admin>>) -> Result<Json<Vec<RootView
 pub struct Refresh {
     pub root: Option<String>,
 }
-#[utoipa::path(post,operation_id="library_catalogue_refresh",path="/api/v1/library/catalogue",request_body=Refresh,responses((status=200)))]
+#[utoipa::path(post,operation_id="library_catalogue_refresh", tag = "library", summary = "Refresh a library index",path="/api/v1/library/catalogue",request_body=Refresh,responses((status=200)))]
 pub async fn refresh(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<Refresh>,
@@ -471,7 +469,7 @@ pub struct GroupView {
     pub unavailable: u64,
     pub stale: bool,
 }
-#[utoipa::path(get,operation_id="library_catalogue_groups",path="/api/v1/library/catalogue/groups",params(Browse),responses((status=200,body=Vec<GroupView>)))]
+#[utoipa::path(get,operation_id="library_catalogue_groups", tag = "library", summary = "List indexed library groups",path="/api/v1/library/catalogue/groups",params(Browse),responses((status=200,body=Vec<GroupView>)))]
 pub async fn groups(
     State(admin): State<Arc<Admin>>,
     Query(q): Query<Browse>,
@@ -527,7 +525,7 @@ impl FileView {
         }
     }
 }
-#[utoipa::path(get,operation_id="library_catalogue_files",path="/api/v1/library/catalogue/files",params(Browse),responses((status=200,body=Vec<FileView>)))]
+#[utoipa::path(get,operation_id="library_catalogue_files", tag = "library", summary = "List indexed library files",path="/api/v1/library/catalogue/files",params(Browse),responses((status=200,body=Vec<FileView>)))]
 pub async fn files(
     State(admin): State<Arc<Admin>>,
     Query(q): Query<Browse>,
@@ -585,6 +583,7 @@ mod tests {
             keys: vec!["key".into()],
             legacy: false,
             skip: vec![dir.join("skip")],
+            ..Known::default()
         };
         std::os::unix::fs::symlink(
             format!("/known-mount/{}", id.ids_path()),
@@ -619,6 +618,7 @@ mod tests {
             keys: vec!["key".into()],
             legacy: false,
             skip: vec![],
+            ..Known::default()
         };
         let original = scope("/library", &settings, &known).unwrap();
         known.keys.push("other".into());

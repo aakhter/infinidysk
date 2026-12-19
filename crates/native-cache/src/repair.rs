@@ -829,6 +829,7 @@ impl infinidysk_nntp::ArticleRepairs for Store {
                 _ => infinidysk_nntp::Error::Unavailable,
             })?;
             Ok(infinidysk_nntp::Body {
+                announced: article.data.len() as u64,
                 data: article.data,
                 offset: article.geometry.offset,
                 file_size: article.geometry.file_size,

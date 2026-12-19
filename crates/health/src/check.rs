@@ -7,8 +7,8 @@ use std::hash::BuildHasher as _;
 use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
 use infinidysk_core::media::{self, Exceeded};
-use infinidysk_core::{FileMeta, Segment, Segments};
-use infinidysk_nntp::{ArticleFuture, Articles, Client, Error as NntpError, Workload};
+use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segment, repair::Omitted};
+use infinidysk_nntp::{ArticleFuture, Articles, Client, Error as NntpError, Expect, Workload};
 
 const MP4: &[&str] = &["mp4", "m4v", "mov"];
 /// Random sampled segments decoded besides the first.
@@ -34,26 +34,47 @@ pub struct Options {
 }
 
 /// A routine check's own requests, outside any import's budget.
-pub struct Direct<'a>(pub &'a Client);
+pub struct Direct<'a> {
+    pub client: &'a Client,
+    pub source: Option<(BlobId, i64)>,
+    pub meter: Option<&'a infinidysk_core::trace::Probe>,
+}
 
 impl Articles for Direct<'_> {
     fn stat<'a>(&'a self, id: &'a str) -> ArticleFuture<'a, ()> {
-        Box::pin(self.0.stat(id, Workload::Health, None))
+        Box::pin(self.client.stat(id, Workload::Health, None))
     }
 
-    fn body<'a>(&'a self, id: &'a str, begin: Option<u64>) -> ArticleFuture<'a, Bytes> {
+    fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
             let body = self
-                .0
-                .body_with(id, Workload::Health, None, None, begin)
+                .client
+                .body_with(id, Workload::Health, self.meter, None, expect)
                 .await?;
             Ok(body.data)
+        })
+    }
+
+    fn repair_source(&self) -> Option<(BlobId, i64)> {
+        self.source
+    }
+
+    fn omitted<'a>(&'a self, key: &'a Omitted) -> ArticleFuture<'a, Bytes> {
+        Box::pin(async move {
+            if self.source != Some((key.nzb, key.generation)) {
+                return Err(NntpError::NotFound);
+            }
+            self.client
+                .repaired_omitted(key)
+                .await?
+                .map(|body| body.data)
+                .ok_or(NntpError::NotFound)
         })
     }
 }
 
 #[derive(Debug)]
-enum Probe {
+pub(super) enum Probe {
     Present,
     Missing,
     Corrupt,
@@ -80,6 +101,12 @@ pub async fn run(
     let sample = media::sample_depth(n, opts.percent, opts.depth);
     // Known holes are re-probed with BODY so a recovery is noticed.
     let mut bodies: BTreeSet<usize> = old_missing.union(&old_corrupt).copied().collect();
+    bodies.extend(
+        segments
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (s, _, _, _))| s.id.is_empty().then_some(i)),
+    );
     if n > 0 {
         bodies.insert(0);
         for _ in 0..RANDOM_BODIES {
@@ -151,7 +178,8 @@ pub(super) struct Sample {
 /// Fork import-sweep budget: first/last and an even 1% spread, 8–32 BODY reads.
 /// Known holes are included, with an explicit 64-article ceiling for this pass.
 pub(super) async fn import_sample(client: &Client, meta: &FileMeta) -> Sample {
-    let parts = parts(meta);
+    let runs = meta.runs();
+    let parts: Vec<_> = runs.iter().map(|run| run.segments).collect();
     let count: usize = parts.iter().map(|p| p.items.len()).sum();
     let target = count.div_ceil(100).clamp(8, 32).min(count);
     let mut selected: BTreeSet<usize> = media::spread(count, 1, 1, target).into_iter().collect();
@@ -169,10 +197,7 @@ pub(super) async fn import_sample(client: &Client, meta: &FileMeta) -> Sample {
         }
         base += part.items.len();
     }
-    let starts: Vec<u64> = match meta {
-        FileMeta::Nzb(_) => vec![0],
-        FileMeta::Multipart(f) => f.parts.iter().map(|p| p.offset).collect(),
-    };
+    let starts = runs.iter().map(|run| run.offset);
     let mut jobs = Vec::new();
     let mut base = 0;
     for (part, start) in parts.into_iter().zip(starts) {
@@ -268,45 +293,36 @@ pub fn mark(meta: &mut FileMeta, missing: &[usize], corrupt: &[usize]) -> bool {
     changed
 }
 
-/// A segment with its expected `=ypart` offset when sizes are trusted.
-type Placed<'a> = (&'a Segment, Option<u64>);
+/// A segment, where its layout puts the article, whether its sizes are trusted, and its
+/// file's PAR2 entry.
+pub(super) type Placed<'a> = (&'a Segment, Option<Expect>, bool, Option<&'a Par2Proof>);
 
 /// Every segment in file order, with the recorded missing and corrupt flat indices.
-fn flatten(meta: &FileMeta) -> (Vec<Placed<'_>>, BTreeSet<usize>, BTreeSet<usize>) {
-    let starts: Vec<u64> = match meta {
-        FileMeta::Nzb(_) => vec![0],
-        FileMeta::Multipart(f) => f.parts.iter().map(|p| p.offset).collect(),
-    };
+pub(super) fn flatten(meta: &FileMeta) -> (Vec<Placed<'_>>, BTreeSet<usize>, BTreeSet<usize>) {
     let (mut all, mut missing, mut corrupt) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
-    for (part, start) in parts(meta).into_iter().zip(starts) {
+    for run in meta.runs() {
+        let (part, start, data, proof) = (run.segments, run.offset, run.data, run.proof);
         let base = all.len();
-        let flat = |i: &u32| base + usize::try_from(*i).unwrap_or(usize::MAX);
-        missing.extend(part.missing.iter().map(flat));
-        corrupt.extend(part.corrupt.iter().map(flat));
-        all.extend(part.items.iter().scan(start, |at, s| {
-            let begin = part.sizes_trusted.then_some(*at);
-            *at += u64::from(s.size);
-            Some((s, begin))
-        }));
+        // An index past its own run would name another run's article, or none.
+        let flat = |i: &u32| part.holds(*i).then(|| base + *i as usize);
+        missing.extend(part.missing.iter().filter_map(flat));
+        corrupt.extend(part.corrupt.iter().filter_map(flat));
+        // Invalid posted offsets are kept for the read to reject.
+        let expects = Expect::for_run(part, start, data);
+        all.extend(
+            part.items
+                .iter()
+                .zip(expects)
+                .map(|(s, expect)| (s, expect, part.sizes_trusted, proof)),
+        );
     }
     (all, missing, corrupt)
 }
 
-fn parts(meta: &FileMeta) -> Vec<&Segments> {
-    match meta {
-        FileMeta::Nzb(f) => vec![&f.segments],
-        FileMeta::Multipart(f) => f.parts.iter().map(|p| &p.segments).collect(),
-    }
-}
-
 /// Writes flat `missing`/`corrupt` indices back into each part's own sets.
 fn store(meta: &mut FileMeta, missing: &BTreeSet<usize>, corrupt: &BTreeSet<usize>) {
-    let parts: Vec<&mut Segments> = match meta {
-        FileMeta::Nzb(f) => vec![&mut f.segments],
-        FileMeta::Multipart(f) => f.parts.iter_mut().map(|p| &mut p.segments).collect(),
-    };
     let mut base = 0;
-    for part in parts {
+    for part in meta.segment_lists_mut() {
         let end = base + part.items.len();
         let local = |set: &BTreeSet<usize>| -> Vec<u32> {
             set.range(base..end)
@@ -328,10 +344,10 @@ async fn probe(
 ) -> (BTreeMap<usize, Probe>, Option<Vec<u8>>) {
     let mut runs = stream::iter(jobs)
         .map(|(i, body)| async move {
-            let (segment, begin) = segments[i];
-            if body {
-                let (probe, data) = fetch(articles, segment, begin).await;
-                (i, probe, data.filter(|_| i == 0))
+            let (segment, expect, trusted, proof) = segments[i];
+            if body || segment.id.is_empty() {
+                let (probe, data) = fetch(articles, segment, expect, trusted, proof).await;
+                (i, probe, data.filter(|_| i == 0).map(|data| data.to_vec()))
             } else {
                 (i, stat(articles, segment).await, None)
             }
@@ -345,7 +361,7 @@ async fn probe(
     (results, head)
 }
 
-async fn stat(articles: &dyn Articles, segment: &Segment) -> Probe {
+pub(super) async fn stat(articles: &dyn Articles, segment: &Segment) -> Probe {
     match articles.stat(&segment.id).await {
         Ok(()) => Probe::Present,
         Err(NntpError::NotFound) => Probe::Missing,
@@ -353,20 +369,34 @@ async fn stat(articles: &dyn Articles, segment: &Segment) -> Probe {
     }
 }
 
-/// BODY-reads `segment`; with `begin` (trusted sizes) it must be the part posted there,
-/// as playback requires.
-async fn fetch(
+/// BODY-reads `segment` as playback does: a copy posted where `expect` says is preferred.
+/// With `trusted` sizes it is required, so a copy that fits nowhere is corrupt; without,
+/// the provider's copy is what playback serves, so it is what the check judges.
+pub(super) async fn fetch(
     articles: &dyn Articles,
     segment: &Segment,
-    begin: Option<u64>,
-) -> (Probe, Option<Vec<u8>>) {
-    let probe = match articles.body(&segment.id, begin).await {
-        Ok(data) if begin.is_some() && data.len() != segment.size as usize => Probe::Corrupt,
-        Ok(data) => return (Probe::Present, Some(data.into())),
-        Err(NntpError::NotFound) => Probe::Missing,
-        Err(NntpError::CrcMismatch { .. } | NntpError::Yenc(_) | NntpError::TooLarge) => {
-            Probe::Corrupt
+    expect: Option<Expect>,
+    trusted: bool,
+    proof: Option<&Par2Proof>,
+) -> (Probe, Option<Bytes>) {
+    // An untrusted layout's guess is only a preference. Playback plays a copy, or a local
+    // repair, that fits nowhere, so the check reads it again without the guess.
+    let read = match articles.read(segment, expect, proof).await {
+        Err(NntpError::Placement(_) | NntpError::Repair(_)) if !trusted => {
+            articles.read(segment, None, proof).await
         }
+        read => read,
+    };
+    let probe = match read {
+        Ok(data) if trusted && data.len() != segment.size as usize => Probe::Corrupt,
+        Ok(data) => return (Probe::Present, Some(data)),
+        Err(NntpError::NotFound) => Probe::Missing,
+        Err(
+            NntpError::CrcMismatch { .. }
+            | NntpError::Yenc(_)
+            | NntpError::TooLarge
+            | NntpError::Placement(_),
+        ) => Probe::Corrupt,
         Err(e) => Probe::Inconclusive(e),
     };
     (probe, None)
@@ -381,7 +411,7 @@ fn classify(
     damaged: &[usize],
     head: Option<&[u8]>,
 ) -> Result<String, String> {
-    let total: usize = parts(meta).iter().map(|p| p.items.len()).sum();
+    let total: usize = meta.segment_lists().iter().map(|p| p.items.len()).sum();
     let summary = format!("{} of {total} segments missing or corrupt", damaged.len());
     let FileMeta::Nzb(file) = meta else {
         return Err(format!("{summary} in a file stored inside archive volumes"));
@@ -429,20 +459,21 @@ fn mp4_index(head: &[u8], len: u64) -> Option<(u64, u64)> {
     let mut pos = 0u64;
     loop {
         let at = usize::try_from(pos).ok()?;
-        let header = head.get(at..at + 8)?;
+        let header = head.get(at..at.checked_add(8)?)?;
         let kind = &header[4..8];
         let size = match u32::from_be_bytes(header[..4].try_into().ok()?) {
             0 => len.checked_sub(pos)?,
-            1 => u64::from_be_bytes(head.get(at + 8..at + 16)?.try_into().ok()?),
+            1 => u64::from_be_bytes(head.get(at + 8..at.checked_add(16)?)?.try_into().ok()?),
             s => u64::from(s),
         };
         if size < 8 {
             return None;
         }
+        let end = pos.checked_add(size)?;
         match kind {
-            b"moov" => return Some((pos, pos + size)),
-            b"mdat" => return Some(((pos + size).min(len), len)),
-            _ => pos += size,
+            b"moov" => return Some((pos, end)),
+            b"mdat" => return Some((end.min(len), len)),
+            _ => pos = end,
         }
     }
 }
@@ -457,6 +488,119 @@ mod tests {
     use infinidysk_core::NzbFile;
 
     use super::*;
+    use infinidysk_core::Segments;
+
+    /// A provider whose only copy of every article is another post's.
+    struct Misplaced;
+
+    impl Articles for Misplaced {
+        fn stat<'a>(&'a self, _: &'a str) -> ArticleFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn body<'a>(&'a self, _: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
+            Box::pin(async move {
+                match expect {
+                    Some(_) => Err(NntpError::Placement(Box::new(infinidysk_nntp::Placement {
+                        offset: 0,
+                        len: 900,
+                        decoded: None,
+                        file_size: 9000,
+                        part: Some(1),
+                        total: Some(9),
+                        provider: 0,
+                        providers: 1,
+                        agree: true,
+                    }))),
+                    None => Ok(Bytes::from_static(&[1; 900])),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_fits_nowhere_is_corrupt_only_on_a_trusted_layout() {
+        let segment = Segment {
+            id: "a".into(),
+            size: 1000,
+            fallbacks: Vec::new(),
+        };
+        let expect = Some(Expect::exact(0, 1000));
+        let (probe, _) = fetch(&Misplaced, &segment, expect, true, None).await;
+        assert!(matches!(probe, Probe::Corrupt));
+        // Playback serves the provider's copy of an untrusted layout, so the check does.
+        let (probe, data) = fetch(&Misplaced, &segment, expect, false, None).await;
+        assert!(matches!(probe, Probe::Present));
+        assert_eq!(data.unwrap().len(), 900);
+    }
+
+    /// A local repair that is shorter than the layout's guess, and no provider copy.
+    struct ShortRepair;
+
+    impl Articles for ShortRepair {
+        fn stat<'a>(&'a self, _: &'a str) -> ArticleFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn body<'a>(&'a self, _: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
+            Box::pin(async move {
+                match expect {
+                    Some(_) => Err(NntpError::Repair(
+                        "posted range differs from the requested article",
+                    )),
+                    None => Ok(Bytes::from_static(&[1; 900])),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repair_that_misses_an_untrusted_guess_is_still_checked() {
+        let segment = Segment {
+            id: "a".into(),
+            size: 1000,
+            fallbacks: Vec::new(),
+        };
+        let expect = Some(Expect::exact(0, 1000));
+        let (probe, _) = fetch(&ShortRepair, &segment, expect, true, None).await;
+        assert!(matches!(probe, Probe::Inconclusive(NntpError::Repair(_))));
+        // Playback reads an untrusted layout's repair without the guess, so the check does.
+        let (probe, data) = fetch(&ShortRepair, &segment, expect, false, None).await;
+        assert!(matches!(probe, Probe::Present));
+        assert_eq!(data.unwrap().len(), 900);
+    }
+
+    #[test]
+    fn damage_indices_past_their_run_are_ignored() {
+        let run = |missing| infinidysk_core::FilePart {
+            segments: Segments {
+                items: (0..2)
+                    .map(|i| Segment {
+                        id: format!("{missing:?}{i}"),
+                        size: 1000,
+                        fallbacks: Vec::new(),
+                    })
+                    .collect(),
+                missing,
+                ..Segments::default()
+            },
+            offset: 0,
+            data: infinidysk_core::ByteRange {
+                start: 0,
+                end: 2000,
+            },
+            split_after: false,
+            proof: None,
+        };
+        // Index 2 of the first run must not become the second run's first segment.
+        let meta = FileMeta::Multipart(infinidysk_core::MultipartFile {
+            parts: vec![run(vec![2, u32::MAX]), run(vec![0])],
+            crypt: None,
+        });
+        let (all, missing, _) = flatten(&meta);
+        assert_eq!(all.len(), 4);
+        assert_eq!(missing.into_iter().collect::<Vec<_>>(), [2]);
+    }
 
     fn file(n: usize) -> FileMeta {
         let items = (0..n)
@@ -516,6 +660,15 @@ mod tests {
     }
 
     #[test]
+    fn an_mp4_box_ending_past_the_offset_range_is_no_index() {
+        let mut head = vec![0, 0, 0, 16, b'f', b't', b'y', b'p'];
+        head.resize(16, 0);
+        head.extend_from_slice(&[0, 0, 0, 1, b'm', b'o', b'o', b'v']);
+        head.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(mp4_index(&head, 1000), None);
+    }
+
+    #[test]
     fn stores_flat_holes_per_part() {
         let mut meta = file(10);
         store(&mut meta, &BTreeSet::from([2, 4]), &BTreeSet::from([7]));
@@ -524,5 +677,51 @@ mod tests {
             (missing, corrupt),
             (BTreeSet::from([2, 4]), BTreeSet::from([7]))
         );
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn mp4_head() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            prop::collection::vec(any::<u8>(), 0..=128),
+            (prop::collection::vec(
+                (
+                    prop_oneof![Just(0u32), Just(1u32), 8u32..48u32],
+                    prop_oneof![
+                        Just(*b"ftyp"),
+                        Just(*b"free"),
+                        Just(*b"moov"),
+                        Just(*b"mdat")
+                    ],
+                    prop::collection::vec(any::<u8>(), 0..=32),
+                ),
+                1..=6
+            ),)
+                .prop_map(|(boxes,)| {
+                    let mut out = Vec::new();
+                    for (size, kind, body) in boxes {
+                        out.extend_from_slice(&size.to_be_bytes());
+                        out.extend_from_slice(&kind);
+                        out.extend_from_slice(&body);
+                    }
+                    out
+                }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn mp4_index_returns_ordered_range_without_panicking(
+            head in mp4_head(),
+            len in any::<u64>(),
+        ) {
+            if let Some((start, end)) = mp4_index(&head, len) {
+                prop_assert!(start <= end);
+            }
+        }
     }
 }

@@ -14,6 +14,7 @@ pub struct RevisionReader {
     client: Arc<Client>,
     fingerprint: [u8; 32],
     generation: u64,
+    fence: Option<crate::ReadVersion>,
 }
 impl RevisionReader {
     pub(crate) fn wrap(
@@ -21,9 +22,10 @@ impl RevisionReader {
         meta: Arc<CachedMeta>,
         client: Arc<Client>,
         fingerprint: [u8; 32],
+        fence: Option<crate::ReadVersion>,
     ) -> Reader {
         let generation = client.repair_generation();
-        if generation == 0 {
+        if generation == 0 && fence.is_none() {
             return inner;
         }
         Reader::Revision(Box::new(Self {
@@ -32,12 +34,33 @@ impl RevisionReader {
             client,
             fingerprint,
             generation: 0,
+            fence,
         }))
     }
     pub(crate) fn set_end(&mut self, end: u64) {
         self.inner.set_end(end);
     }
+    pub(crate) fn poll_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<io::Result<Option<bytes::Bytes>>> {
+        self.check()?;
+        let result = ready!(self.inner.poll_chunk(cx, max));
+        self.check()?;
+        Poll::Ready(result)
+    }
     fn check(&mut self) -> io::Result<()> {
+        if self
+            .fence
+            .as_ref()
+            .is_some_and(|version| !version.is_current())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file repaired; reopen the cached reader",
+            ));
+        }
         let generation = self.client.repair_generation();
         if generation == self.generation {
             return Ok(());

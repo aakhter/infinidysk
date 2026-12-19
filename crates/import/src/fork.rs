@@ -82,8 +82,8 @@ struct Witness {
     stamp: Stamp,
     sha256: String,
 }
-fn witness(path: &Path) -> Result<Option<Witness>, Error> {
-    let Some(before) = stamp(path)? else {
+fn witness(path: &Path, sqlite_wal: bool) -> Result<Option<Witness>, Error> {
+    let Some(mut before) = stamp(path)? else {
         return Ok(None);
     };
     let (_, sha256) = hash(path, MAX_DATABASE_BYTES)?;
@@ -91,6 +91,11 @@ fn witness(path: &Path) -> Result<Option<Witness>, Error> {
         return Err(Error::Invalid(
             "legacy state changed while reading export evidence",
         ));
+    }
+    // SQLite can refresh WAL ownership when a read-only connection opens.
+    // Across connections, the WAL identity, mtime and bytes establish continuity.
+    if sqlite_wal {
+        before.changed = (0, 0);
     }
     Ok(Some(Witness {
         stamp: before,
@@ -245,13 +250,16 @@ pub async fn export(
     let watched: Vec<_> = sources
         .iter()
         .flat_map(|(p, sqlite)| {
-            let mut paths = vec![p.clone()];
+            let mut paths = vec![(p.clone(), false)];
             if *sqlite {
-                paths.push(PathBuf::from(format!("{}-wal", p.display())));
+                paths.push((PathBuf::from(format!("{}-wal", p.display())), true));
             }
             paths
         })
-        .map(|p| Ok((p.clone(), witness(&p)?)))
+        .map(|(p, wal)| {
+            let before = witness(&p, wal)?;
+            Ok((p, wal, before))
+        })
         .collect::<Result<_, Error>>()?;
     // The effective snapshot and source witnesses must belong to the same generation.
     let cs_again = crate::Config::read(&config, vars).await?;
@@ -368,8 +376,8 @@ pub async fn export(
         bytes,
         sha256,
     });
-    for (path, before) in watched {
-        if witness(&path)? != before {
+    for (path, wal, before) in watched {
+        if witness(&path, wal)? != before {
             return Err(Error::Invalid(
                 "legacy state changed during export; stop 1.x and retry",
             ));
@@ -581,9 +589,9 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let file = root.join("journal");
         fs::write(&file, b"one").unwrap();
-        let before = witness(&file).unwrap();
+        let before = witness(&file, false).unwrap();
         fs::write(&file, b"two").unwrap();
-        assert_ne!(witness(&file).unwrap(), before);
+        assert_ne!(witness(&file, false).unwrap(), before);
         assert!(hash(&file, 2).is_err());
         let mut manifest = Manifest {
             version: 1,

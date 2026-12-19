@@ -64,13 +64,8 @@ pub(super) async fn scope(db: &Db, id: ItemId) -> anyhow::Result<Option<Scope>> 
                 segments.corrupt.clear();
                 Ok(())
             };
-        match &mut meta {
-            FileMeta::Nzb(file) => clear(0, &mut file.segments)?,
-            FileMeta::Multipart(file) => {
-                for (i, part) in file.parts.iter_mut().enumerate() {
-                    clear(i, &mut part.segments)?;
-                }
-            }
+        for (i, segments) in meta.segment_lists_mut().into_iter().enumerate() {
+            clear(i, segments)?;
         }
         let mut hash = Sha256::new();
         hash.update(b"par2-source-v1");
@@ -211,6 +206,11 @@ pub(super) async fn input(db: &Db, scope: &Scope) -> anyhow::Result<Option<Input
             FileMeta::Nzb(file) => add(&file.segments, &file.proof, 0)?,
             FileMeta::Multipart(file) => {
                 for part in &file.parts {
+                    add(&part.segments, &part.proof, part.offset)?;
+                }
+            }
+            FileMeta::Sliced(file) => {
+                for part in file.slices.iter().flat_map(|slice| &slice.parts) {
                     add(&part.segments, &part.proof, part.offset)?;
                 }
             }

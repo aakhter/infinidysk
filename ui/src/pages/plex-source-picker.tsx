@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
@@ -118,20 +119,16 @@ export function PlexSourcePicker({
     ) ?? [];
   if (!server)
     return (
-      <Empty title="Connect Plex to choose sources">
+      <Empty title={i18n.t("plex_source_picker.connect_plex_to_choose_sources")}>
         <Link
           className="text-primary underline"
           to="/library?source=connections"
-        >
-          Connect a Plex account and enable a server
-        </Link>
-        . Saved selections are retained.
-      </Empty>
+        >{i18n.t("plex_source_picker.connect_a_plex_account_and_enable_a")}{" "}</Link>{i18n.t("plex_source_picker.saved_selections_are_retained")}{" "}</Empty>
     );
   return (
     <div className="space-y-4">
       <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Plex server">
+        <Field label={i18n.t("plex_source_picker.plex_server")}>
           <Select
             value={server.id}
             onValueChange={(id) => {
@@ -141,7 +138,7 @@ export function PlexSourcePicker({
               setSearch("");
             }}
           >
-            <SelectTrigger aria-label="Plex source server">
+            <SelectTrigger aria-label={i18n.t("plex_source_picker.plex_source_server")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -154,8 +151,8 @@ export function PlexSourcePicker({
           </Select>
         </Field>
         <Field
-          label="Source profile"
-          hint="Lists and previews use this profile's verified access."
+          label={i18n.t("plex_source_picker.source_profile")}
+          hint={i18n.t("plex_source_picker.lists_and_previews_use_this_profile_s")}
         >
           <Select
             value={viewer}
@@ -164,7 +161,7 @@ export function PlexSourcePicker({
               setCustom(null);
             }}
           >
-            <SelectTrigger aria-label="Source profile">
+            <SelectTrigger aria-label={i18n.t("plex_source_picker.source_profile")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -191,11 +188,11 @@ export function PlexSourcePicker({
             setSearch("");
           }}
         >
-          <SelectTrigger className="w-full sm:w-64" aria-label="Source library">
+          <SelectTrigger className="w-full sm:w-64" aria-label={i18n.t("plex_source_picker.source_library")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="home">Home hubs</SelectItem>
+            <SelectItem value="home">{i18n.t("plex_source_picker.home_hubs")}</SelectItem>
             {libraries.data?.map((l) => (
               <SelectItem key={l.id} value={l.id}>
                 {l.kind === "movie" ? "Movies" : "TV"} · {l.title}
@@ -204,26 +201,22 @@ export function PlexSourcePicker({
           </SelectContent>
         </Select>
         <Input
-          aria-label="Find Plex source"
+          aria-label={i18n.t("plex_source_picker.find_plex_source")}
           className="w-full min-w-0 sm:flex-1 sm:max-w-sm"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Find hubs and collections"
+          placeholder={i18n.t("plex_source_picker.find_hubs_and_collections")}
         />
         <Button
           type="button"
           variant="outline"
           disabled={catalogue.isFetching}
           onClick={() => void catalogue.refetch()}
-        >
-          Refresh Plex catalogue
-        </Button>
+        >{i18n.t("plex_source_picker.refresh_plex_catalogue")}{" "}</Button>
       </div>
       {libraries.error && <Failure error={libraries.error} />}
       <p className="text-xs text-muted-foreground">
-        {value.filter((s) => s.enabled).length} enabled selections across all
-        servers. Refreshing does not remove saved selections.
-      </p>
+        {value.filter((s) => s.enabled).length}{" "}{i18n.t("plex_source_picker.enabled_selections_across_all_servers_refreshing_does")}{" "}</p>
       {catalogue.error && <Failure error={catalogue.error} />}
       {catalogue.isPending ? (
         <Loading />
@@ -265,8 +258,7 @@ export function PlexSourcePicker({
                           />
                         </div>
                         <span className="text-xs text-muted-foreground">
-                          {saved?.limit ?? 50} items
-                        </span>
+                          {saved?.limit ?? 50}{" "}{i18n.t("plex_source_picker.items")}{" "}</span>
                         <Button
                           type="button"
                           size="sm"
@@ -279,9 +271,7 @@ export function PlexSourcePicker({
                                 : { ...id, enabled: false },
                             )
                           }
-                        >
-                          Customize
-                        </Button>
+                        >{i18n.t("plex_source_picker.customize")}{" "}</Button>
                       </div>
                     );
                   })}
@@ -290,36 +280,31 @@ export function PlexSourcePicker({
             );
           })}
           {!catalogue.error && resources.length === 0 && (
-            <p className="text-sm text-muted-foreground">
-              No sources match this selection.
-            </p>
+            <p className="text-sm text-muted-foreground">{i18n.t("plex_source_picker.no_sources_match_this_selection")}{" "}</p>
           )}
         </div>
       )}
       {custom && (
         <section
           className="space-y-3 rounded-lg border bg-muted/30 p-4"
-          aria-label="Customize warming source"
+          aria-label={i18n.t("plex_source_picker.customize_warming_source")}
         >
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-sm font-medium">
-              Customize {resourceLabel(custom)}
+            <h3 className="text-sm font-medium">{i18n.t("plex_source_picker.customize")}{" "}{resourceLabel(custom)}
             </h3>
             <Button
               type="button"
               variant="ghost"
               size="sm"
               onClick={() => setCustom(null)}
-            >
-              Close
-            </Button>
+            >{i18n.t("plex_source_picker.close")}{" "}</Button>
           </div>
           <Field
-            label="Item limit"
-            hint="Warm an ordered prefix, from 1 to 1000 candidates."
+            label={i18n.t("plex_source_picker.item_limit")}
+            hint={i18n.t("plex_source_picker.warm_an_ordered_prefix_from_1_to")}
           >
             <Input
-              aria-label="Source item limit"
+              aria-label={i18n.t("plex_source_picker.source_item_limit")}
               type="number"
               min={1}
               max={1000}
@@ -333,11 +318,11 @@ export function PlexSourcePicker({
             />
           </Field>
           <Field
-            label="Excluded show IDs"
-            hint="Only these exact shows are excluded from this source."
+            label={i18n.t("plex_source_picker.excluded_show_ids")}
+            hint={i18n.t("plex_source_picker.only_these_exact_shows_are_excluded_from")}
           >
             <Input
-              aria-label="Source excluded shows"
+              aria-label={i18n.t("plex_source_picker.source_excluded_shows")}
               disabled={disabled}
               value={custom.excluded_shows.join(", ")}
               onChange={(e) => {
@@ -357,13 +342,8 @@ export function PlexSourcePicker({
             variant="outline"
             disabled={preview.isPending}
             onClick={() => preview.mutate(custom)}
-          >
-            Preview candidates
-          </Button>
-          <p className="text-xs text-muted-foreground">
-            Preview reads Plex metadata only. It does not download or queue
-            files and shows at most 50 candidates.
-          </p>
+          >{i18n.t("plex_source_picker.preview_candidates")}{" "}</Button>
+          <p className="text-xs text-muted-foreground">{i18n.t("plex_source_picker.preview_reads_plex_metadata_only_it_does")}{" "}</p>
           {preview.error && <Failure error={preview.error} />}
           <ul className="max-h-64 space-y-1 overflow-y-auto text-sm">
             {preview.data?.map((m) => (
@@ -377,15 +357,9 @@ export function PlexSourcePicker({
       )}
       {value.length > 0 && (
         <details className="rounded-lg border p-3">
-          <summary className="cursor-pointer text-sm font-medium">
-            Saved selections ({value.length})
+          <summary className="cursor-pointer text-sm font-medium">{i18n.t("plex_source_picker.saved_selections")}{value.length})
           </summary>
-          <p className="my-2 text-xs text-muted-foreground">
-            Saved selections include sources from other libraries and old Plex
-            paths. Check availability to distinguish an empty hub from a path
-            Plex no longer exposes. Checks never enable sources or download
-            media.
-          </p>
+          <p className="my-2 text-xs text-muted-foreground">{i18n.t("plex_source_picker.saved_selections_include_sources_from_other_libraries")}{" "}</p>
           <Button
             type="button"
             size="sm"
@@ -431,9 +405,7 @@ export function PlexSourcePicker({
                   variant="ghost"
                   disabled={disabled}
                   onClick={() => customize(s)}
-                >
-                  Customize
-                </Button>
+                >{i18n.t("plex_source_picker.customize")}{" "}</Button>
                 <Button
                   type="button"
                   size="sm"
@@ -443,9 +415,7 @@ export function PlexSourcePicker({
                     onChange(value.filter((_, i) => i !== index));
                     if (custom && same(custom, s)) setCustom(null);
                   }}
-                >
-                  Remove selection
-                </Button>
+                >{i18n.t("plex_source_picker.remove_selection")}{" "}</Button>
               </div>
             ))}
           </div>

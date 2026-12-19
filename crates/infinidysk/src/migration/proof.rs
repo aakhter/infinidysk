@@ -48,7 +48,7 @@ fn sha(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-#[utoipa::path(post,operation_id="migration_legacy_proof",path="/api/v1/migration/legacy-proof",request_body=Request,responses((status=200,body=Proof),(status=409,description="Source identity changed"),(status=503,description="Offline source unavailable or mapping lane busy")))]
+#[utoipa::path(post,operation_id="migration_legacy_proof", tag = "upgrade", summary = "Capture proof for an imported legacy member",path="/api/v1/migration/legacy-proof",request_body=Request,responses((status=200,body=Proof),(status=409,description="Source identity changed"),(status=503,description="Offline source unavailable or mapping lane busy")))]
 pub async fn capture(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<Request>,
@@ -216,7 +216,7 @@ pub struct ReimportProof {
     pub job_id: Uuid,
     pub download_dir: Uuid,
 }
-#[utoipa::path(post,operation_id="migration_reimport_proof",path="/api/v1/migration/reimport-proof",request_body=ReimportRequest,responses((status=200,body=ReimportProof),(status=409,description="Import or exact member identity differs")))]
+#[utoipa::path(post,operation_id="migration_reimport_proof", tag = "upgrade", summary = "Capture proof for a reimported member",path="/api/v1/migration/reimport-proof",request_body=ReimportRequest,responses((status=200,body=ReimportProof),(status=409,description="Import or exact member identity differs")))]
 pub async fn capture_reimport(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<ReimportRequest>,

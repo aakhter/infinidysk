@@ -168,7 +168,7 @@ pub struct LoginStatus {
     pub state: String,
     pub expires_at_ms: i64,
 }
-#[utoipa::path(post,operation_id="plex_login_start",path="/api/v1/plex/login",responses((status=200,body=LoginStart)))]
+#[utoipa::path(post,operation_id="plex_login_start", tag = "library", summary = "Start Plex sign-in",path="/api/v1/plex/login",responses((status=200,body=LoginStart)))]
 pub async fn start(
     State(admin): State<Arc<Admin>>,
     headers: HeaderMap,
@@ -229,7 +229,7 @@ async fn start_login(service: &Service, owner: String) -> Result<LoginStart, Fai
         expires_at_ms: expires,
     })
 }
-#[utoipa::path(get,operation_id="plex_login_poll",path="/api/v1/plex/login/{handle}",params(("handle"=String,Path)),responses((status=200,body=LoginStatus)))]
+#[utoipa::path(get,operation_id="plex_login_poll", tag = "library", summary = "Check Plex sign-in",path="/api/v1/plex/login/{handle}",params(("handle"=String,Path)),responses((status=200,body=LoginStatus)))]
 pub async fn poll(
     State(admin): State<Arc<Admin>>,
     Path(handle): Path<String>,
@@ -281,7 +281,7 @@ async fn poll_login(
         expires_at_ms: expires,
     })
 }
-#[utoipa::path(delete,operation_id="plex_login_cancel",path="/api/v1/plex/login/{handle}",params(("handle"=String,Path)),responses((status=200,body=LoginStatus)))]
+#[utoipa::path(delete,operation_id="plex_login_cancel", tag = "library", summary = "Cancel Plex sign-in",path="/api/v1/plex/login/{handle}",params(("handle"=String,Path)),responses((status=200,body=LoginStatus)))]
 pub async fn cancel(
     State(admin): State<Arc<Admin>>,
     Path(handle): Path<String>,
@@ -373,7 +373,7 @@ pub struct ServerHandle {
     pub connections: Vec<Connection>,
     pub owned: bool,
 }
-#[utoipa::path(post,operation_id="plex_discover_servers",path="/api/v1/plex/accounts/{id}/discover",params(("id"=String,Path)),responses((status=200,body=Vec<ServerHandle>)))]
+#[utoipa::path(post,operation_id="plex_discover_servers", tag = "library", summary = "Discover Plex servers",path="/api/v1/plex/accounts/{id}/discover",params(("id"=String,Path)),responses((status=200,body=Vec<ServerHandle>)))]
 pub async fn discover(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<String>,
@@ -440,7 +440,7 @@ pub struct Selection {
     pub handle: String,
     pub url: String,
 }
-#[utoipa::path(post,operation_id="plex_select_server",path="/api/v1/plex/servers",request_body=Selection,responses((status=200,body=String)))]
+#[utoipa::path(post,operation_id="plex_select_server", tag = "library", summary = "Select a Plex server",path="/api/v1/plex/servers",request_body=Selection,responses((status=200,body=String)))]
 pub async fn select(
     State(admin): State<Arc<Admin>>,
     headers: HeaderMap,
@@ -524,7 +524,7 @@ pub async fn select(
     drop(store);
     Ok(Json(resource.id))
 }
-#[utoipa::path(get,operation_id="plex_home_users",path="/api/v1/plex/accounts/{id}/home",params(("id"=String,Path)),responses((status=200,body=Vec<HomeUser>)))]
+#[utoipa::path(get,operation_id="plex_home_users", tag = "library", summary = "List Plex home users",path="/api/v1/plex/accounts/{id}/home",params(("id"=String,Path)),responses((status=200,body=Vec<HomeUser>)))]
 pub async fn home(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<String>,
@@ -545,7 +545,7 @@ pub struct Switch {
     pub user_id: String,
     pub pin: Option<Secret>,
 }
-#[utoipa::path(post,operation_id="plex_switch_home",path="/api/v1/plex/accounts/{id}/home",params(("id"=String,Path)),request_body=Switch,responses((status=200,body=String)))]
+#[utoipa::path(post,operation_id="plex_switch_home", tag = "library", summary = "Switch Plex home user",path="/api/v1/plex/accounts/{id}/home",params(("id"=String,Path)),request_body=Switch,responses((status=200,body=String)))]
 pub async fn switch_home(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<String>,
@@ -567,7 +567,7 @@ pub async fn switch_home(
     save_account(&admin.config, profile, None, Some(&account)).await?;
     Ok(Json(id))
 }
-#[utoipa::path(get,operation_id="plex_libraries",path="/api/v1/plex/servers/{id}/libraries",params(("id"=String,Path)),responses((status=200,body=Vec<Library>)))]
+#[utoipa::path(get,operation_id="plex_libraries", tag = "library", summary = "List Plex libraries",path="/api/v1/plex/servers/{id}/libraries",params(("id"=String,Path)),responses((status=200,body=Vec<Library>)))]
 pub async fn libraries(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<String>,
@@ -933,7 +933,7 @@ pub struct LibraryPage {
     pub next: Option<u32>,
     pub total: Option<u32>,
 }
-#[utoipa::path(get,operation_id="plex_library_browse",path="/api/v1/plex/servers/{id}/libraries/{library}/media",params(("id"=String,Path),("library"=String,Path),Browse),responses((status=200,body=LibraryPage)))]
+#[utoipa::path(get,operation_id="plex_library_browse", tag = "library", summary = "List media in a Plex library",path="/api/v1/plex/servers/{id}/libraries/{library}/media",params(("id"=String,Path),("library"=String,Path),Browse),responses((status=200,body=LibraryPage)))]
 pub async fn browse(
     State(admin): State<Arc<Admin>>,
     Path((id, library)): Path<(String, String)>,
@@ -994,7 +994,7 @@ pub struct SourceBrowse {
     pub viewer: String,
     pub library: Option<String>,
 }
-#[utoipa::path(get,operation_id="plex_source_catalogue",path="/api/v1/plex/servers/{id}/sources",params(("id"=String,Path),SourceBrowse),responses((status=200,body=Vec<infinidysk_plex::CatalogueSource>)))]
+#[utoipa::path(get,operation_id="plex_source_catalogue", tag = "library", summary = "List Plex sources for warming",path="/api/v1/plex/servers/{id}/sources",params(("id"=String,Path),SourceBrowse),responses((status=200,body=Vec<infinidysk_plex::CatalogueSource>)))]
 pub async fn source_catalogue(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<String>,
@@ -1042,7 +1042,7 @@ pub async fn source_catalogue(
     }
     Ok(response)
 }
-#[utoipa::path(post,operation_id="plex_source_preview",path="/api/v1/plex/sources/preview",request_body=infinidysk_plex::sources::Source,responses((status=200,body=Vec<infinidysk_plex::Media>)))]
+#[utoipa::path(post,operation_id="plex_source_preview", tag = "library", summary = "Preview media from a Plex source",path="/api/v1/plex/sources/preview",request_body=infinidysk_plex::sources::Source,responses((status=200,body=Vec<infinidysk_plex::Media>)))]
 pub async fn source_preview(
     State(admin): State<Arc<Admin>>,
     Json(mut source): Json<infinidysk_plex::sources::Source>,
@@ -1117,7 +1117,7 @@ pub struct SourceAvailability {
     pub message: String,
     pub viewer_name: Option<String>,
 }
-#[utoipa::path(post,operation_id="plex_source_validation",path="/api/v1/plex/sources/validate",request_body=SourceValidation,responses((status=200,body=Vec<SourceAvailability>)))]
+#[utoipa::path(post,operation_id="plex_source_validation", tag = "library", summary = "Validate Plex warming sources",path="/api/v1/plex/sources/validate",request_body=SourceValidation,responses((status=200,body=Vec<SourceAvailability>)))]
 pub async fn validate_sources(
     State(admin): State<Arc<Admin>>,
     Json(q): Json<SourceValidation>,

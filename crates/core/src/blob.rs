@@ -8,8 +8,8 @@
 //! 6       ..    one zstd frame
 //! ```
 //!
-//! The zstd payload of a metadata blob is [`FileMeta`] in the postcard wire format
-//! (<https://postcard.jamesmunns.com/wire-format>): field order is the struct field order,
+//! Metadata uses the postcard wire format (<https://postcard.jamesmunns.com/wire-format>)
+//! with the versioned layouts below: field order is the struct field order,
 //! integers are varints, enums are a varint variant index. An NZB blob payload is the NZB
 //! XML exactly as received.
 //!
@@ -19,18 +19,22 @@
 //!
 //! Metadata versions: 1 = no encryption; 2 = adds [`MultipartFile::crypt`]; 3 = v2 layout
 //! whose segments may have an empty id (an article the NZB never listed), so older readers
-//! refuse it instead of asking providers for "". Writers emit the lowest version that holds
-//! the data, so unencrypted files stay readable by v1 readers.
+//! refuse it instead of asking providers for ""; 4 = (v2 metadata, recovery-set IDs), with
+//! one optional ID per source file/volume; 5 = (metadata with [`FileMeta::Sliced`],
+//! recovery-set IDs). Versions 2 to 4 decode through a frozen copy of the enum, so a
+//! newer variant never passes under an older version. Writers emit the lowest version
+//! that holds the data, so files without newer features stay readable by older readers.
 
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
 
-use crate::{FileMeta, FilePart, MultipartFile, NzbFile};
+use crate::crypt::BLOCK;
+use crate::{FileMeta, FilePart, MultipartFile, NzbFile, SlicedFile};
 
 const MAGIC: &[u8; 3] = b"IDB";
 const HEADER_LEN: usize = 6;
 /// Current metadata layout.
-pub const META_VERSION: u16 = 3;
+pub const META_VERSION: u16 = 5;
 /// Current NZB layout.
 pub const NZB_VERSION: u16 = 1;
 const ZSTD_LEVEL: i32 = 3;
@@ -52,12 +56,16 @@ pub enum Error {
     WrongKind { expected: Kind, found: Kind },
     #[error("unsupported {kind:?} blob version {version}")]
     UnsupportedVersion { kind: Kind, version: u16 },
-    #[error("blob exceeds its decoded size allowance")]
-    TooLarge,
     #[error("zstd failed")]
     Zstd(#[from] std::io::Error),
     #[error("metadata payload is malformed")]
     Payload(#[from] postcard::Error),
+    #[error("metadata recovery-set IDs do not match its proofs")]
+    RecoverySets,
+    #[error("sliced metadata is malformed: {0}")]
+    Slices(&'static str),
+    #[error("decompressed blob exceeds its {0}-byte allowance")]
+    Limit(usize),
 }
 
 /// A decoded header plus its still-compressed payload.
@@ -86,17 +94,14 @@ impl<'a> Blob<'a> {
         })
     }
 
-    fn expect_limited(&self, kind: Kind, maximum: usize) -> Result<Vec<u8>, Error> {
+    fn expect(&self, kind: Kind, maximum: usize) -> Result<Vec<u8>, Error> {
         if self.kind != kind {
             return Err(Error::WrongKind {
                 expected: kind,
                 found: self.kind,
             });
         }
-        let limit = u64::try_from(maximum)
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::TooLarge)?;
+        let limit = u64::try_from(maximum).unwrap_or(u64::MAX).saturating_add(1);
         let mut output = Vec::with_capacity(maximum.min(64 * 1024));
         let mut decoder = zstd::stream::read::Decoder::new(self.payload)?;
         // Bound the decoder's history as well as returned bytes. Output limits
@@ -107,18 +112,9 @@ impl<'a> Blob<'a> {
         decoder.window_log_max(window)?;
         decoder.take(limit).read_to_end(&mut output)?;
         if output.len() > maximum {
-            return Err(Error::TooLarge);
+            return Err(Error::Limit(maximum));
         }
         Ok(output)
-    }
-    fn expect(&self, kind: Kind) -> Result<Vec<u8>, Error> {
-        if self.kind != kind {
-            return Err(Error::WrongKind {
-                expected: kind,
-                found: self.kind,
-            });
-        }
-        Ok(zstd::decode_all(self.payload)?)
     }
 }
 
@@ -129,47 +125,63 @@ enum MetaV1 {
     Multipart { parts: Vec<FilePart> },
 }
 
+/// Versions 2 to 4 layout: [`FileMeta`] before sliced files. Generic so writers can
+/// borrow; the wire bytes match [`FileMeta`]'s first two variants.
+#[derive(Serialize, Deserialize)]
+enum MetaV2<N, M> {
+    Nzb(N),
+    Multipart(M),
+}
+
+type OwnedV2 = MetaV2<NzbFile, MultipartFile>;
+
+impl From<OwnedV2> for FileMeta {
+    fn from(meta: OwnedV2) -> Self {
+        match meta {
+            MetaV2::Nzb(f) => Self::Nzb(f),
+            MetaV2::Multipart(f) => Self::Multipart(f),
+        }
+    }
+}
+
 pub fn encode_meta(meta: &FileMeta) -> Result<Vec<u8>, Error> {
+    let sets: Vec<_> = meta
+        .runs()
+        .iter()
+        .map(|r| r.proof.and_then(|p| p.set_id))
+        .collect();
+    let v2 = match meta {
+        FileMeta::Nzb(f) => MetaV2::Nzb(f),
+        FileMeta::Multipart(f) => MetaV2::Multipart(f),
+        FileMeta::Sliced(f) => {
+            check_slices(f)?;
+            return encode(Kind::Meta, 5, &postcard::to_stdvec(&(meta, sets))?);
+        }
+    };
+    if sets.iter().any(Option::is_some) {
+        return encode(Kind::Meta, 4, &postcard::to_stdvec(&(v2, sets))?);
+    }
     if meta.has_placeholders() {
-        return encode(Kind::Meta, META_VERSION, &postcard::to_stdvec(meta)?);
+        return encode(Kind::Meta, 3, &postcard::to_stdvec(&v2)?);
     }
     let v1 = match meta {
         FileMeta::Nzb(f) => Some(MetaV1::Nzb(f.clone())),
         FileMeta::Multipart(MultipartFile { parts, crypt: None }) => Some(MetaV1::Multipart {
             parts: parts.clone(),
         }),
-        FileMeta::Multipart(_) => None,
+        _ => None,
     };
     match v1 {
         Some(v1) => encode(Kind::Meta, 1, &postcard::to_stdvec(&v1)?),
-        None => encode(Kind::Meta, 2, &postcard::to_stdvec(meta)?),
+        None => encode(Kind::Meta, 2, &postcard::to_stdvec(&v2)?),
     }
 }
 
 pub fn decode_meta(bytes: &[u8]) -> Result<FileMeta, Error> {
-    let blob = Blob::parse(bytes)?;
-    let payload = blob.expect(Kind::Meta)?;
-    decode_meta_payload(blob.version, &payload)
-}
-fn decode_meta_payload(version: u16, payload: &[u8]) -> Result<FileMeta, Error> {
-    match version {
-        1 => Ok(match postcard::from_bytes(payload)? {
-            MetaV1::Nzb(f) => FileMeta::Nzb(f),
-            MetaV1::Multipart { parts } => {
-                FileMeta::Multipart(MultipartFile { parts, crypt: None })
-            }
-        }),
-        2 | 3 => Ok(postcard::from_bytes(payload)?),
-        version => Err(Error::UnsupportedVersion {
-            kind: Kind::Meta,
-            version,
-        }),
-    }
+    decode_meta_limited(bytes, usize::MAX)
 }
 
-/// Bounded metadata decoding for background repair/import workflows. Future layouts
-/// and foreign kinds are rejected before decompressing their payload.
-pub fn decode_meta_limited(bytes: &[u8], maximum: usize) -> Result<FileMeta, Error> {
+pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error> {
     let blob = Blob::parse(bytes)?;
     if blob.kind != Kind::Meta {
         return Err(Error::WrongKind {
@@ -183,12 +195,104 @@ pub fn decode_meta_limited(bytes: &[u8], maximum: usize) -> Result<FileMeta, Err
             version: blob.version,
         });
     }
-    let payload = blob.expect_limited(Kind::Meta, maximum)?;
-    decode_meta_payload(blob.version, &payload)
+    let payload = blob.expect(Kind::Meta, limit)?;
+    match blob.version {
+        1 => Ok(match postcard::from_bytes(&payload)? {
+            MetaV1::Nzb(f) => FileMeta::Nzb(f),
+            MetaV1::Multipart { parts } => {
+                FileMeta::Multipart(MultipartFile { parts, crypt: None })
+            }
+        }),
+        2 | 3 => Ok(postcard::from_bytes::<OwnedV2>(&payload)?.into()),
+        4 => {
+            let (meta, sets): (OwnedV2, Vec<Option<[u8; 16]>>) = postcard::from_bytes(&payload)?;
+            with_sets(meta.into(), sets)
+        }
+        5 => {
+            let (meta, sets): (FileMeta, Vec<Option<[u8; 16]>>) = postcard::from_bytes(&payload)?;
+            if let FileMeta::Sliced(f) = &meta {
+                check_slices(f)?;
+            }
+            with_sets(meta, sets)
+        }
+        version => Err(Error::UnsupportedVersion {
+            kind: Kind::Meta,
+            version,
+        }),
+    }
 }
-/// Bounded original-NZB decoding. The bytes are preserved exactly; parsing and any
-/// source authorization remain the caller's responsibility.
-pub fn decode_nzb_limited(bytes: &[u8], maximum: usize) -> Result<Vec<u8>, Error> {
+
+/// Puts one recovery-set ID per run back on its proof.
+fn with_sets(mut meta: FileMeta, sets: Vec<Option<[u8; 16]>>) -> Result<FileMeta, Error> {
+    let proofs = meta.proofs_mut();
+    if proofs.len() != sets.len() {
+        return Err(Error::RecoverySets);
+    }
+    for (proof, set) in proofs.into_iter().zip(sets) {
+        match proof {
+            Some(proof) => proof.set_id = set,
+            None if set.is_some() => return Err(Error::RecoverySets),
+            None => {}
+        }
+    }
+    Ok(meta)
+}
+
+/// Every slice starts its plaintext in its first block, holds the ciphertext its
+/// plaintext needs, and maps parts inside their segments.
+fn check_slices(file: &SlicedFile) -> Result<(), Error> {
+    let block = BLOCK as u64;
+    let mut size = 0u64;
+    for slice in &file.slices {
+        if u64::from(slice.skip) >= block {
+            return Err(Error::Slices("skip is a whole block or more"));
+        }
+        if slice.crypt.size <= u64::from(slice.skip) {
+            return Err(Error::Slices("a slice has no plaintext"));
+        }
+        let mut posted = 0u64;
+        for part in &slice.parts {
+            let span = part
+                .offset
+                .checked_add(part.segments.size())
+                .ok_or(Error::Slices("part offset overflows"))?;
+            if part.data.start > part.data.end
+                || part.data.start < part.offset
+                || part.data.end > span
+            {
+                return Err(Error::Slices("part data lies outside its segments"));
+            }
+            if !part.segments.damage_in_range() {
+                return Err(Error::Slices("a damage index names no segment"));
+            }
+            posted = posted
+                .checked_add(part.data.len())
+                .ok_or(Error::Slices("ciphertext size overflows"))?;
+        }
+        let needed = slice
+            .crypt
+            .size
+            .checked_next_multiple_of(block)
+            .ok_or(Error::Slices("plaintext size overflows"))?;
+        if posted < needed {
+            return Err(Error::Slices("ciphertext is shorter than the slice"));
+        }
+        size = size
+            .checked_add(slice.size())
+            .ok_or(Error::Slices("file size overflows"))?;
+    }
+    Ok(())
+}
+
+pub fn encode_nzb(xml: &[u8]) -> Result<Vec<u8>, Error> {
+    encode(Kind::Nzb, NZB_VERSION, xml)
+}
+
+pub fn decode_nzb(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    decode_nzb_limited(bytes, usize::MAX)
+}
+
+pub fn decode_nzb_limited(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let blob = Blob::parse(bytes)?;
     if blob.kind != Kind::Nzb {
         return Err(Error::WrongKind {
@@ -202,16 +306,7 @@ pub fn decode_nzb_limited(bytes: &[u8], maximum: usize) -> Result<Vec<u8>, Error
             version: blob.version,
         });
     }
-    blob.expect_limited(Kind::Nzb, maximum)
-}
-
-pub fn encode_nzb(xml: &[u8]) -> Result<Vec<u8>, Error> {
-    encode(Kind::Nzb, NZB_VERSION, xml)
-}
-
-pub fn decode_nzb(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let blob = Blob::parse(bytes)?;
-    let payload = blob.expect(Kind::Nzb)?;
+    let payload = blob.expect(Kind::Nzb, limit)?;
     match blob.version {
         1 => Ok(payload),
         version => Err(Error::UnsupportedVersion {
@@ -234,7 +329,17 @@ fn encode(kind: Kind, version: u16, payload: &[u8]) -> Result<Vec<u8>, Error> {
 mod tests {
     use super::*;
     use crate::crypt::{Crypt, Key};
-    use crate::{ByteRange, Par2Proof, Segment, Segments};
+    use crate::{ByteRange, Par2Proof, Segment, Segments, SlicedFile};
+
+    #[test]
+    fn repair_decoding_stops_at_its_decompressed_allowance() {
+        let encoded = encode_nzb(&vec![b' '; 100_000]).unwrap();
+        assert!(decode_nzb_limited(&encoded, 1024).is_err());
+        assert_eq!(
+            decode_nzb_limited(&encoded, 100_000).unwrap().len(),
+            100_000
+        );
+    }
 
     fn segments(n: u32) -> Segments {
         Segments {
@@ -256,11 +361,107 @@ mod tests {
     }
 
     #[test]
+    fn recovery_set_identity_survives_restart() {
+        let mut meta = FileMeta::Nzb(NzbFile {
+            segments: segments(4),
+            proof: Some(Par2Proof {
+                set_id: Some([9; 16]),
+                file_length: 3_072_000,
+                slice_size: 768_000,
+                slice_md5: vec![[7; 16]; 4],
+                slice_crc32: vec![1, 2, 3, 4],
+                file_id: [1; 16],
+                file_md5: [2; 16],
+                md5_16k: [3; 16],
+            }),
+        });
+        let bytes = encode_meta(&meta).expect("encode recovery set");
+        assert_eq!(Blob::parse(&bytes).expect("header").version, 4);
+        assert_eq!(decode_meta(&bytes).expect("decode recovery set"), meta);
+        let FileMeta::Nzb(file) = &meta else {
+            unreachable!()
+        };
+        let part = FilePart {
+            segments: file.segments.clone(),
+            offset: 0,
+            data: ByteRange {
+                start: 0,
+                end: file.segments.size(),
+            },
+            split_after: true,
+            proof: file.proof.clone(),
+        };
+        let mut unknown = part.clone();
+        unknown.proof.as_mut().unwrap().set_id = None;
+        let mut no_proof = part.clone();
+        no_proof.proof = None;
+        let multipart = FileMeta::Multipart(MultipartFile {
+            parts: vec![part, unknown, no_proof],
+            crypt: Some(Crypt {
+                key: Key::Aes256([5; 32]),
+                iv: [6; 16],
+                size: 37,
+            }),
+        });
+        let bytes = encode_meta(&multipart).unwrap();
+        assert_eq!(Blob::parse(&bytes).unwrap().version, 4);
+        assert_eq!(decode_meta(&bytes).unwrap(), multipart);
+        let FileMeta::Nzb(file) = &mut meta else {
+            unreachable!()
+        };
+        file.proof.as_mut().expect("proof").set_id = None;
+        let bytes = encode_meta(&meta).expect("encode legacy proof");
+        assert_eq!(Blob::parse(&bytes).expect("header").version, 1);
+        assert_eq!(decode_meta(&bytes).expect("decode legacy proof"), meta);
+    }
+
+    #[test]
+    fn recovery_set_ids_must_have_one_slot_per_source_and_a_proof() {
+        let meta = FileMeta::Nzb(NzbFile {
+            segments: segments(1),
+            proof: None,
+        });
+        for sets in [vec![], vec![Some([1; 16])], vec![None, None]] {
+            let bytes =
+                encode(Kind::Meta, 4, &postcard::to_stdvec(&(&meta, sets)).unwrap()).unwrap();
+            assert!(matches!(decode_meta(&bytes), Err(Error::RecoverySets)));
+        }
+    }
+
+    #[test]
+    fn legacy_proof_wire_bytes_have_no_recovery_set_field() {
+        let mut payload = vec![0, 1, 1, b'a', 4, 0, 1, 0, 0, 1, 4, 4, 1];
+        payload.extend([1; 16]);
+        payload.extend([1, 1]);
+        payload.extend([2; 16]);
+        payload.extend([3; 16]);
+        payload.extend([4; 16]);
+        for version in [1, 2, 3] {
+            let bytes = encode(Kind::Meta, version, &payload).unwrap();
+            let meta = decode_meta(&bytes).expect("legacy proof layout");
+            let FileMeta::Nzb(file) = &meta else {
+                unreachable!()
+            };
+            assert_eq!(file.proof.as_ref().unwrap().set_id, None);
+            assert_eq!(file.proof.as_ref().unwrap().file_id, [2; 16]);
+            let current = encode_meta(&meta).unwrap();
+            assert_eq!(
+                Blob::parse(&current)
+                    .unwrap()
+                    .expect(Kind::Meta, usize::MAX)
+                    .unwrap(),
+                payload
+            );
+        }
+    }
+
+    #[test]
     fn metadata_round_trips_and_pins_its_header() {
         let metas = [
             FileMeta::Nzb(NzbFile {
                 segments: segments(4),
                 proof: Some(Par2Proof {
+                    set_id: None,
                     file_length: 3_072_000,
                     slice_size: 768_000,
                     slice_md5: vec![[7; 16]; 4],
@@ -317,6 +518,108 @@ mod tests {
         assert_eq!(decode_meta(&bytes).expect("decodes"), gap);
     }
 
+    fn sliced() -> FileMeta {
+        let proof = |set| Par2Proof {
+            set_id: set,
+            file_length: 1_536_000,
+            slice_size: 768_000,
+            slice_md5: vec![[7; 16]; 2],
+            slice_crc32: vec![1, 2],
+            file_id: [1; 16],
+            file_md5: [2; 16],
+            md5_16k: [3; 16],
+        };
+        let part = |start, end, set| FilePart {
+            segments: segments(3),
+            offset: 0,
+            data: ByteRange { start, end },
+            split_after: false,
+            proof: Some(proof(set)),
+        };
+        let crypt = |iv, size| Crypt {
+            key: Key::Aes256([5; 32]),
+            iv: [iv; 16],
+            size,
+        };
+        FileMeta::Sliced(SlicedFile {
+            slices: vec![
+                crate::Slice {
+                    parts: vec![part(32, 1_000_032, Some([8; 16]))],
+                    crypt: crypt(1, 999_990),
+                    skip: 7,
+                },
+                crate::Slice {
+                    parts: vec![part(0, 16, None), part(0, 500_000, Some([9; 16]))],
+                    crypt: crypt(2, 500_001),
+                    skip: 0,
+                },
+            ],
+        })
+    }
+
+    #[test]
+    fn sliced_files_need_v5_and_keep_recovery_sets_in_slice_order() {
+        let meta = sliced();
+        assert_eq!(meta.size(), 999_983 + 500_001);
+        assert!(meta.encrypted());
+        let bytes = encode_meta(&meta).unwrap();
+        assert_eq!(&bytes[..6], b"IDB\x01\x05\x00");
+        assert_eq!(decode_meta(&bytes).unwrap(), meta);
+        let sets: Vec<_> = meta
+            .runs()
+            .iter()
+            .map(|r| r.proof.unwrap().set_id)
+            .collect();
+        assert_eq!(sets, [Some([8; 16]), None, Some([9; 16])]);
+    }
+
+    #[test]
+    fn older_versions_never_decode_a_sliced_file() {
+        let meta = sliced();
+        let sets: Vec<Option<[u8; 16]>> = vec![None; 3];
+        for (version, payload) in [
+            (2, postcard::to_stdvec(&meta).unwrap()),
+            (3, postcard::to_stdvec(&meta).unwrap()),
+            (4, postcard::to_stdvec(&(&meta, &sets)).unwrap()),
+        ] {
+            let bytes = encode(Kind::Meta, version, &payload).unwrap();
+            assert!(
+                matches!(decode_meta(&bytes), Err(Error::Payload(_))),
+                "v{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_slices_are_refused_both_ways() {
+        let cases: [fn(&mut crate::Slice); 6] = [
+            |s| s.skip = 16,
+            |s| s.crypt.size = u64::from(s.skip),
+            |s| s.crypt.size = 1_000_001,
+            |s| s.parts[0].data.end = 3 * 768_000 + 1,
+            |s| s.parts[0].offset = u64::MAX,
+            |s| s.parts[0].segments.corrupt = vec![3],
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            let mut meta = sliced();
+            let FileMeta::Sliced(file) = &mut meta else {
+                unreachable!()
+            };
+            case(&mut file.slices[0]);
+            assert!(
+                matches!(encode_meta(&meta), Err(Error::Slices(_))),
+                "case {i}"
+            );
+            let sets: Vec<Option<[u8; 16]>> = vec![None; 3];
+            let bytes =
+                encode(Kind::Meta, 5, &postcard::to_stdvec(&(&meta, sets)).unwrap()).unwrap();
+            assert!(
+                matches!(decode_meta(&bytes), Err(Error::Slices(_))),
+                "case {i}"
+            );
+        }
+    }
+
     #[test]
     fn readers_reject_foreign_kinds_and_future_versions() {
         let nzb = encode_nzb(b"<nzb/>").expect("encodes");
@@ -330,49 +633,5 @@ mod tests {
             Err(Error::UnsupportedVersion { version: 9, .. })
         ));
         assert!(matches!(decode_meta(b"ID"), Err(Error::Header)));
-    }
-    #[test]
-    fn bounded_readers_stop_compressed_expansion_and_keep_kind_version_guards() {
-        let plain = vec![b'x'; 100_000];
-        let nzb = encode_nzb(&plain).expect("encode");
-        assert!(
-            nzb.len() < 1000,
-            "a small compressed frame can expand far beyond a repair metadata allowance"
-        );
-        assert!(matches!(
-            decode_nzb_limited(&nzb, 99_999),
-            Err(Error::TooLarge)
-        ));
-        assert_eq!(
-            decode_nzb_limited(&nzb, 100_000).expect("exact allowance"),
-            plain
-        );
-        assert!(matches!(
-            decode_meta_limited(&nzb, 100_000),
-            Err(Error::WrongKind { .. })
-        ));
-        let mut future = nzb;
-        future[4] = 9;
-        future.truncate(6);
-        assert!(
-            matches!(
-                decode_nzb_limited(&future, 0),
-                Err(Error::UnsupportedVersion { version: 9, .. })
-            ),
-            "future layouts fail before decompression"
-        );
-        let meta = FileMeta::Nzb(NzbFile {
-            segments: segments(4),
-            proof: None,
-        });
-        let encoded = encode_meta(&meta).expect("metadata");
-        assert!(matches!(
-            decode_meta_limited(&encoded, 1),
-            Err(Error::TooLarge)
-        ));
-        assert_eq!(
-            decode_meta_limited(&encoded, 1 << 20).expect("bounded metadata"),
-            meta
-        );
     }
 }

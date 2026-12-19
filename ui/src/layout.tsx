@@ -1,18 +1,23 @@
 import { FileDetailsProvider } from "./file-link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Component, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
+import { toast } from "sonner";
 import {
   Activity,
   ChartColumn,
   CircleAlert,
   CircleArrowUp,
+  ChevronsUpDown,
   FolderTree,
   Gauge,
   HardDrive,
+  Languages,
   ListOrdered,
   Sparkles,
   LibraryBig,
+  type LucideIcon,
   LogOut,
   Menu,
   Monitor,
@@ -26,6 +31,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -40,24 +46,26 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
-import { bytes } from "./format";
+import { buildChannel, num, rate } from "./format";
+import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
+import { WhatsNew } from "./whats-new";
 import { liveRefresh } from "./live";
 import { MaintenanceNow } from "./maintenance";
 import { setTheme, type Theme, useTheme } from "./theme";
 import { Loading } from "./ui";
 
-const pages = [
-  { to: "/overview", label: "Overview", icon: Gauge },
-  { to: "/queue", label: "Queue", icon: ListOrdered },
-  { to: "/library", label: "Library", icon: LibraryBig },
-  { to: "/native-cache", label: "Native Cache", icon: HardDrive },
-  { to: "/smart-prefetch", label: "Smart Prefetch", icon: Sparkles },
-  { to: "/explorer", label: "Explorer", icon: FolderTree },
-  { to: "/health", label: "Health", icon: Activity },
-  { to: "/stats", label: "Stats", icon: ChartColumn },
-  { to: "/system", label: "System", icon: Terminal },
-  { to: "/settings", label: "Settings", icon: Settings },
+const pages: { to: string; label: MessageKey; icon: LucideIcon }[] = [
+  { to: "/overview", label: "layout.nav.overview", icon: Gauge },
+  { to: "/queue", label: "layout.nav.queue", icon: ListOrdered },
+  { to: "/library", label: "layout.nav.library", icon: LibraryBig },
+  { to: "/native-cache", label: "layout.nav.native_cache", icon: HardDrive },
+  { to: "/smart-prefetch", label: "layout.nav.smart_prefetch", icon: Sparkles },
+  { to: "/explorer", label: "layout.nav.explorer", icon: FolderTree },
+  { to: "/health", label: "layout.nav.health", icon: Activity },
+  { to: "/stats", label: "layout.nav.stats", icon: ChartColumn },
+  { to: "/system", label: "layout.nav.system", icon: Terminal },
+  { to: "/settings", label: "layout.nav.settings", icon: Settings },
 ];
 
 /** Refetches whatever the server says changed. */
@@ -66,6 +74,9 @@ function useLiveUpdates() {
   useEffect(() => {
     let source: EventSource;
     let retry: number | undefined;
+    // Set by any stream error, so the next open may be a server on a new version, even
+    // when the first connection attempt failed.
+    let dropped = false;
     const refresh = liveRefresh(client);
     const connect = () => {
       source = new EventSource("/api/v1/events");
@@ -76,9 +87,17 @@ function useLiveUpdates() {
       source.onopen = () => {
         // Reconnecting usually means the server restarted, perhaps on a new version.
         void client.invalidateQueries({ queryKey: ["status"] });
+        // A new version may bring a What's new notice and new release notes. Reconnect
+        // marks cover lists only.
+        if (dropped) {
+          void client.invalidateQueries({ queryKey: ["whats-new"] });
+          void client.invalidateQueries({ queryKey: ["release-notes"] });
+        }
+        dropped = false;
         refresh.opened();
       };
       source.onerror = () => {
+        dropped = true;
         // The browser retries dropped streams itself, but gives up on HTTP errors.
         if (source.readyState !== EventSource.CLOSED) return;
         void client.invalidateQueries({ queryKey: authKey });
@@ -117,8 +136,12 @@ function useNewBuild() {
   return { stale: true, stuck: sessionStorage.getItem(RELOADED_FOR) === served, served };
 }
 
-/** Moves the tab to a new UI build: at once while hidden, else on the next navigation. */
-export function NewBuild() {
+/**
+ * Moves the tab to a new UI build: at once while hidden, else on the next navigation.
+ * Shows `children` only while the tab runs the build the server serves.
+ */
+export function NewBuild({ children }: { children?: ReactNode }) {
+  const { t } = useTranslation();
   const { stale, stuck, served } = useNewBuild();
   const location = useLocation();
   const seen = useRef(location.key);
@@ -136,22 +159,15 @@ export function NewBuild() {
     document.addEventListener("visibilitychange", hide);
     return () => document.removeEventListener("visibilitychange", hide);
   }, [auto, served, location.key]);
-  if (!stale) return null;
+  if (!stale) return children;
   return (
     <Alert className="mb-6">
       <CircleArrowUp />
-      <AlertTitle>infinidysk was updated</AlertTitle>
+      <AlertTitle>{t("layout.new_build.title")}</AlertTitle>
       <AlertDescription>
-        {stuck ? (
-          <p>
-            Reloading still loads the previous version, so a cache between this browser and infinidysk serves an old
-            copy of the page. Clear this site's data in the browser, or the cache of your reverse proxy.
-          </p>
-        ) : (
-          <p>This tab still runs the previous version. It reloads when you change pages.</p>
-        )}
+        <p>{stuck ? t("layout.new_build.stuck") : t("layout.new_build.pending")}</p>
         <Button size="sm" variant="outline" onClick={() => window.location.reload()}>
-          <RefreshCw /> Reload now
+          <RefreshCw /> {t("layout.new_build.reload")}
         </Button>
       </AlertDescription>
     </Alert>
@@ -168,31 +184,59 @@ function Brand() {
 }
 
 function Version() {
+  const { t } = useTranslation();
   const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
   if (!status) return null;
-  const label = status.version;
+  // An unreleased build (edge, nightly) has changes past `version`, so it shows its own name.
+  const label = status.build ?? status.version;
+  const channel = status.build ? buildChannel(status.build) : undefined;
+  const commit = status.commit?.slice(0, 7);
+  const detail = !status.build
+    ? label
+    : commit
+      ? t("layout.version.built_after_commit", { build: status.build, version: status.version, commit })
+      : t("layout.version.built_after", { build: status.build, version: status.version });
+  const name = channel
+    ? status.update
+      ? t("layout.version.link_channel_update", { channel, version: label })
+      : t("layout.version.link_channel", { channel, version: label })
+    : status.update
+      ? t("layout.version.link_update", { version: label })
+      : t("layout.version.link", { version: label });
   return (
     <Link
       to="/system"
-      aria-label={`infinidysk ${label}. System${status.update ? ". Update available" : ""}`}
+      aria-label={name}
       className={cn(
         "hover:bg-sidebar-accent/60 flex items-center gap-2.5 rounded-md border px-2 py-1.5",
-        status.update ? "border-warning" : "border-transparent",
+        // Light `warning` is below 3:1 on the sidebar; `warning-text` passes in both themes.
+        status.update ? "border-warning-text" : "border-transparent",
       )}
     >
       <HardDrive className="text-muted-foreground size-4 shrink-0" />
       <span className="min-w-0 flex-1">
-        <span className="block text-xs font-medium">infinidysk</span>
-        <span className="text-muted-foreground block truncate font-mono text-xs" title={label}>
+        <span className="flex items-center gap-1.5 text-xs font-medium">
+          {/* The product name is the same in every language. i18next-instrument-ignore-next-line */}
+          infinidysk
+          {channel && <Badge variant="outline">{channel}</Badge>}
+        </span>
+        <span className="text-muted-foreground block truncate font-mono text-xs" title={detail}>
           {label}
         </span>
+        {/* The link's accessible name already says it, so this repeats it for sighted users only. */}
+        {status.update && (
+          <span aria-hidden className="text-warning-text flex items-center gap-1 text-xs font-medium">
+            <CircleArrowUp className="size-3.5 shrink-0" />
+            {t("layout.version.update_available")}
+          </span>
+        )}
       </span>
-      {status.update && <CircleArrowUp className="text-warning size-4 shrink-0" />}
     </Link>
   );
 }
 
 function Now() {
+  const { t } = useTranslation();
   // Kept fresh by the `live` server-sent event.
   const live = useQuery({
     queryKey: ["live"],
@@ -208,19 +252,21 @@ function Now() {
   return (
     <>
       {live.maintenance && <MaintenanceNow live={live.maintenance} />}
-      <Link
-        to="/overview"
-        className="hover:bg-sidebar-accent/60 grid grid-cols-[1fr_auto] gap-x-2 gap-y-0.5 rounded-md px-2 py-1.5 text-xs"
-      >
-        <span className="text-muted-foreground flex items-center gap-1.5">
-          <span className={cn("size-2 rounded-full", reads > 0 ? "bg-success" : "bg-muted-foreground/50")} />
-          {reads === 1 ? "1 file open" : `${reads} files open`}
+      {/* A value that does not fit beside its label moves under it whole, so no phrase breaks. */}
+      <Link to="/overview" className="hover:bg-sidebar-accent/60 block space-y-0.5 rounded-md px-2 py-1.5 text-xs">
+        <span className="flex flex-wrap items-baseline gap-x-2">
+          <span className="text-muted-foreground flex items-center gap-1.5 whitespace-nowrap">
+            <span className={cn("size-2 shrink-0 rounded-full", reads > 0 ? "bg-success" : "bg-muted-foreground/50")} />
+            {t("layout.now.files_open", { count: reads })}
+          </span>
+          <span className="ml-auto whitespace-nowrap tabular-nums">{rate(live.read_bps)}</span>
         </span>
-        <span className="text-right tabular-nums">{bytes(live.read_bps)}/s</span>
-        <span className="text-muted-foreground pl-3">Connections</span>
-        <span className="text-right tabular-nums">
-          {busy} / {max}
-          {warm > 0 && <span className="text-muted-foreground"> · {warm} warm</span>}
+        <span className="flex flex-wrap items-baseline gap-x-2">
+          <span className="text-muted-foreground pl-3 whitespace-nowrap">{t("layout.now.connections")}</span>
+          <span className="ml-auto whitespace-nowrap tabular-nums">
+            {num(busy)} / {num(max)}
+            {warm > 0 && <span className="text-muted-foreground"> · {t("layout.now.warm", { count: warm })}</span>}
+          </span>
         </span>
       </Link>
     </>
@@ -228,9 +274,35 @@ function Now() {
 }
 
 function Account() {
+  const { t, i18n } = useTranslation();
   const client = useQueryClient();
-  const user = useAuth().data?.user;
-  const name = user ?? "Authentication off";
+  const auth = useAuth();
+  const user = auth.data?.user;
+  // Without a user, this client needs no sign-in: either sign-in is off, or `local` mode exempts this network.
+  // The auth status does not say which, so the label reads the saved mode.
+  const mode = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => body(api.GET("/api/v1/settings")),
+    enabled: auth.isSuccess && user == null,
+  }).data?.settings.auth.mode;
+  const name =
+    user ??
+    (mode === "disabled"
+      ? t("layout.account.auth_off")
+      : mode === "local"
+        ? t("layout.account.local_no_sign_in")
+        : t("layout.account.no_sign_in"));
+  const menuName = user
+    ? t("layout.account.menu", { name: user })
+    : mode === "disabled"
+      ? t("layout.account.menu_auth_off")
+      : mode === "local"
+        ? t("layout.account.menu_local_no_sign_in")
+        : t("layout.account.menu_no_sign_in");
+  // A language name is not a message: each language is named in its own language. While the UI follows the browser,
+  // name the language shown: a catalog that failed to load leaves English.
+  const browserTag = storedLanguage() ? browserLanguage() : (i18n.resolvedLanguage ?? "en");
+  const browserLanguageName = languages.find((l) => l.tag === browserTag)?.name ?? "English";
   const theme = useTheme();
   const logout = async () => {
     await api.POST("/api/v1/auth/logout");
@@ -241,6 +313,9 @@ function Account() {
       <DropdownMenuTrigger asChild>
         <button
           type="button"
+          // The visible name alone ("Authentication off") does not say the theme and language are in here.
+          // A user name is not a message, so it may go into one; each sign-in state gets a whole message.
+          aria-label={menuName}
           className="hover:bg-sidebar-accent/60 aria-expanded:bg-sidebar-accent/60 flex h-8 w-full items-center gap-2 rounded-md px-2 font-medium transition-colors"
         >
           <span
@@ -253,26 +328,44 @@ function Account() {
             {user ? user[0] : <User className="size-3.5" />}
           </span>
           <span className="truncate">{name}</span>
+          <ChevronsUpDown aria-hidden className="text-muted-foreground ml-auto size-4 shrink-0" />
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" side="top" className="w-52">
-        <DropdownMenuLabel>Theme</DropdownMenuLabel>
+      <DropdownMenuContent align="start" side="top" className="w-60">
+        <DropdownMenuLabel>{t("layout.theme.label")}</DropdownMenuLabel>
         <DropdownMenuRadioGroup value={theme} onValueChange={(value) => setTheme(value as Theme)}>
           <DropdownMenuRadioItem value="system">
-            <Monitor /> System
+            <Monitor /> {t("layout.theme.system")}
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="light">
-            <Sun /> Light
+            <Sun /> {t("layout.theme.light")}
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="dark">
-            <Moon /> Dark
+            <Moon /> {t("layout.theme.dark")}
           </DropdownMenuRadioItem>
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel>{t("layout.language.label")}</DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={storedLanguage() ?? "browser"}
+          onValueChange={(value) => {
+            if (!setLanguage(value === "browser" ? undefined : value)) toast.error(t("layout.language.not_saved"));
+          }}
+        >
+          <DropdownMenuRadioItem value="browser">
+            <Languages /> {t("layout.language.browser_shows", { language: browserLanguageName })}
+          </DropdownMenuRadioItem>
+          {languages.map(({ tag, name }) => (
+            <DropdownMenuRadioItem key={tag} value={tag} lang={tag} inset>
+              {name}
+            </DropdownMenuRadioItem>
+          ))}
         </DropdownMenuRadioGroup>
         {user && (
           <>
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={() => void logout()}>
-              <LogOut /> Sign out
+              <LogOut /> {t("layout.account.sign_out")}
             </DropdownMenuItem>
           </>
         )}
@@ -284,6 +377,7 @@ function Account() {
 type NavCount = { count: number; label: string; warning?: boolean };
 
 function useNavCounts(): Record<string, NavCount[]> {
+  const { t } = useTranslation();
   const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) }).data;
   const summary = useQuery({
     queryKey: ["health", "summary"],
@@ -295,23 +389,20 @@ function useNavCounts(): Record<string, NavCount[]> {
     refetchInterval: 30_000,
   }).data;
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
-  const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.length, 0) ?? 0;
+  const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const queueCounts: NavCount[] = [];
-  if (queue?.length) queueCounts.push({ count: queue.length, label: `${queue.length.toLocaleString()} in queue` });
-  if (arrIssues) {
-    const label = arrIssues === 1 ? "1 download needs" : `${arrIssues.toLocaleString()} downloads need`;
-    queueCounts.push({ count: arrIssues, label: `${label} you in the Arr`, warning: true });
-  }
-  return {
-    "/queue": queueCounts,
-    "/health": actionNeeded ? [{ count: actionNeeded, label: `${actionNeeded} need action`, warning: true }] : [],
-  };
+  if (queue?.length) queueCounts.push({ count: queue.length, label: t("layout.count.in_queue", { count: queue.length }) });
+  if (arrIssues) queueCounts.push({ count: arrIssues, label: t("layout.count.arr_issues", { count: arrIssues }), warning: true });
+  const healthCounts: NavCount[] = [];
+  if (actionNeeded) healthCounts.push({ count: actionNeeded, label: t("layout.count.action_needed", { count: actionNeeded }), warning: true });
+  return { "/queue": queueCounts, "/health": healthCounts };
 }
 
 export function Nav() {
+  const { t } = useTranslation();
   const counts = useNavCounts();
   return (
-    <nav aria-label="Main" className="flex flex-col gap-0.5">
+    <nav aria-label={t("layout.main_nav")} className="flex flex-col gap-0.5">
       {pages.map(({ to, label, icon: Icon }) => (
         <NavLink
           key={to}
@@ -328,17 +419,17 @@ export function Nav() {
           {({ isActive }) => (
             <>
               <Icon className={cn("size-4", isActive && "text-primary")} />
-              <span className="flex-1">{label}</span>
+              <span className="flex-1">{t(label)}</span>
               {counts[to]?.map((c) => (
                 <span key={c.label} className="contents">
                   <span
                     aria-hidden
                     className={cn(
                       "min-w-5 rounded-full px-1.5 text-center text-xs leading-5 tabular-nums",
-                      c.warning ? "bg-warning/15 text-warning-text" : "bg-foreground/10 text-muted-foreground",
+                      c.warning ? "bg-warning/10 text-warning-text" : "bg-foreground/10 text-muted-foreground",
                     )}
                   >
-                    {c.count.toLocaleString()}
+                    {num(c.count)}
                   </span>
                   <span className="sr-only">, {c.label}</span>
                 </span>
@@ -351,6 +442,22 @@ export function Nav() {
   );
 }
 
+function PageError({ error }: { error: Error }) {
+  const { t } = useTranslation();
+  return (
+    <Alert variant="destructive">
+      <CircleAlert />
+      <AlertTitle>{t("layout.page_error.title")}</AlertTitle>
+      <AlertDescription>
+        <p className="font-mono text-xs break-all">{error.message}</p>
+        <Button size="sm" variant="outline" onClick={() => window.location.reload()}>
+          <RefreshCw /> {t("layout.page_error.reload")}
+        </Button>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
 class PageBoundary extends Component<{ children: ReactNode }, { error?: Error }> {
   state: { error?: Error } = {};
 
@@ -360,19 +467,7 @@ class PageBoundary extends Component<{ children: ReactNode }, { error?: Error }>
 
   render() {
     const { error } = this.state;
-    if (!error) return this.props.children;
-    return (
-      <Alert variant="destructive">
-        <CircleAlert />
-        <AlertTitle>This page failed to load</AlertTitle>
-        <AlertDescription>
-          <p className="font-mono text-xs break-all">{error.message}</p>
-          <Button size="sm" variant="outline" onClick={() => window.location.reload()}>
-            <RefreshCw /> Reload page
-          </Button>
-        </AlertDescription>
-      </Alert>
-    );
+    return error ? <PageError error={error} /> : this.props.children;
   }
 }
 
@@ -387,20 +482,35 @@ function Footer() {
 }
 
 export function Layout() {
+  const { t } = useTranslation();
   const location = useLocation();
   // Keyed to the location it opened at, so any navigation closes it, even to the current page.
   const [openAt, setOpenAt] = useState<string>();
   const open = openAt === location.key;
-  const menuLabel = open ? "Close menu" : "Open menu";
+  const menuLabel = open ? t("layout.menu.close") : t("layout.menu.open");
+  const menuButton = useRef<HTMLButtonElement>(null);
   useLiveUpdates();
+  // Escape closes the menu and returns focus to its button. A menu or tooltip open inside it closes first: Radix
+  // marks the Escape it handled as default-prevented.
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      setOpenAt(undefined);
+      menuButton.current?.focus();
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [open]);
 
   return (
     <div className="flex min-h-screen">
       <a
         href="#main"
-        className="bg-background focus-visible:ring-ring/50 sr-only z-50 rounded-md border px-3 py-2 text-sm font-medium focus-visible:not-sr-only focus-visible:fixed focus-visible:top-2 focus-visible:left-2 focus-visible:ring-3"
+        // `not-sr-only` resets the padding, so the focused state sets it again. The focus outline is the base one.
+        className="bg-background sr-only z-50 rounded-md border px-3 py-2 text-sm font-medium focus-visible:not-sr-only focus-visible:fixed focus-visible:top-2 focus-visible:left-2 focus-visible:px-3 focus-visible:py-2"
       >
-        Skip to content
+        {t("layout.skip_to_content")}
       </a>
       <div className="bg-sidebar sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r lg:flex">
         <div className="flex h-12 items-center border-b px-4">
@@ -417,9 +527,12 @@ export function Layout() {
             <Brand />
             <Tooltip>
               <TooltipTrigger asChild>
+                {/* 36px, with a 44px hit area for touch. */}
                 <Button
+                  ref={menuButton}
                   variant="ghost"
-                  size="icon-sm"
+                  size="icon-lg"
+                  className="relative -mr-1 after:absolute after:-inset-1"
                   aria-label={menuLabel}
                   aria-expanded={open}
                   aria-controls="menu"
@@ -441,7 +554,9 @@ export function Layout() {
           )}
         </header>
         <main id="main" tabIndex={-1} className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 outline-none lg:px-8 lg:py-8">
-          <NewBuild />
+          <NewBuild>
+            <WhatsNew />
+          </NewBuild>
           <LibraryBanner />
           <PageBoundary key={location.pathname}>
             <Suspense fallback={<Loading />}>

@@ -20,6 +20,8 @@ use crate::Reader;
 const KEPT_TRACES: usize = 20;
 /// Finished reads kept for [`Sessions::take_ended`] before the oldest are dropped.
 const KEPT_ENDED: usize = 10_000;
+/// Keep a player that closes its file between ranges safe from automatic repair.
+const READ_HOLD: Duration = Duration::from_mins(15);
 /// Shorter waits for data are covered by a player's buffer, not stalls.
 const MIN_STALL: Duration = Duration::from_secs(1);
 /// Shorter pauses between a reader's requests are not traced as idle.
@@ -428,14 +430,47 @@ struct Inner {
     article_repairing: HashSet<String>,
     recent: VecDeque<Playback>,
     open: Vec<Arc<Session>>,
+    playback: RecentReads,
     /// Newest last.
     finished: VecDeque<Arc<Session>>,
     /// Every finished read since the last [`Sessions::take_ended`].
     ended: VecDeque<Arc<Session>>,
+    /// Set during final shutdown accounting; refuses any new tracked read.
+    sealed: bool,
+    /// Marked on every tracked read start, for [`Sessions::watch_while_idle`].
+    started: tokio::sync::watch::Sender<()>,
     tracing: Option<Tracing>,
     ops: FuseOps,
     /// Metadata calls without a reply, by request id: op, inode, arrival.
     pending: HashMap<u64, (&'static str, u64, Instant)>,
+}
+
+/// Only the last positive read matters. Dashboard history can be drained or evicted.
+struct RecentReads {
+    started: Instant,
+    swept: Instant,
+    recent: HashMap<ItemId, Instant>,
+}
+
+impl Default for RecentReads {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            swept: now,
+            recent: HashMap::new(),
+        }
+    }
+}
+
+impl RecentReads {
+    fn prune(&mut self, now: Instant) {
+        if now.duration_since(self.swept) >= READ_HOLD {
+            self.recent
+                .retain(|_, at| now.duration_since(*at) < READ_HOLD);
+            self.swept = now;
+        }
+    }
 }
 
 impl Sessions {
@@ -499,6 +534,9 @@ impl Sessions {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(callback);
     }
+    /// Finished reads [`take_ended`](Self::take_ended) holds at most; a full list may
+    /// have dropped older ones.
+    pub const ENDED_CAPACITY: usize = KEPT_ENDED;
 
     /// Bytes served since start by `delivery`.
     pub fn served(&self, delivery: Delivery) -> u64 {
@@ -508,6 +546,38 @@ impl Sessions {
     /// Reads finished since the last call, oldest first.
     pub fn take_ended(&self) -> Vec<Arc<Session>> {
         self.lock().ended.drain(..).collect()
+    }
+
+    /// Stops any future tracked read from starting and returns whether none is still open.
+    /// Runs under the same lock as registration and `Guard::drop`, so `true` proves every
+    /// tracked read has already moved into [`take_ended`](Self::take_ended) and none can follow.
+    pub fn seal_and_check_empty(&self) -> bool {
+        let mut inner = self.lock();
+        inner.sealed = true;
+        inner.open.is_empty()
+    }
+
+    /// `None` while a tracked read is open or the registry is sealed. Otherwise a receiver
+    /// that is marked changed by the next tracked read start, even one that closes before
+    /// the receiver is checked. Runs under the same lock as registration, so no start can
+    /// fall between the idle check and the subscription. The receiver errors once the
+    /// registry is dropped.
+    pub fn watch_while_idle(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        let inner = self.lock();
+        (!inner.sealed && inner.open.is_empty()).then(|| inner.started.subscribe())
+    }
+
+    /// Whether a read of one of `ids` is open, or finished and not yet taken by
+    /// [`take_ended`](Self::take_ended); also `true` while that list is full, since it may
+    /// have dropped one. Takes nothing.
+    pub fn has_unread_activity(&self, ids: &HashSet<ItemId>) -> bool {
+        let inner = self.lock();
+        inner.ended.len() >= KEPT_ENDED
+            || inner
+                .open
+                .iter()
+                .chain(&inner.ended)
+                .any(|s| ids.contains(&s.item))
     }
 
     pub fn set_tracing(&self, tracing: Option<Tracing>) {
@@ -618,6 +688,35 @@ impl Sessions {
         self.lock().ops.clone()
     }
 
+    /// Whether any file session is open, without copying the session list.
+    pub fn has_open(&self) -> bool {
+        !self.lock().open.is_empty()
+    }
+
+    /// Time until Health can try a destructive action. Explicit requests skip
+    /// startup grace. Open handles and positive reads still protect the file.
+    pub fn repair_delay(&self, item: ItemId, manual: bool) -> Option<Duration> {
+        self.repair_delay_at(item, manual, Instant::now())
+    }
+
+    fn repair_delay_at(&self, item: ItemId, manual: bool, now: Instant) -> Option<Duration> {
+        let mut inner = self.lock();
+        if inner.open.iter().any(|s| s.item == item) {
+            return Some(READ_HOLD);
+        }
+        let playback = &mut inner.playback;
+        playback.prune(now);
+        let since = playback
+            .recent
+            .get(&item)
+            .copied()
+            .or_else(|| (!manual).then_some(playback.started))?;
+        drop(inner);
+        READ_HOLD
+            .checked_sub(now.saturating_duration_since(since))
+            .filter(|d| !d.is_zero())
+    }
+
     pub fn open(&self) -> Vec<Arc<Session>> {
         self.lock().open.clone()
     }
@@ -670,10 +769,13 @@ impl Sessions {
         origin: Origin,
     ) -> Option<Guard> {
         let mut inner = self.lock();
-        if inner.repairing.contains(&item) {
+        if inner.sealed || inner.repairing.contains(&item) {
             return None;
         }
-        let trace = inner.tracing.map(|t| Arc::new(Trace::new(t.capacity)));
+        let trace = inner
+            .tracing
+            .filter(|t| t.until > Instant::now())
+            .map(|t| Arc::new(Trace::new(t.capacity)));
         if let Some(trace) = &trace {
             trace.record(Event::Open { size });
         }
@@ -703,11 +805,17 @@ impl Sessions {
             handle: OnceLock::new(),
         });
         inner.open.push(Arc::clone(&session));
+        inner.started.send_replace(());
         drop(inner);
         Some(Guard {
             session,
             sessions: Arc::clone(self),
+            last_served: None,
         })
+    }
+
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.lock().sealed
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -742,12 +850,7 @@ fn intersects(meta: &infinidysk_core::FileMeta, ids: &HashSet<String>) -> bool {
             .iter()
             .any(|segment| ids.contains(&segment.id))
     };
-    match meta {
-        infinidysk_core::FileMeta::Nzb(file) => any(&file.segments),
-        infinidysk_core::FileMeta::Multipart(file) => {
-            file.parts.iter().any(|part| any(&part.segments))
-        }
-    }
+    meta.segment_lists().into_iter().any(any)
 }
 /// Keeps affected article admissions and the target item's repair slot closed until
 /// the publication finishes. Unrelated readers do not wait for this guard.
@@ -769,6 +872,7 @@ impl Drop for ArticleRepairGuard {
 pub(crate) struct Guard {
     session: Arc<Session>,
     sessions: Arc<Sessions>,
+    last_served: Option<Instant>,
 }
 
 impl Guard {
@@ -800,6 +904,15 @@ impl Drop for Guard {
         let _ = session.closed_at.set(SystemTime::now());
         let mut inner = self.sessions.lock();
         inner.open.retain(|s| !Arc::ptr_eq(s, session));
+        if let Some(at) = self.last_served {
+            let now = Instant::now();
+            inner.playback.prune(now);
+            if now.duration_since(at) < READ_HOLD {
+                // Two handles can close in reverse read order.
+                let last = inner.playback.recent.entry(session.item).or_insert(at);
+                *last = (*last).max(at);
+            }
+        }
         if inner.ended.len() == KEPT_ENDED {
             inner.ended.pop_front();
         }
@@ -864,6 +977,83 @@ impl Handle {
     pub fn set_end(&mut self, end: u64) {
         self.reader.set_end(end);
     }
+
+    /// Reads up to `max` bytes as a [`bytes::Bytes`] chunk (zero-copy for segment and
+    /// archive reads), updating session accounting identically to [`AsyncRead::poll_read`].
+    pub fn poll_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<io::Result<Option<bytes::Bytes>>> {
+        let result = self.reader.poll_chunk(cx, max);
+        let outcome = match &result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Some(bytes))) => Poll::Ready(Ok(bytes.len() as u64)),
+            Poll::Ready(Ok(None)) => Poll::Ready(Ok(0)),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+        };
+        self.account(outcome);
+        result
+    }
+
+    /// Async wrapper around [`poll_chunk`](Self::poll_chunk).
+    pub async fn read_chunk(&mut self, max: usize) -> io::Result<Option<bytes::Bytes>> {
+        std::future::poll_fn(|cx| self.poll_chunk(cx, max)).await
+    }
+
+    fn account(&mut self, outcome: Poll<Result<u64, ()>>) {
+        let Some(guard) = &mut self.session else {
+            return;
+        };
+        let session = &guard.session;
+        let now = Instant::now();
+        if let (Some(trace), Some(returned)) = (&session.trace, self.returned.take()) {
+            let idle = now.saturating_duration_since(returned);
+            if idle >= MIN_IDLE {
+                trace.record(Event::Idle {
+                    ns: u64::try_from(idle.as_nanos()).unwrap_or(u64::MAX),
+                });
+            }
+        }
+        match outcome {
+            Poll::Pending => {
+                if self.waiting.is_none() {
+                    session.waiting_since.store(now_ns(), Ordering::Relaxed);
+                }
+                self.waiting.get_or_insert(now);
+            }
+            Poll::Ready(Ok(n)) => {
+                session.waiting_since.store(0, Ordering::Relaxed);
+                session.last_read.store(now_ns(), Ordering::Relaxed);
+                session.served.fetch_add(n, Ordering::Relaxed);
+                session.pos.fetch_add(n, Ordering::Relaxed);
+                guard.sessions.served[session.delivery as usize].fetch_add(n, Ordering::Relaxed);
+                let waited = self
+                    .waiting
+                    .take()
+                    .map(|at| now.saturating_duration_since(at));
+                if n > 0 && session.first_byte_ns.load(Ordering::Relaxed) == u64::MAX {
+                    let ns = waited.unwrap_or_default().as_nanos();
+                    session
+                        .first_byte_ns
+                        .store(u64::try_from(ns).unwrap_or(u64::MAX - 1), Ordering::Relaxed);
+                } else if let Some(waited) = waited.filter(|w| *w >= MIN_STALL && !self.seeked) {
+                    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+                    session.stall_ns.fetch_add(ns, Ordering::Relaxed);
+                    session.stalls.fetch_add(1, Ordering::Relaxed);
+                }
+                if n > 0 {
+                    guard.last_served = Some(now);
+                    self.seeked = false;
+                }
+                self.returned = Some(now);
+            }
+            Poll::Ready(Err(())) => {
+                session.waiting_since.store(0, Ordering::Relaxed);
+                self.waiting = None;
+            }
+        }
+    }
 }
 
 #[allow(clippy::significant_drop_tightening)] // False positive: `this` borrows, it drops nothing.
@@ -876,57 +1066,12 @@ impl AsyncRead for Handle {
         let this = self.get_mut();
         let before = buf.filled().len();
         let result = Pin::new(&mut this.reader).poll_read(cx, buf);
-        let Some(guard) = &this.session else {
-            return result;
+        let outcome = match &result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok((buf.filled().len() - before) as u64)),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(())),
         };
-        let session = &guard.session;
-        let now = Instant::now();
-        if let (Some(trace), Some(returned)) = (&session.trace, this.returned.take()) {
-            let idle = now.saturating_duration_since(returned);
-            if idle >= MIN_IDLE {
-                trace.record(Event::Idle {
-                    ns: u64::try_from(idle.as_nanos()).unwrap_or(u64::MAX),
-                });
-            }
-        }
-        match &result {
-            Poll::Pending => {
-                if this.waiting.is_none() {
-                    session.waiting_since.store(now_ns(), Ordering::Relaxed);
-                }
-                this.waiting.get_or_insert(now);
-            }
-            Poll::Ready(Ok(())) => {
-                session.waiting_since.store(0, Ordering::Relaxed);
-                session.last_read.store(now_ns(), Ordering::Relaxed);
-                let n = (buf.filled().len() - before) as u64;
-                session.served.fetch_add(n, Ordering::Relaxed);
-                session.pos.fetch_add(n, Ordering::Relaxed);
-                guard.sessions.served[session.delivery as usize].fetch_add(n, Ordering::Relaxed);
-                let waited = this
-                    .waiting
-                    .take()
-                    .map(|at| now.saturating_duration_since(at));
-                if n > 0 && session.first_byte_ns.load(Ordering::Relaxed) == u64::MAX {
-                    let ns = waited.unwrap_or_default().as_nanos();
-                    session
-                        .first_byte_ns
-                        .store(u64::try_from(ns).unwrap_or(u64::MAX - 1), Ordering::Relaxed);
-                } else if let Some(waited) = waited.filter(|w| *w >= MIN_STALL && !this.seeked) {
-                    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
-                    session.stall_ns.fetch_add(ns, Ordering::Relaxed);
-                    session.stalls.fetch_add(1, Ordering::Relaxed);
-                }
-                if n > 0 {
-                    this.seeked = false;
-                }
-                this.returned = Some(now);
-            }
-            Poll::Ready(Err(_)) => {
-                session.waiting_since.store(0, Ordering::Relaxed);
-                this.waiting = None;
-            }
-        }
+        this.account(outcome);
         result
     }
 }
@@ -1026,7 +1171,7 @@ mod tests {
     fn scoped_meta(id: &str) -> Arc<crate::CachedMeta> {
         use infinidysk_core::{FileMeta, NzbFile, Segment, Segments};
         Arc::new(crate::CachedMeta {
-            file: FileMeta::Nzb(NzbFile {
+            file: Arc::new(FileMeta::Nzb(NzbFile {
                 segments: Segments {
                     items: vec![Segment {
                         id: id.into(),
@@ -1037,9 +1182,10 @@ mod tests {
                     ..Segments::default()
                 },
                 proof: None,
-            }),
+            })),
             fingerprint: OnceLock::new(),
             repaired_fingerprint: Mutex::new(None),
+            patch_fingerprint: Mutex::new(None),
         })
     }
     fn fixture_origin() -> Origin {
@@ -1154,8 +1300,10 @@ mod tests {
             client: "test".into(),
             player: None,
         };
-        let guard = sessions.start(ItemId::new(), "/f".into(), 8, origin);
-        let mut handle = Handle::new(Reader::Memory(Cursor::new(vec![0; 8])), guard);
+        let guard = sessions
+            .start(ItemId::new(), "/f".into(), 8, origin)
+            .expect("session open");
+        let mut handle = Handle::new(Reader::Memory(Cursor::new(vec![0; 8])), Some(guard));
         let session = Arc::clone(handle.session().unwrap());
         handle.read_exact(&mut [0; 1]).await.unwrap();
 
@@ -1166,6 +1314,64 @@ mod tests {
         read_after_wait(&mut handle).await;
         drop(handle);
         assert_eq!(session.stalls().0, 1, "bytes clear the seek");
+    }
+
+    #[tokio::test]
+    async fn repair_waits_from_the_latest_bytes_across_range_closes() {
+        let sessions = Arc::new(Sessions::default());
+        let item = ItemId::new();
+        let start = sessions.lock().playback.started;
+        let delay = |at| sessions.repair_delay_at(item, false, at);
+        assert_eq!(delay(start), Some(READ_HOLD));
+        assert_eq!(sessions.repair_delay_at(item, true, start), None);
+        let open = |delivery| {
+            let origin = Origin {
+                delivery,
+                client: String::new(),
+                player: None,
+            };
+            let guard = sessions.start(item, "/f".into(), 2, origin).unwrap();
+            Handle::new(Reader::Memory(Cursor::new(vec![1, 2])), Some(guard))
+        };
+        let mut first = open(Delivery::WebDav);
+        assert_eq!(first.read_chunk(1).await.unwrap().unwrap()[0], 1);
+        let earlier = first.session.as_ref().unwrap().last_served.unwrap();
+        let mut second = open(Delivery::Fuse);
+        second.seek(SeekFrom::Start(1)).await.unwrap();
+        assert_eq!(second.read_u8().await.unwrap(), 2);
+        // Model distinct read times even on a coarse monotonic clock.
+        let served = second.session.as_ref().unwrap().last_served.unwrap();
+        let latest = served.max(earlier + Duration::from_secs(1));
+        second.session.as_mut().unwrap().last_served = Some(latest);
+        assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(second.session.as_ref().unwrap().last_served, Some(latest));
+        drop(second);
+        assert_eq!(delay(latest + READ_HOLD), Some(READ_HOLD), "still open");
+        drop(first);
+        drop(open(Delivery::WebDav));
+        for _ in 0..=KEPT_ENDED {
+            drop(sessions.start(
+                ItemId::new(),
+                "/x".into(),
+                1,
+                Origin {
+                    delivery: Delivery::Fuse,
+                    client: String::new(),
+                    player: None,
+                },
+            ));
+        }
+        assert!(sessions.take_ended().iter().all(|entry| entry.item != item));
+        let tick = Duration::from_nanos(1);
+        let before_expiry = latest + READ_HOLD.checked_sub(tick).unwrap();
+        assert_eq!(
+            sessions.repair_delay_at(item, true, before_expiry),
+            Some(tick)
+        );
+        assert_eq!(delay(before_expiry), Some(tick));
+        assert_eq!(delay(latest + READ_HOLD), None);
+        assert_eq!(delay(latest + READ_HOLD * 2), None);
+        assert!(sessions.lock().playback.recent.is_empty());
     }
 
     fn traced_session(sessions: &Arc<Sessions>) -> Guard {
@@ -1180,7 +1386,25 @@ mod tests {
         };
         sessions
             .start(ItemId::new(), "/f".into(), 8, origin)
-            .expect("fixture is not under repair")
+            .expect("session open")
+    }
+
+    #[test]
+    fn unread_snapshot_sees_a_close_until_drain() {
+        let sessions = Arc::new(Sessions::default());
+        let guard = traced_session(&sessions);
+        let member = guard.session.item;
+        let ids = HashSet::from([member]);
+        let other = HashSet::from([ItemId::new()]);
+        assert!(sessions.has_unread_activity(&ids), "open");
+        assert!(!sessions.has_unread_activity(&other));
+        drop(guard);
+        assert!(sessions.has_unread_activity(&ids), "closed, not taken yet");
+        assert!(!sessions.has_unread_activity(&other));
+        let ended = sessions.take_ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].item, member);
+        assert!(!sessions.has_unread_activity(&ids), "taken");
     }
 
     #[test]
@@ -1254,5 +1478,90 @@ mod tests {
         drop(fresh);
         drop(stuck);
         assert!(sessions.pending_ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn watch_while_idle_refuses_open_reads_or_sees_the_next_start() {
+        let sessions = Arc::new(Sessions::default());
+        let open = || {
+            let origin = Origin {
+                delivery: Delivery::WebDav,
+                client: String::new(),
+                player: None,
+            };
+            sessions.start(ItemId::new(), "/f".into(), 1, origin)
+        };
+
+        // A read that opens first refuses the watch until it closes.
+        let read = open().expect("session open");
+        assert!(sessions.watch_while_idle().is_none(), "read open");
+        drop(read);
+
+        // A watch taken first sees a read that opened and closed before the check.
+        let mut watch = sessions.watch_while_idle().expect("idle");
+        assert!(!watch.has_changed().unwrap(), "nothing started yet");
+        drop(open().expect("session open"));
+        assert!(watch.has_changed().unwrap(), "short read seen after close");
+        watch.changed().await.unwrap();
+
+        assert!(sessions.seal_and_check_empty());
+        assert!(sessions.watch_while_idle().is_none(), "sealed");
+    }
+
+    #[test]
+    fn seal_and_check_empty_rejects_future_opens_and_reports_active_reads() {
+        let sessions = Arc::new(Sessions::default());
+        let origin = |delivery| Origin {
+            delivery,
+            client: "test".into(),
+            player: None,
+        };
+        let dav = sessions
+            .start(ItemId::new(), "/dav".into(), 8, origin(Delivery::WebDav))
+            .expect("dav open before seal");
+        let fuse = sessions
+            .start(ItemId::new(), "/fuse".into(), 8, origin(Delivery::Fuse))
+            .expect("fuse open before seal");
+
+        assert!(
+            !sessions.seal_and_check_empty(),
+            "open sessions keep the check false"
+        );
+        assert!(
+            sessions
+                .start(
+                    ItemId::new(),
+                    "/late-dav".into(),
+                    8,
+                    origin(Delivery::WebDav)
+                )
+                .is_none(),
+            "WebDAV opens are refused after sealing"
+        );
+        assert!(
+            sessions
+                .start(
+                    ItemId::new(),
+                    "/late-fuse".into(),
+                    8,
+                    origin(Delivery::Fuse)
+                )
+                .is_none(),
+            "FUSE opens are refused after sealing"
+        );
+
+        drop(dav);
+        assert!(!sessions.seal_and_check_empty(), "FUSE read is still open");
+        drop(fuse);
+        assert!(
+            sessions.seal_and_check_empty(),
+            "all tracked reads closed and registry stays sealed"
+        );
+        assert_eq!(sessions.take_ended().len(), 2);
+        assert!(
+            sessions
+                .start(ItemId::new(), "/after".into(), 8, origin(Delivery::WebDav))
+                .is_none()
+        );
     }
 }

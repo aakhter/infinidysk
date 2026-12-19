@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 bytes.workspace = true
+bzip2.workspace = true
+encoding_rs.workspace = true
 flate2.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 infinidysk-archive.workspace = true
@@ -22,13 +24,21 @@ regex.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+aes.workspace = true
+infinidysk-stream.workspace = true
 infinidysk-testkit.workspace = true
-infinidysk-yenc.workspace = true
+infinidysk-vfs.workspace = true
+md-5.workspace = true
+proptest.workspace = true
+simd-yenc.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

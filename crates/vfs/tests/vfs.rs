@@ -11,7 +11,8 @@ use infinidysk_core::{
     Segment, Segments, blob,
 };
 use infinidysk_db::{
-    Db, HealthState, HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, Recheck,
+    Db, HealthState, HealthStatus, HistoryEntry, Item, JobStatus, ListingChange, QueueEntry,
+    Recheck,
 };
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_stream::{Budget, Cache, Fault};
@@ -40,7 +41,7 @@ fn segments(articles: &[Article], len: usize) -> Segments {
 fn file(parent: &Item, name: &str, meta: &FileMeta, blobs: &mut Vec<(BlobId, Vec<u8>)>) -> Item {
     let kind = match meta {
         FileMeta::Nzb(_) => ItemKind::NzbFile,
-        FileMeta::Multipart(_) => ItemKind::Multipart,
+        FileMeta::Multipart(_) | FileMeta::Sliced(_) => ItemKind::Multipart,
     };
     let mut item = Item::child(parent, name, kind).unwrap();
     let id = BlobId::new();
@@ -260,17 +261,20 @@ async fn serves_content_links_ids_and_queued_nzbs() {
         backbone: None,
     }]);
     let faults = Arc::new(Mutex::new(Vec::new()));
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    let client = Arc::new(client);
     let vfs = Vfs::new(
         db.clone(),
-        Arc::new(client),
+        Arc::clone(&client),
         Budget::new(1 << 20),
         1 << 20,
         "/mnt/dysk/",
     )
-    .with_cache(Arc::new(Cache::new(true, 1 << 20)))
+    .with_repair_publisher()
+    .with_cache(Arc::clone(&cache))
     .with_report({
         let faults = Arc::clone(&faults);
-        Arc::new(move |id, index, fault| faults.lock().unwrap().push((id, index, fault)))
+        Arc::new(move |id, _version, index, fault| faults.lock().unwrap().push((id, index, fault)))
     });
 
     assert_eq!(
@@ -293,7 +297,16 @@ async fn serves_content_links_ids_and_queued_nzbs() {
     assert!(analyzed == plain, "strict analysis bytes");
     drop(analysis);
     let fetched = server.body_commands();
+    assert_eq!(
+        vfs.sessions().repair_delay(a.id, true),
+        None,
+        "analysis is not playback"
+    );
     assert!(read_all(&vfs, &node).await == plain, "plain sequential");
+    assert!(
+        vfs.sessions().repair_delay(a.id, true).is_some(),
+        "a cache hit protects the file"
+    );
     assert_eq!(
         server.body_commands(),
         fetched,
@@ -307,6 +320,30 @@ async fn serves_content_links_ids_and_queued_nzbs() {
         .await
         .unwrap();
     assert!(analyzed_again == plain, "cached analysis bytes");
+    {
+        let mut handle = vfs.open(&node, origin()).await.unwrap().unwrap();
+        let mut byte = [0];
+        handle.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte, plain[..1]);
+        let fence = vfs.read_fence(a.id);
+        let mut writer = fence.write().await;
+        writer.block();
+        drop(writer);
+        assert_eq!(
+            handle.read(&mut byte).await.unwrap_err().to_string(),
+            "repair publication needs reconciliation"
+        );
+        fence
+            .write()
+            .await
+            .retire()
+            .unwrap()
+            .acknowledge_after(async { Ok(()) })
+            .await
+            .unwrap();
+        handle.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte, plain[1..2]);
+    }
     assert_eq!(
         server.body_commands(),
         fetched,
@@ -478,7 +515,26 @@ async fn serves_content_links_ids_and_queued_nzbs() {
     // Under the health caps, one of a few segments is too much of the file.
     vfs.set_gap_tolerance(true);
     let mut handle = vfs.open(&node, origin()).await.unwrap().unwrap();
+    // This handle outlives a pin. After eviction it finds the hole again.
+    vfs.pin_ready(c.id);
     assert!(handle.read_to_end(&mut Vec::new()).await.is_err());
+
+    // A handle that saw filler before the pin completed can seek back
+    // to the recovered article without reopening the file.
+    let recovered = client
+        .body(
+            &a_plain[1].message_id,
+            infinidysk_nntp::Workload::Health,
+            None,
+        )
+        .await
+        .unwrap();
+    cache.insert("gone@test", &recovered);
+    vfs.pin_ready(c.id);
+    handle.seek(SeekFrom::Start(ARTICLE as u64)).await.unwrap();
+    let mut bytes = vec![0; ARTICLE];
+    handle.read_exact(&mut bytes).await.unwrap();
+    assert!(bytes == plain[ARTICLE..2 * ARTICLE]);
 
     // Hidden files vanish from every view of the tree.
     let status = HealthStatus {
@@ -499,6 +555,697 @@ async fn serves_content_links_ids_and_queued_nzbs() {
         None
     );
     assert!(!names(&vfs, &format!("/.ids/{shards}")).await.contains(&id));
+}
+
+fn completed(job: &Item) -> HistoryEntry {
+    HistoryEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: format!("{}.nzb", job.name),
+        job_name: job.name.clone(),
+        category: "tv".into(),
+        status: JobStatus::Completed,
+        total_bytes: 0,
+        download_seconds: 0,
+        fail_message: None,
+        download_dir: Some(job.id),
+        nzb_blob: None,
+        storage: None,
+    }
+}
+
+#[tokio::test]
+async fn deleted_completed_links_hide_without_changing_what_is_stored() {
+    let path = std::env::temp_dir().join(format!("infinidysk-vfs-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let job = Item::child(&tv, "job", ItemKind::Directory).unwrap();
+    let sub = Item::child(&job, "sub", ItemKind::Directory).unwrap();
+    let a = Item::child(&job, "a.mkv", ItemKind::NzbFile).unwrap();
+    let b = Item::child(&job, "b.mkv", ItemKind::NzbFile).unwrap();
+    let c = Item::child(&sub, "c.mkv", ItemKind::NzbFile).unwrap();
+    let other = Item::child(&tv, "other", ItemKind::Directory).unwrap();
+    db.insert(std::slice::from_ref(&tv), &[]).await.unwrap();
+    let history = completed(&job);
+    db.add_history(&history, &[job, sub, a.clone(), b, c], &[])
+        .await
+        .unwrap();
+    db.add_history(&completed(&other), std::slice::from_ref(&other), &[])
+        .await
+        .unwrap();
+    let start = || {
+        Vfs::new(
+            db.clone(),
+            Arc::new(Client::new([])),
+            Budget::new(1),
+            0,
+            "/mnt",
+        )
+    };
+    let vfs = start();
+    let mut listings = db.subscribe_listings();
+    let mut hidden = || match listings.try_recv() {
+        Ok(ListingChange::Link(path)) => Some(path),
+        Ok(other) => panic!("unexpected {other:?}"),
+        Err(_) => None,
+    };
+    let node = |path: &'static str| {
+        let vfs = &vfs;
+        async move { vfs.lookup(path).await.unwrap() }
+    };
+
+    // Moving a link out: the app links the new path, then deletes the old one.
+    let link = node("/completed-symlinks/tv/job/a.mkv").await.unwrap();
+    assert!(vfs.delete_link(&link).await);
+    assert_eq!(hidden().as_deref(), Some("/content/tv/job/a.mkv"));
+    assert_eq!(hidden(), None);
+    assert_eq!(node("/completed-symlinks/tv/job/a.mkv").await, None);
+    assert_eq!(
+        names(&vfs, "/completed-symlinks/tv/job").await,
+        ["b.mkv", "sub"]
+    );
+    assert!(node("/content/tv/job/a.mkv").await.is_some());
+    let target = vfs.id_link(a.id);
+    assert!(vfs.lookup(&target["/mnt".len()..]).await.unwrap().is_some());
+
+    // Then the job folder; everything below it goes with it.
+    let folder = node("/completed-symlinks/tv/job").await.unwrap();
+    assert!(vfs.delete_link(&folder).await);
+    assert_eq!(hidden().as_deref(), Some("/content/tv/job"));
+    assert_eq!(node("/completed-symlinks/tv/job").await, None);
+    assert_eq!(node("/completed-symlinks/tv/job/b.mkv").await, None);
+    assert_eq!(node("/completed-symlinks//tv/job/sub/c.mkv").await, None);
+    assert_eq!(names(&vfs, "/completed-symlinks/tv").await, ["other"]);
+    assert!(node("/content/tv/job/sub/c.mkv").await.is_some());
+    assert!(db.history_entry(history.id).await.unwrap().is_some());
+
+    // Only a download's links and folders can go.
+    for path in [
+        "/completed-symlinks/tv",
+        "/completed-symlinks",
+        "/content/tv/other",
+    ] {
+        assert!(!vfs.delete_link(&node(path).await.unwrap()).await, "{path}");
+    }
+    assert_eq!(hidden(), None, "a refused delete hides nothing");
+    assert!(node("/completed-symlinks/tv").await.is_some());
+
+    // A restart shows them again, until the history row goes.
+    let restarted = start();
+    assert_eq!(
+        names(&restarted, "/completed-symlinks/tv").await,
+        ["job", "other"]
+    );
+    assert!(
+        restarted
+            .lookup("/completed-symlinks/tv/job/a.mkv")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db.delete_history(&[history.id]).await.unwrap();
+    assert_eq!(names(&restarted, "/completed-symlinks/tv").await, ["other"]);
+    assert_eq!(
+        restarted
+            .lookup("/completed-symlinks/tv/job")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// The next deleted completed link or folder that hid or shows again.
+async fn next_link(listings: &mut tokio::sync::broadcast::Receiver<ListingChange>) -> String {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), listings.recv()).await {
+            Ok(Ok(ListingChange::Link(path))) => return path,
+            Ok(Ok(_)) => {}
+            other => panic!("no link change: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleted_completed_links_stay_hidden_until_their_history_goes() {
+    let path = std::env::temp_dir().join(format!("infinidysk-vfs-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let job = Item::child(&tv, "job", ItemKind::Directory).unwrap();
+    let a = Item::child(&job, "a.mkv", ItemKind::NzbFile).unwrap();
+    let b = Item::child(&job, "b.mkv", ItemKind::NzbFile).unwrap();
+    let other = Item::child(&tv, "other", ItemKind::Directory).unwrap();
+    let c = Item::child(&other, "c.mkv", ItemKind::NzbFile).unwrap();
+    db.insert(std::slice::from_ref(&tv), &[]).await.unwrap();
+    db.add_history(&completed(&job), &[job.clone(), a, b], &[])
+        .await
+        .unwrap();
+    let other_history = completed(&other);
+    db.add_history(&other_history, &[other, c], &[])
+        .await
+        .unwrap();
+    let vfs = Vfs::new(
+        db.clone(),
+        Arc::new(Client::new([])),
+        Budget::new(1),
+        0,
+        "/mnt",
+    );
+    let mut listings = db.subscribe_listings();
+    for (link, content) in [
+        ("/completed-symlinks/tv/job/a.mkv", "/content/tv/job/a.mkv"),
+        (
+            "/completed-symlinks/tv/other/c.mkv",
+            "/content/tv/other/c.mkv",
+        ),
+    ] {
+        let node = vfs.lookup(link).await.unwrap().unwrap();
+        assert!(vfs.delete_link(&node).await);
+        assert_eq!(next_link(&mut listings).await, content);
+    }
+
+    // One job's history row goes: only its link shows again. The same check found the
+    // other job still in history, so its link stays hidden however long its import takes.
+    db.delete_history(&[other_history.id]).await.unwrap();
+    assert_eq!(next_link(&mut listings).await, "/content/tv/other/c.mkv");
+    assert_eq!(
+        vfs.lookup("/completed-symlinks/tv/job/a.mkv")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(names(&vfs, "/completed-symlinks/tv/job").await, ["b.mkv"]);
+
+    // The job comes back as a new download into the same folder: its links show again.
+    let again = HistoryEntry {
+        id: JobId::new(),
+        ..completed(&job)
+    };
+    db.add_history(&again, &[], &[]).await.unwrap();
+    assert_eq!(next_link(&mut listings).await, "/content/tv/job/a.mkv");
+    assert!(
+        vfs.lookup("/completed-symlinks/tv/job/a.mkv")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn legacy_paths_resolve_lookup_only_with_usage_counting_and_native_precedence() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let data = Corpus::generate(1025, 2, ARTICLE).data;
+    let articles = post("legacy", "1.mkv", &data, ARTICLE);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(4),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".into(),
+        name: "p".into(),
+        priority: 0,
+        backbone: None,
+    }]));
+
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let release = Item::child(&tv, "1", ItemKind::Directory).unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: segments(&articles, data.len()),
+        proof: None,
+    });
+    let mut blobs = Vec::new();
+    let mut media = file(&release, "1.mkv", &meta, &mut blobs);
+    // Preserve an existing `.ids` UUID to verify native `/.ids` playback alongside legacy_paths.
+    let preserved: ItemId = "0190a6f2-0c3e-7d4b-8a1f-123456789abc".parse().unwrap();
+    media.id = preserved;
+
+    let blob_refs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+    db.import_items_with_legacy_paths(
+        &[
+            (tv, HealthStatus::default()),
+            (release, HealthStatus::default()),
+            (media.clone(), HealthStatus::default()),
+        ],
+        &blob_refs,
+        &[
+            ("tv/1/inner/1.mkv".to_owned(), media.id),
+            // Root-colliding path: shadowed in VFS lookup by native `/content` and `/README`,
+            // still reachable via `lookup_legacy_stream` for `/api/files/stream`.
+            ("content/4/14.mkv".to_owned(), media.id),
+            ("README/1.mkv".to_owned(), media.id),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let vfs = Vfs::new(db.clone(), client, Budget::new(1 << 20), 1 << 20, "/mnt");
+
+    // Flag off: legacy paths and synthetic intermediate directories do not resolve.
+    assert!(!vfs.legacy_paths_enabled());
+    assert_eq!(vfs.lookup("/tv").await.unwrap(), None);
+    assert_eq!(vfs.lookup("/tv/1/inner/1.mkv").await.unwrap(), None);
+    // Preserved `.ids` symlink works natively even with the legacy flag off.
+    let ids_node = vfs
+        .lookup(&format!("/{}", preserved.ids_path()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_all(&vfs, &ids_node).await, data);
+
+    // Enable the flagged `lookup`-only fallback.
+    let uses = Arc::new(AtomicU64::new(0));
+    vfs.set_legacy_paths(Some(Arc::clone(&uses)));
+    assert!(vfs.legacy_paths_enabled());
+
+    // Root listing stays unchanged (never lists legacy roots).
+    let root_names = names(&vfs, "/").await;
+    assert!(!root_names.contains(&"tv".to_owned()), "{root_names:?}");
+
+    // Intermediate synthetic directories resolve at arbitrary depth and list empty.
+    for (path, expected_name) in [("/tv", "tv"), ("/tv/1", "1"), ("/tv/1/inner", "inner")] {
+        let dir = vfs.lookup(path).await.unwrap().unwrap();
+        assert_eq!(dir, Node::LegacyDir(expected_name.to_owned()));
+        assert_eq!(dir.kind(), Kind::Dir);
+        assert_eq!(vfs.list(&dir).await.unwrap(), Vec::<Node>::new());
+    }
+    // Synthetic dir lookups do not count as file uses.
+    assert_eq!(uses.load(Ordering::Relaxed), 0);
+
+    // Leaf lookup resolves the file, increments uses, and streams exact bytes.
+    let leaf = vfs.lookup("/tv/1/inner/1.mkv").await.unwrap().unwrap();
+    assert!(matches!(leaf, Node::LegacyFile(_)));
+    assert_eq!(leaf.kind(), Kind::File);
+    assert_eq!(leaf.size(), data.len() as u64);
+    assert_eq!(uses.load(Ordering::Relaxed), 1);
+    assert_eq!(read_all(&vfs, &leaf).await, data);
+
+    // Native roots always shadow colliding legacy paths in Vfs::lookup.
+    assert_eq!(vfs.lookup("/content/4/14.mkv").await.unwrap(), None);
+    assert_eq!(vfs.lookup("/README").await.unwrap(), Some(Node::Readme));
+    assert_eq!(vfs.lookup("/README/1.mkv").await.unwrap(), None);
+    // Stream lookup resolves even root-colliding paths without touching the symlink counter.
+    let stream_node = vfs
+        .lookup_legacy_stream("/content/4/14.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_all(&vfs, &stream_node).await, data);
+    assert_eq!(uses.load(Ordering::Relaxed), 1);
+
+    // Deleting the item cascades `legacy_paths`, bumps `legacy_epoch`, and drops synthetic dirs.
+    db.delete_item(media.id).await.unwrap();
+    assert_eq!(vfs.lookup("/tv/1/inner/1.mkv").await.unwrap(), None);
+    assert_eq!(vfs.lookup("/tv/1/inner").await.unwrap(), None);
+    assert_eq!(vfs.lookup("/tv").await.unwrap(), None);
+
+    // Turning the flag off disables legacy lookup live.
+    vfs.set_legacy_paths(None);
+    assert!(!vfs.legacy_paths_enabled());
+}
+
+#[tokio::test]
+async fn a_pin_skips_untrusted_articles_after_the_member_ends() {
+    pin_skips_articles_after_the_member_ends(false).await;
+}
+
+#[tokio::test]
+async fn a_pin_skips_trusted_articles_after_the_member_ends() {
+    pin_skips_articles_after_the_member_ends(true).await;
+}
+
+async fn pin_skips_articles_after_the_member_ends(sizes_trusted: bool) {
+    let data = Corpus::generate(1025, 3, ARTICLE).data;
+    let articles = post("pin-tail", "vol.rar", &data, ARTICLE);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 1,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".into(),
+        name: "p".into(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut segments = segments(&articles, data.len());
+    segments.sizes_trusted = sizes_trusted;
+    // The member ends halfway through the second of three articles.
+    let end = (ARTICLE + ARTICLE / 2) as u64;
+    let meta = FileMeta::Multipart(MultipartFile {
+        parts: vec![FilePart {
+            segments,
+            offset: 0,
+            data: ByteRange { start: 0, end },
+            split_after: false,
+            proof: None,
+        }],
+        crypt: None,
+    });
+    let mut blobs = Vec::new();
+    let item = file(&content, "member.bin", &meta, &mut blobs);
+    let blob_refs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+    db.insert(std::slice::from_ref(&item), &blob_refs)
+        .await
+        .unwrap();
+    let vfs = Vfs::new(db, client, Budget::new(1 << 20), 1 << 20, "/mnt");
+    let layout = vfs
+        .pin_layout(&item)
+        .await
+        .unwrap()
+        .expect("playback never reads the third article");
+    let ids: Vec<&str> = layout.articles.iter().map(|a| &*a.id).collect();
+    assert_eq!(
+        ids,
+        [&*articles[0].message_id, &*articles[1].message_id],
+        "only the articles that hold member bytes are pinned"
+    );
+}
+
+#[tokio::test]
+async fn fuse_reads_wait_for_whole_articles_while_webdav_streams_partial_bytes() {
+    use infinidysk_core::trace::Event;
+    use infinidysk_testkit::Impairment;
+    use std::time::Instant;
+
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let key = b"pcrc32=";
+    let wire = &corpus.articles[0].wire;
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let good = &wire[at..at + 8];
+    let other = Corpus::generate(7, 1, SIZE).articles[0].wire.clone();
+    let other_at = other.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let mut first = corpus.articles.clone();
+    first[0].wire = [&other[..other_at], good, &other[other_at + 8..]].concat();
+
+    let slow = Impairment {
+        bandwidth: Some(SIZE as u64),
+        ..Impairment::default()
+    };
+    let primary = LoopbackServer::start_impaired(first, slow).await.unwrap();
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+
+    let make_client = || {
+        let downloads = Downloads::new(8);
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let pool_for = |server: &LoopbackServer| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap()
+        };
+        Arc::new(Client::new([
+            Provider {
+                pool: pool_for(&primary),
+                key: "primary".into(),
+                name: String::new(),
+                priority: 0,
+                backbone: None,
+            },
+            Provider {
+                pool: pool_for(&backup),
+                key: "backup".into(),
+                name: String::new(),
+                priority: 1,
+                backbone: None,
+            },
+        ]))
+    };
+
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: vec![Segment {
+                id: corpus.articles[0].message_id.clone(),
+                size: u32::try_from(SIZE).unwrap(),
+                fallbacks: Vec::new(),
+            }],
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+
+    // Give FUSE and WebDAV independent cold caches so the first run cannot hide the second.
+    for delivery in [Delivery::Fuse, Delivery::WebDav] {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let mut blobs = Vec::new();
+        let item = file(&content, "clip.mkv", &meta, &mut blobs);
+        let blob_refs: Vec<(BlobId, &[u8])> =
+            blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+        db.insert(std::slice::from_ref(&item), &blob_refs)
+            .await
+            .unwrap();
+        let vfs = Vfs::new(
+            db,
+            make_client(),
+            Budget::new(4 * SIZE),
+            SIZE as u64,
+            "/mnt",
+        )
+        .with_cache(Arc::new(Cache::new(true, 4 * SIZE as u64)));
+        vfs.sessions().set_tracing(Some(Tracing {
+            until: Instant::now() + Duration::from_secs(60),
+            capacity: 1024,
+        }));
+        let node = Node::Item(item);
+        let mut handle = vfs
+            .open(
+                &node,
+                Origin {
+                    delivery,
+                    client: "test".into(),
+                    player: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut head = vec![0; 1024];
+        let n = handle.read(&mut head).await.unwrap();
+        assert!(n > 0);
+        let mut rest = Vec::new();
+        if delivery == Delivery::Fuse {
+            handle.read_to_end(&mut rest).await.unwrap();
+            assert_eq!([&head[..n], &rest[..]].concat(), corpus.data);
+            drop(handle);
+            let traced = vfs.sessions().traced();
+            assert_eq!(traced.len(), 1);
+            assert!(
+                !traced[0]
+                    .trace
+                    .as_ref()
+                    .unwrap()
+                    .records()
+                    .0
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Partial { .. })),
+                "FUSE reads must not emit Event::Partial"
+            );
+        } else {
+            let error = handle.read_to_end(&mut rest).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            drop(handle);
+            let traced = vfs.sessions().traced();
+            assert_eq!(traced.len(), 1);
+            assert!(
+                traced[0]
+                    .trace
+                    .as_ref()
+                    .unwrap()
+                    .records()
+                    .0
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Partial { .. })),
+                "WebDAV reads must keep partial streaming"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "the same read is polled before and after the provider gate"
+)]
+async fn fuse_repair_reload_preserves_whole_article_reads() {
+    use infinidysk_core::trace::Event;
+    use std::time::Instant;
+
+    let corpus = Corpus::generate(1025, 2, ARTICLE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(8),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let nzb = BlobId::new();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: segments(&corpus.articles, corpus.data.len()),
+        proof: None,
+    });
+    let mut blobs = vec![(nzb, b"nzb".to_vec())];
+    let mut item = file(&content, "reloaded.mkv", &meta, &mut blobs);
+    item.nzb_blob = Some(nzb);
+    let blob_refs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+    db.insert(std::slice::from_ref(&item), &blob_refs)
+        .await
+        .unwrap();
+
+    let vfs = Vfs::new(db, client, Budget::new(1 << 20), 0, "/mnt").with_repair_publisher();
+    vfs.sessions().set_tracing(Some(Tracing {
+        until: Instant::now() + Duration::from_secs(60),
+        capacity: 1024,
+    }));
+    let node = Node::Item(item);
+    let mut handle = vfs
+        .open(
+            &node,
+            Origin {
+                delivery: Delivery::Fuse,
+                client: "test".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // Keep the second BODY out of the original reader's read-ahead so it
+    // cannot take the trailer gate meant for the reloaded reader.
+    handle.set_end(ARTICLE as u64);
+    let mut first = vec![0; ARTICLE];
+    handle.read_exact(&mut first).await.unwrap();
+    assert_eq!(first, corpus.data[..ARTICLE]);
+
+    // Retire the open reader so LiveReader reloads through Opened::build on the next read.
+    let publication = vfs.begin_publication(nzb, &[]).unwrap();
+    let mut writers = publication.writers().await;
+    infinidysk_vfs::WriteLease::arm(&mut writers)
+        .retire()
+        .unwrap()
+        .acknowledge_after(async { Ok(()) })
+        .await
+        .unwrap();
+    drop(writers);
+    drop(publication);
+
+    let (arrived, release) = server.hold_trailer(&corpus.articles[1].message_id);
+    handle.set_end(corpus.data.len() as u64);
+    let mut chunk = vec![0; 64];
+    let n = {
+        let mut read = std::pin::pin!(handle.read(&mut chunk));
+        tokio::select! {
+            result = &mut read => panic!("reloaded FUSE read returned before trailer release: {result:?}"),
+            arrived = tokio::time::timeout(Duration::from_secs(5), arrived) => {
+                arrived.expect("reloaded FUSE reader sent data lines").unwrap();
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut read)
+                .await
+                .is_err(),
+            "reloaded FUSE reader must still wait for the trailer"
+        );
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("reloaded FUSE read finishes after trailer release")
+            .unwrap()
+    };
+    let mut rest = chunk[..n].to_vec();
+    handle.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, corpus.data[ARTICLE..]);
+    drop(handle);
+    let traced = vfs.sessions().traced();
+    assert_eq!(traced.len(), 1);
+    assert!(
+        !traced[0]
+            .trace
+            .as_ref()
+            .unwrap()
+            .records()
+            .0
+            .iter()
+            .any(|record| matches!(record.event, Event::Partial { .. })),
+        "reloaded FUSE reader must not emit Event::Partial"
+    );
 }
 
 #[tokio::test]
@@ -530,23 +1277,6 @@ async fn mount_challenges_are_readable_only_in_the_issuing_vfs_and_never_persist
     assert!(!listed.iter().any(|n| n.name() == probe.id().to_string()));
     assert_eq!(db.item_ids().await.unwrap(), before);
     assert_eq!(db.blob_ids().await.unwrap(), blobs);
-}
-
-fn completed(job: &Item) -> HistoryEntry {
-    HistoryEntry {
-        id: JobId::new(),
-        created_at: 1,
-        file_name: format!("{}.nzb", job.name),
-        job_name: job.name.clone(),
-        category: "tv".into(),
-        status: JobStatus::Completed,
-        total_bytes: 0,
-        download_seconds: 0,
-        fail_message: None,
-        download_dir: Some(job.id),
-        nzb_blob: None,
-        storage: None,
-    }
 }
 
 #[tokio::test]

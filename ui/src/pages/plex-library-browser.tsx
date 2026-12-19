@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { libraryHref } from "../library-navigation";
 import { useEffect, useState } from "react";
 import { useSearchParams, Link } from "react-router";
@@ -216,13 +217,11 @@ export function PlexLibraryBrowser() {
   if (settings.error) return <Failure error={settings.error} />;
   if (!server)
     return (
-      <Empty title="No enabled Plex servers">
+      <Empty title={i18n.t("plex_library_browser.no_enabled_plex_servers")}>
         <Link
           to={libraryHref(params, "connections")}
           className="text-primary underline"
-        >
-          Connect Plex and select a server
-        </Link>
+        >{i18n.t("plex_library_browser.connect_plex_and_select_a_server")}{" "}</Link>
       </Empty>
     );
   const data = page.data,
@@ -241,7 +240,7 @@ export function PlexLibraryBrowser() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end gap-3">
         <Choice
-          label="Plex server"
+          label={i18n.t("plex_library_browser.plex_server")}
           value={server.id}
           options={servers.map((s) => [s.id, s.name || s.id])}
           onChange={(v) =>
@@ -249,7 +248,7 @@ export function PlexLibraryBrowser() {
           }
         />
         <Choice
-          label="Plex library"
+          label={i18n.t("plex_library_browser.plex_library")}
           value={library}
           options={[
             ["all", "All libraries and indexed files"],
@@ -307,7 +306,7 @@ export function PlexLibraryBrowser() {
         )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-2">
-        <nav aria-label="Media type" className="flex flex-wrap gap-1">
+        <nav aria-label={i18n.t("plex_library_browser.media_type")} className="flex flex-wrap gap-1">
           {(
             [
               ["all", "All media"],
@@ -327,7 +326,7 @@ export function PlexLibraryBrowser() {
             </Button>
           ))}
         </nav>
-        <nav aria-label="Library view" className="flex gap-1">
+        <nav aria-label={i18n.t("plex_library_browser.library_view")} className="flex gap-1">
           {(
             [
               ["groups", "Grouped browse"],
@@ -353,18 +352,16 @@ export function PlexLibraryBrowser() {
           navigate({ search: text });
         }}
       >
-        <label className="min-w-44 flex-1 space-y-1 text-xs text-muted-foreground">
-          Search media and paths
-          <Input
+        <label className="min-w-44 flex-1 space-y-1 text-xs text-muted-foreground">{i18n.t("plex_library_browser.search_media_and_paths")}{" "}<Input
             type="search"
-            aria-label="Search media and paths"
-            placeholder="Show, movie, file or library path…"
+            aria-label={i18n.t("plex_library_browser.search_media_and_paths")}
+            placeholder={i18n.t("plex_library_browser.show_movie_file_or_library_path")}
             value={text}
             onChange={(e) => setText(e.target.value)}
           />
         </label>
         <Choice
-          label="Mapping"
+          label={i18n.t("plex_library_browser.mapping")}
           value={filters.mapping}
           options={[
             ["all", "All mappings"],
@@ -376,7 +373,7 @@ export function PlexLibraryBrowser() {
           onChange={(v) => navigate({ mapping: v })}
         />
         <Choice
-          label="Match"
+          label={i18n.t("plex_library_browser.match")}
           value={filters.matched}
           options={[
             ["all", "All matches"],
@@ -386,7 +383,7 @@ export function PlexLibraryBrowser() {
           onChange={(v) => navigate({ matched: v })}
         />
         <Choice
-          label="Quality"
+          label={i18n.t("plex_library_browser.quality")}
           value={filters.quality}
           options={[
             ["all", "All qualities"],
@@ -399,7 +396,7 @@ export function PlexLibraryBrowser() {
           onChange={(v) => navigate({ quality: v })}
         />
         <Choice
-          label="Native Cache"
+          label={i18n.t("plex_library_browser.native_cache")}
           value={filters.cache}
           options={[
             ["all", "All cache states"],
@@ -411,7 +408,7 @@ export function PlexLibraryBrowser() {
           onChange={(v) => navigate({ cache: v })}
         />
         <Choice
-          label="Watch status"
+          label={i18n.t("plex_library_browser.watch_status")}
           value={filters.watched}
           options={[
             ["all", "All watch states"],
@@ -421,21 +418,19 @@ export function PlexLibraryBrowser() {
           ]}
           onChange={(v) => navigate({ watched: v })}
         />
-        <label className="space-y-1 text-xs text-muted-foreground">
-          Season
-          <Input
-            aria-label="Season"
+        <label className="space-y-1 text-xs text-muted-foreground">{i18n.t("plex_library_browser.season")}{" "}<Input
+            aria-label={i18n.t("plex_library_browser.season")}
             className="w-20"
             type="number"
             min={0}
             max={1000}
             value={filters.season ?? ""}
-            placeholder="Any"
+            placeholder={i18n.t("plex_library_browser.any")}
             onChange={(e) => navigate({ season: e.target.value }, false)}
           />
         </label>
         <Choice
-          label="Sort library"
+          label={i18n.t("plex_library_browser.sort_library")}
           value={filters.sort}
           options={[
             ["title", "Title"],
@@ -445,25 +440,16 @@ export function PlexLibraryBrowser() {
           ]}
           onChange={(v) => navigate({ sort: v }, false)}
         />
-        <Button type="submit" variant="outline">
-          Apply filters
-        </Button>
-        <Button type="button" variant="ghost" onClick={clear}>
-          Clear filters
-        </Button>
+        <Button type="submit" variant="outline">{i18n.t("plex_library_browser.apply_filters")}{" "}</Button>
+        <Button type="button" variant="ghost" onClick={clear}>{i18n.t("plex_library_browser.clear_filters")}{" "}</Button>
       </form>
-      <p className="text-xs text-muted-foreground">
-        Quality uses Plex metadata or filename tags. Cache coverage is checked
-        for the current imported source; unavailable coverage stays unknown.
-        {data && !data.coverage_ready && (
+      <p className="text-xs text-muted-foreground">{i18n.t("plex_library_browser.quality_uses_plex_metadata_or_filename_tags")}{" "}{data && !data.coverage_ready && (
           <>
-            {" "}
-            Checking cache metadata: {data.coverage_checked.toLocaleString()} of{" "}
-            {data.coverage_total.toLocaleString()} sources.
-          </>
+            {" "}{i18n.t("plex_library_browser.checking_cache_metadata")}{" "}{data.coverage_checked.toLocaleString()}{" "}{i18n.t("plex_library_browser.of")}{" "}
+            {data.coverage_total.toLocaleString()}{" "}{i18n.t("plex_library_browser.sources")}{" "}</>
         )}
         {data?.coverage_at && (
-          <> Cache metadata checked {ago(data.coverage_at)}.</>
+          <>{" "}{i18n.t("plex_library_browser.cache_metadata_checked")}{" "}{ago(data.coverage_at)}.</>
         )}
       </p>
       {page.error ? (
@@ -485,19 +471,16 @@ export function PlexLibraryBrowser() {
                   size="sm"
                   onClick={() => navigate({ group: "", season: "" })}
                 >
-                  <FolderOpen />
-                  All groups
-                </Button>
+                  <FolderOpen />{i18n.t("plex_library_browser.all_groups")}{" "}</Button>
               )}
               <span className="text-sm text-muted-foreground">
-                {data!.matched_files.toLocaleString()} matching files
-                {view === "groups" && !group
+                {data!.matched_files.toLocaleString()}{" "}{i18n.t("plex_library_browser.matching_files")}{" "}{view === "groups" && !group
                   ? ` · ${data!.total_groups.toLocaleString()} groups`
                   : ""}
               </span>
             </div>
             <Choice
-              label="Rows per page"
+              label={i18n.t("plex_library_browser.rows_per_page")}
               value={String(filters.limit)}
               options={[
                 ["25", "25"],
@@ -542,8 +525,7 @@ export function PlexLibraryBrowser() {
                       <h3 className="break-words font-medium">{g.title}</h3>
                       <p className="mt-1 text-xs text-muted-foreground">
                         {g.kind === "episode" ? "TV show" : (g.year ?? "Media")}{" "}
-                        · {g.files} files
-                        {g.seasons > 0 ? ` · ${g.seasons} seasons` : ""}
+                        · {g.files}{" "}{i18n.t("plex_library_browser.files")}{" "}{g.seasons > 0 ? ` · ${g.seasons} seasons` : ""}
                       </p>
                       <div className="my-2 flex flex-wrap gap-1">
                         {g.qualities.map((q) => (
@@ -553,8 +535,7 @@ export function PlexLibraryBrowser() {
                         ))}
                         {g.attention > 0 && (
                           <Badge variant="outline">
-                            {g.attention} need attention
-                          </Badge>
+                            {g.attention}{" "}{i18n.t("plex_library_browser.need_attention")}{" "}</Badge>
                         )}
                       </div>
                       <p className="text-xs tabular-nums text-muted-foreground">
@@ -573,16 +554,14 @@ export function PlexLibraryBrowser() {
                       )}
                     </div>
                   </button>
-                  <div className="border-t px-4 py-2 text-xs text-muted-foreground">
-                    Browse files and seasons
-                  </div>
+                  <div className="border-t px-4 py-2 text-xs text-muted-foreground">{i18n.t("plex_library_browser.browse_files_and_seasons")}{" "}</div>
                 </article>
               ))}
             </div>
           ) : (
             <div
               role="table"
-              aria-label="Library files"
+              aria-label={i18n.t("plex_library_browser.library_files")}
               className="overflow-hidden rounded-lg border bg-card"
             >
               <div
@@ -619,7 +598,7 @@ export function PlexLibraryBrowser() {
                       {f.media.file?.split(/[\\/]/).at(-1) || f.media.title}
                     </button>
                     <details className="mt-1 text-xs text-muted-foreground">
-                      <summary className="cursor-pointer">File path</summary>
+                      <summary className="cursor-pointer">{i18n.t("plex_library_browser.file_path")}</summary>
                       <p className="mt-1 break-all">
                         {f.media.file || "Not recorded"}
                       </p>
@@ -638,14 +617,12 @@ export function PlexLibraryBrowser() {
                     </p>
                   </div>
                   <div role="cell" className="text-sm tabular-nums">
-                    <span className="text-xs text-muted-foreground lg:hidden">
-                      Season{" "}
+                    <span className="text-xs text-muted-foreground lg:hidden">{i18n.t("plex_library_browser.season")}{" "}
                     </span>
                     {f.media.season ?? "—"}
                   </div>
                   <div role="cell" className="text-sm tabular-nums">
-                    <span className="text-xs text-muted-foreground lg:hidden">
-                      Episode{" "}
+                    <span className="text-xs text-muted-foreground lg:hidden">{i18n.t("plex_library_browser.episode")}{" "}
                     </span>
                     {f.media.episode ?? "—"}
                   </div>
@@ -674,9 +651,7 @@ export function PlexLibraryBrowser() {
                         />
                       </>
                     ) : (
-                      <span className="text-muted-foreground">
-                        Coverage unavailable
-                      </span>
+                      <span className="text-muted-foreground">{i18n.t("plex_library_browser.coverage_unavailable")}{" "}</span>
                     )}
                   </div>
                   <div role="cell">
@@ -684,9 +659,7 @@ export function PlexLibraryBrowser() {
                       variant="ghost"
                       size="sm"
                       onClick={() => setInspect(f)}
-                    >
-                      Inspect file
-                    </Button>
+                    >{i18n.t("plex_library_browser.inspect_file")}{" "}</Button>
                   </div>
                 </div>
               ))}
@@ -695,15 +668,11 @@ export function PlexLibraryBrowser() {
           {(view === "groups" && !group
             ? data!.groups.length
             : data!.files.length) === 0 && (
-            <Empty title="No media matches these filters">
-              Try another search, library or filter.
-            </Empty>
+            <Empty title={i18n.t("plex_library_browser.no_media_matches_these_filters")}>{i18n.t("plex_library_browser.try_another_search_library_or_filter")}{" "}</Empty>
           )}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-            <p>
-              Page {Math.floor(filters.offset / filters.limit) + 1} ·{" "}
-              {filters.limit} per page
-            </p>
+            <p>{i18n.t("plex_library_browser.page")}{" "}{Math.floor(filters.offset / filters.limit) + 1} ·{" "}
+              {filters.limit}{" "}{i18n.t("plex_library_browser.per_page")}{" "}</p>
             <div className="flex gap-2">
               <Button
                 variant="outline"
@@ -719,17 +688,13 @@ export function PlexLibraryBrowser() {
                     false,
                   )
                 }
-              >
-                Previous
-              </Button>
+              >{i18n.t("plex_library_browser.previous")}{" "}</Button>
               <Button
                 variant="outline"
                 size="sm"
                 disabled={data!.next == null || page.isFetching}
                 onClick={() => navigate({ offset: String(data!.next) }, false)}
-              >
-                Next
-              </Button>
+              >{i18n.t("plex_library_browser.next")}{" "}</Button>
             </div>
           </div>
         </>
@@ -743,9 +708,7 @@ export function PlexLibraryBrowser() {
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-3xl">
           <DialogHeader>
             <DialogTitle>{inspect?.media.title || "File details"}</DialogTitle>
-            <DialogDescription>
-              File mapping, playback and current cache coverage.
-            </DialogDescription>
+            <DialogDescription>{i18n.t("plex_library_browser.file_mapping_playback_and_current_cache_coverage")}{" "}</DialogDescription>
           </DialogHeader>
           {inspect && (
             <div className="space-y-4">
@@ -774,19 +737,14 @@ export function PlexLibraryBrowser() {
                   onClick={() => {
                     if (inspect.media.file) void copyText(inspect.media.file);
                   }}
-                >
-                  Copy path
-                </Button>
+                >{i18n.t("plex_library_browser.copy_path")}{" "}</Button>
               </div>
               {resolved.isPending ? (
                 <Loading />
               ) : resolved.error ? (
                 <Failure error={resolved.error} />
               ) : !resolved.data?.item ? (
-                <p className="text-sm text-muted-foreground">
-                  No exact imported mapping. External files remain available in
-                  Plex.
-                </p>
+                <p className="text-sm text-muted-foreground">{i18n.t("plex_library_browser.no_exact_imported_mapping_external_files_remain")}{" "}</p>
               ) : details.isPending ? (
                 <Loading />
               ) : details.error ? (
@@ -816,27 +774,19 @@ export function PlexLibraryBrowser() {
                       disabled={play.isPending}
                       onClick={() => play.mutate()}
                     >
-                      <Play />
-                      Play file
-                    </Button>
+                      <Play />{i18n.t("plex_library_browser.play_file")}{" "}</Button>
                     <Button
                       variant="outline"
                       disabled={warm.isPending}
                       onClick={() => warm.mutate()}
-                    >
-                      Warm file
-                    </Button>
+                    >{i18n.t("plex_library_browser.warm_file")}{" "}</Button>
                     <Button variant="outline" asChild>
-                      <Link to={`/explorer?item=${resolved.data.item}`}>
-                        Source details
-                      </Link>
+                      <Link to={`/explorer?item=${resolved.data.item}`}>{i18n.t("plex_library_browser.source_details")}{" "}</Link>
                     </Button>
                     <Button variant="outline" asChild>
                       <Link
                         to={`/native-cache?tab=files&search=${encodeURIComponent(resolved.data.item)}`}
-                      >
-                        Manage cache
-                      </Link>
+                      >{i18n.t("plex_library_browser.manage_cache")}{" "}</Link>
                     </Button>
                   </div>
                 </>
@@ -848,18 +798,14 @@ export function PlexLibraryBrowser() {
                     rel="noreferrer"
                     className="inline-block text-sm text-primary underline"
                     href={`https://app.plex.tv/desktop/#!/server/${encodeURIComponent(server.id)}/details?key=${encodeURIComponent(`/library/metadata/${resolved.data.media.rating_key}`)}`}
-                  >
-                    Open in Plex
-                  </a>
+                  >{i18n.t("plex_library_browser.open_in_plex")}{" "}</a>
                 )}
               <details className="text-xs text-muted-foreground">
-                <summary className="cursor-pointer">Record identity</summary>
+                <summary className="cursor-pointer">{i18n.t("plex_library_browser.record_identity")}</summary>
                 <p className="mt-2 break-all">{inspect.key}</p>
                 <p>{resolved.data?.item || "No imported source"}</p>
               </details>
-              <Button variant="outline" onClick={() => setInspect(null)}>
-                Close file details
-              </Button>
+              <Button variant="outline" onClick={() => setInspect(null)}>{i18n.t("plex_library_browser.close_file_details")}{" "}</Button>
             </div>
           )}
         </DialogContent>

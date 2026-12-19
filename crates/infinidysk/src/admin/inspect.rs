@@ -21,7 +21,7 @@ use crate::sab;
 #[derive(ToSchema)]
 #[allow(dead_code)] // OpenAPI shape only; `post_nzb_inspect` reads the form fields itself.
 pub(super) struct InspectUpload {
-    /// Plain or gzip, with the size limit of a queue upload.
+    /// Plain, gzip or bzip2, with the size limit of a queue upload.
     #[schema(value_type = String, format = Binary)]
     nzb: Vec<u8>,
     /// Archive password for the files this NZB posts. It wins over one in `name` and over
@@ -337,8 +337,8 @@ fn view(report: Inspection) -> NzbInspection {
 #[utoipa::path(post, path = "/api/v1/nzb/inspect", tag = "queue",
     request_body(content = InspectUpload, content_type = "multipart/form-data"),
     responses(
-        (status = 200, body = NzbInspection),
-        (status = 400, body = ApiError, description = "No NZB, or one that does not parse"),
+        (status = 200, body = NzbInspection, description = "What an import would publish"),
+        (status = 400, body = ApiError, description = "No NZB, a bad file name, an NZB over 256 MB, or one that does not parse"),
         (status = 409, body = ApiError, description = "An inspection is already running"),
     ))]
 pub(super) async fn post_nzb_inspect(

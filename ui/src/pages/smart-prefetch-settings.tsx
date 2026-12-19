@@ -1,9 +1,10 @@
+import i18n from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { useBlocker, Link } from "react-router";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { useSettings, useSaveSettings } from "../settings";
+import { useSettings, usePatchSettings } from "../settings";
 import {
   DiscardDialog,
   Failure,
@@ -49,7 +50,7 @@ export function mergePrefetchEdits(
 }
 export function SmartPrefetchSettings() {
   const view = useSettings();
-  const save = useSaveSettings();
+  const save = usePatchSettings();
   const [draft, setDraft] = useState<Settings | null>(null);
   const base = useRef<Settings | null>(null);
   useEffect(() => {
@@ -83,7 +84,7 @@ export function SmartPrefetchSettings() {
         base.current,
         latest.settings.prefetch,
       ) as Settings;
-      return save.mutateAsync({ ...latest.settings, prefetch });
+      return save.mutateAsync({ revision: latest.revision, changes: { prefetch } });
     },
     onSuccess: () => {
       toast.success("Smart Prefetch settings saved");
@@ -162,16 +163,15 @@ export function SmartPrefetchSettings() {
           submit.mutate();
         }}
       >
-        <SettingsPanel title="Smart Prefetch">
+        <SettingsPanel title={i18n.t("smart_prefetch_settings.smart_prefetch")}>
           <Toggle
             id="smart-prefetch-enabled"
             label={
-              <>
-                Enable Smart Prefetch{" "}
+              <>{i18n.t("smart_prefetch_settings.enable_smart_prefetch")}{" "}
                 <Locked locked={locked("prefetch.enabled")} />
               </>
             }
-            hint="Keep selected files in the native cache before playback."
+            hint={i18n.t("smart_prefetch_settings.keep_selected_files_in_the_native_cache")}
             checked={draft.enabled}
             disabled={submit.isPending || locked("prefetch.enabled")}
             onChange={(enabled) => patch({ enabled })}
@@ -181,13 +181,8 @@ export function SmartPrefetchSettings() {
             {toggle("television", "TV episodes")}
           </div>
           {!view.data.settings.native_cache.enabled && (
-            <p className="text-warning-text text-sm">
-              Configure and enable{" "}
-              <Link className="underline" to="/native-cache">
-                Native Cache
-              </Link>{" "}
-              before starting warming.
-            </p>
+            <p className="text-warning-text text-sm">{i18n.t("smart_prefetch_settings.configure_and_enable")}{" "}
+              <Link className="underline" to="/native-cache">{i18n.t("smart_prefetch_settings.native_cache")}{" "}</Link>{" "}{i18n.t("smart_prefetch_settings.before_starting_warming")}{" "}</p>
           )}
           <div className="grid gap-4 sm:grid-cols-2">
             {number(
@@ -209,17 +204,10 @@ export function SmartPrefetchSettings() {
               "any",
             )}
           </div>
-          <p className="text-xs text-muted-foreground">
-            Cache hits use no allowance. Provider responses include overfetch
-            and interrupted transfers; their allowance is separate from
-            final-media fills.
-          </p>
+          <p className="text-xs text-muted-foreground">{i18n.t("smart_prefetch_settings.cache_hits_use_no_allowance_provider_responses")}{" "}</p>
         </SettingsPanel>
-        <SettingsPanel title="Plex sources">
-          <p className="text-sm text-muted-foreground">
-            Choose hubs, collections or whole libraries. Customize how many
-            items to keep and which shows to exclude.
-          </p>
+        <SettingsPanel title={i18n.t("smart_prefetch_settings.plex_sources")}>
+          <p className="text-sm text-muted-foreground">{i18n.t("smart_prefetch_settings.choose_hubs_collections_or_whole_libraries_customize")}{" "}</p>
           <PlexSourcePicker
             value={plex.sources}
             servers={view.data.settings.plex.servers}
@@ -228,7 +216,7 @@ export function SmartPrefetchSettings() {
             onChange={(sources) => changePlex({ sources })}
           />
         </SettingsPanel>
-        <SettingsPanel title="Signals and predictions">
+        <SettingsPanel title={i18n.t("smart_prefetch_settings.signals_and_predictions")}>
           {(
             [
               ["enabled", "Predict upcoming files"],
@@ -252,12 +240,11 @@ export function SmartPrefetchSettings() {
           <Toggle
             id="smart-local-files"
             label={
-              <>
-                Use mapped local library pointers{" "}
+              <>{i18n.t("smart_prefetch_settings.use_mapped_local_library_pointers")}{" "}
                 <Locked locked={locked("prefetch.plex.local_files")} />
               </>
             }
-            hint="Recognize imported symlinks and signed pointers through the configured Plex path mappings."
+            hint={i18n.t("smart_prefetch_settings.recognize_imported_symlinks_and_signed_pointers_through")}
             checked={plex.local_files === "imported_pointers"}
             disabled={submit.isPending || locked("prefetch.plex.local_files")}
             onChange={(enabled) =>
@@ -275,18 +262,17 @@ export function SmartPrefetchSettings() {
             "prefetch.plex.next_episodes",
           )}
         </SettingsPanel>
-        <SettingsPanel title="Warming behavior">
+        <SettingsPanel title={i18n.t("smart_prefetch_settings.warming_behavior")}>
           {toggle("full_file", "Warm full files")}
           {toggle("minimum_warm", "Keep minimum head and tail ranges")}
           <Toggle
             id="smart-finish-watched"
             label={
-              <>
-                Finish caching partially watched files{" "}
+              <>{i18n.t("smart_prefetch_settings.finish_caching_partially_watched_files")}{" "}
                 <Locked locked={locked("prefetch.finish_watched.enabled")} />
               </>
             }
-            hint="Qualifying playback can queue the rest of a file. Short scanner reads do not count as playback."
+            hint={i18n.t("smart_prefetch_settings.qualifying_playback_can_queue_the_rest_of")}
             checked={draft.finish_watched.enabled}
             disabled={
               submit.isPending || locked("prefetch.finish_watched.enabled")
@@ -309,9 +295,7 @@ export function SmartPrefetchSettings() {
             )}
         </SettingsPanel>
         <details className="rounded-lg border bg-card p-4">
-          <summary className="cursor-pointer text-sm font-medium">
-            Advanced policy
-          </summary>
+          <summary className="cursor-pointer text-sm font-medium">{i18n.t("smart_prefetch_settings.advanced_policy")}{" "}</summary>
           <div className="mt-4 space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
               {number(
@@ -383,8 +367,8 @@ export function SmartPrefetchSettings() {
             </div>
             <Toggle
               id="smart-restrict-viewers"
-              label="Limit watching profiles"
-              hint="With this enabled, only checked profiles contribute predictions. An empty selection allows none."
+              label={i18n.t("smart_prefetch_settings.limit_watching_profiles")}
+              hint={i18n.t("smart_prefetch_settings.with_this_enabled_only_checked_profiles_contribute")}
               checked={policy.restrict_viewers}
               disabled={
                 submit.isPending ||
@@ -435,9 +419,9 @@ export function SmartPrefetchSettings() {
                       })}
                   </section>
                 ))}
-            <Field label="Globally excluded show IDs">
+            <Field label={i18n.t("smart_prefetch_settings.globally_excluded_show_ids")}>
               <Input
-                aria-label="Globally excluded show IDs"
+                aria-label={i18n.t("smart_prefetch_settings.globally_excluded_show_ids")}
                 value={policy.excluded_shows.join(", ")}
                 disabled={
                   submit.isPending ||
@@ -457,9 +441,7 @@ export function SmartPrefetchSettings() {
       </form>
       {(dirty || submit.error) && (
         <div className="sticky bottom-0 mt-6 flex flex-wrap items-center justify-end gap-2 border-t bg-background/95 py-3">
-          <p className="mr-auto text-sm text-muted-foreground">
-            You have unsaved changes.
-          </p>
+          <p className="mr-auto text-sm text-muted-foreground">{i18n.t("smart_prefetch_settings.you_have_unsaved_changes")}{" "}</p>
           <Button
             variant="outline"
             disabled={submit.isPending}
@@ -468,9 +450,7 @@ export function SmartPrefetchSettings() {
               base.current = view.data.settings.prefetch;
               submit.reset();
             }}
-          >
-            Discard
-          </Button>
+          >{i18n.t("smart_prefetch_settings.discard")}{" "}</Button>
           <Button
             form="smart-prefetch-settings"
             type="submit"
@@ -483,7 +463,7 @@ export function SmartPrefetchSettings() {
       {submit.error && <Failure error={submit.error} />}
       <DiscardDialog
         open={blocker.state === "blocked"}
-        description="Your unsaved Smart Prefetch changes will be lost."
+        description={i18n.t("smart_prefetch_settings.your_unsaved_smart_prefetch_changes_will_be")}
         onKeep={() => blocker.reset?.()}
         onDiscard={() => {
           setDraft(view.data.settings.prefetch);

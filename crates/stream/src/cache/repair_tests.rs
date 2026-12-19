@@ -4,6 +4,16 @@ use infinidysk_native_cache::repair::{Geometry, Patch, Proof, Store};
 use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_testkit::{LoopbackServer, post};
 use uuid::Uuid;
+fn body(data: &'static [u8]) -> Body {
+    Body {
+        data: Bytes::from_static(data),
+        offset: 0,
+        file_size: data.len() as u64,
+        part: Some(1),
+        total: Some(1),
+        announced: data.len() as u64,
+    }
+}
 fn directory() -> PathBuf {
     let path = std::env::temp_dir().join(format!("infinidysk-stream-repairs-{}", Uuid::new_v4()));
     std::fs::create_dir(&path).expect("directory");
@@ -75,16 +85,23 @@ async fn a_new_repair_never_joins_an_old_provider_flight_or_reuses_its_cached_bo
     let id = articles[0].message_id.clone();
     let (server, mut gate) = LoopbackServer::start_gated(articles).await.expect("server");
     let (client, _) = client(&server);
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     let cache = Arc::new(Cache::new(true, 1 << 20));
-    cache.insert("untouched@fixture", Bytes::from_static(b"retained"));
+    cache.insert("untouched@fixture", &body(b"retained"));
     let old = {
         let cache = cache.clone();
         let client = client.clone();
         let id = id.clone();
         tokio::spawn(async move {
             cache
-                .body(&client, &id, Workload::Health, Some(0), None, None)
+                .body(
+                    &client,
+                    &id,
+                    &Priority::Background(Workload::Health),
+                    Some(Expect::at(0)),
+                    None,
+                    None,
+                )
                 .await
         })
     };
@@ -97,27 +114,43 @@ async fn a_new_repair_never_joins_an_old_provider_flight_or_reuses_its_cached_bo
         .expect("repair publication");
     let bytes = tokio::time::timeout(
         Duration::from_secs(2),
-        cache.body(&client, &id, Workload::Stream, Some(0), None, None),
+        cache.body(
+            &client,
+            &id,
+            &Priority::Stream(Demand::read_ahead()),
+            Some(Expect::at(0)),
+            None,
+            None,
+        ),
     )
     .await
     .expect("new revision is independent of held original")
     .expect("repair");
-    assert_eq!(bytes.as_ref(), b"restored");
+    assert_eq!(bytes.0.as_ref(), b"restored");
     assert_eq!(server.body_commands(), 1);
     gate.release();
     assert_eq!(
         old.await
             .expect("old reader")
             .expect("retries current revision")
+            .0
             .as_ref(),
         b"restored"
     );
-    cache.insert_revision(&id, RepairRevision::Base, Bytes::from_static(b"original"));
+    cache.insert_revision(&id, RepairRevision::Base, &body(b"original"));
     assert_eq!(
         cache
-            .body(&client, &id, Workload::Stream, Some(0), None, None)
+            .body(
+                &client,
+                &id,
+                &Priority::Stream(Demand::read_ahead()),
+                Some(Expect::at(0)),
+                None,
+                None
+            )
             .await
             .expect("late base cannot win")
+            .0
             .as_ref(),
         b"restored"
     );
@@ -126,28 +159,43 @@ async fn a_new_repair_never_joins_an_old_provider_flight_or_reuses_its_cached_bo
             .body(
                 &client,
                 "untouched@fixture",
-                Workload::Stream,
+                &Priority::Stream(Demand::read_ahead()),
                 None,
                 None,
                 None
             )
             .await
             .expect("unrelated original key")
+            .0
             .as_ref(),
         b"retained"
     );
     assert!(
         cache
-            .body(&client, &id, Workload::Stream, Some(1), None, None)
+            .body(
+                &client,
+                &id,
+                &Priority::Stream(Demand::read_ahead()),
+                Some(Expect::at(1)),
+                None,
+                None
+            )
             .await
             .is_err(),
         "a hot repair still checks source geometry"
     );
     let poison = format!("{id}\0repair-v1\0malformed");
-    cache.insert(&poison, Bytes::from_static(b"invalid!"));
+    cache.insert(&poison, &body(b"invalid!"));
     assert!(
         cache
-            .body(&client, &poison, Workload::Stream, None, None, None)
+            .body(
+                &client,
+                &poison,
+                &Priority::Stream(Demand::read_ahead()),
+                None,
+                None,
+                None
+            )
             .await
             .is_err(),
         "raw IDs cannot collide with revision namespaces"
@@ -165,14 +213,14 @@ async fn abandoned_original_bodies_keep_their_admission_stamp_after_publication(
     let id = articles[0].message_id.clone();
     let (server, mut gate) = LoopbackServer::start_gated(articles).await.expect("server");
     let (client, downloads) = client(&server);
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     let cache = Arc::new(Cache::new(true, 1 << 20));
     let seen = Arc::new(Mutex::new(Vec::new()));
-    client.set_sink(Box::new({
+    client.set_revision_sink(Box::new({
         let cache = cache.clone();
         let seen = seen.clone();
         move |id, _, body, drained, revision| {
-            cache.insert_revision(id, revision, body.data.clone());
+            cache.insert_revision(id, revision, body);
             seen.lock().expect("sink").push((drained, revision));
         }
     }));
@@ -182,7 +230,14 @@ async fn abandoned_original_bodies_keep_their_admission_stamp_after_publication(
         let id = id.clone();
         tokio::spawn(async move {
             cache
-                .body(&client, &id, Workload::Stream, Some(0), None, None)
+                .body(
+                    &client,
+                    &id,
+                    &Priority::Stream(Demand::read_ahead()),
+                    Some(Expect::at(0)),
+                    None,
+                    None,
+                )
                 .await
         })
     };
@@ -207,9 +262,17 @@ async fn abandoned_original_bodies_keep_their_admission_stamp_after_publication(
     );
     assert_eq!(
         cache
-            .body(&client, &id, Workload::Stream, Some(0), None, None)
+            .body(
+                &client,
+                &id,
+                &Priority::Stream(Demand::read_ahead()),
+                Some(Expect::at(0)),
+                None,
+                None
+            )
             .await
             .expect("repair")
+            .0
             .as_ref(),
         b"restored"
     );
@@ -223,7 +286,7 @@ async fn versioned_disk_keys_survive_reopen_and_never_fall_back_to_old_base_byte
     let path = directory();
     let store = Store::open(&path.join("metadata")).await.expect("ledger");
     let client = Arc::new(Client::new([]));
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     let config = CacheConfig {
         memory_enabled: false,
         memory_bytes: 1 << 20,
@@ -235,7 +298,7 @@ async fn versioned_disk_keys_survive_reopen_and_never_fall_back_to_old_base_byte
     };
     let cache = Arc::new(Cache::new(false, 1 << 20));
     cache.configure(&config).await;
-    cache.insert("disk@fixture", Bytes::from_static(b"original"));
+    cache.insert("disk@fixture", &body(b"original"));
     store
         .publish(vec![patch("disk@fixture")])
         .await
@@ -245,13 +308,14 @@ async fn versioned_disk_keys_survive_reopen_and_never_fall_back_to_old_base_byte
             .body(
                 &client,
                 "disk@fixture",
-                Workload::Stream,
-                Some(0),
+                &Priority::Stream(Demand::read_ahead()),
+                Some(Expect::at(0)),
                 None,
                 None
             )
             .await
             .expect("repaired disk key")
+            .0
             .as_ref(),
         b"restored"
     );
@@ -274,13 +338,14 @@ async fn versioned_disk_keys_survive_reopen_and_never_fall_back_to_old_base_byte
             .body(
                 &client,
                 "disk@fixture",
-                Workload::Stream,
-                Some(0),
+                &Priority::Stream(Demand::read_ahead()),
+                Some(Expect::at(0)),
                 None,
                 None
             )
             .await
             .expect("repair after reopen")
+            .0
             .as_ref(),
         b"restored"
     );
@@ -298,8 +363,8 @@ async fn versioned_disk_keys_survive_reopen_and_never_fall_back_to_old_base_byte
             .body(
                 &client,
                 "disk@fixture",
-                Workload::Stream,
-                Some(0),
+                &Priority::Stream(Demand::read_ahead()),
+                Some(Expect::at(0)),
                 None,
                 None
             )
@@ -388,9 +453,9 @@ async fn evicted_repair_falls_back_only_to_full_hash_matching_bodies_without_pro
         provider(&bad, &downloads, "bad", 0),
         provider(&good, &downloads, "good", 1),
     ]));
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     let seen = Arc::new(Mutex::new(Vec::new()));
-    client.set_sink(Box::new({
+    client.set_revision_sink(Box::new({
         let seen = seen.clone();
         move |_, _, body, _, stamp| {
             seen.lock().expect("sink").push((body.data.clone(), stamp));
@@ -403,7 +468,13 @@ async fn evicted_repair_falls_back_only_to_full_hash_matching_bodies_without_pro
     };
     assert_eq!(
         client
-            .body_with(&id, Workload::Stream, None, Some(&progress), Some(0))
+            .body_with(
+                &id,
+                Workload::Stream,
+                None,
+                Some(&progress),
+                Some(Expect::at(0))
+            )
             .await
             .expect("matching fallback")
             .data
@@ -446,9 +517,9 @@ async fn abandoned_repaired_fallbacks_validate_before_the_cache_sink() {
         let revision = store.revision(&id);
         let (server, mut gate) = LoopbackServer::start_gated(articles).await.expect("server");
         let (client, downloads) = client(&server);
-        assert!(client.set_repairs(store.clone()));
+        assert!(client.set_fork_repairs(store.clone()));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        client.set_sink(Box::new({
+        client.set_revision_sink(Box::new({
             let seen = seen.clone();
             move |_, _, body, drained, stamp| {
                 seen.lock()
@@ -501,7 +572,7 @@ async fn explicit_patch_eviction_distinguishes_confirmed_provider_absence_from_n
     store.evict_payload(id).await.expect("evict");
     let server = LoopbackServer::start([]).await.expect("server");
     let (client, _) = client(&server);
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     assert!(matches!(
         client.body(id, Workload::Health, None).await,
         Err(Error::NotFound)
@@ -524,7 +595,7 @@ async fn an_unavailable_repair_directory_does_not_authorize_provider_fallback() 
     store.publish(vec![patch(&id)]).await.expect("repair");
     let server = LoopbackServer::start(articles).await.expect("server");
     let (client, _) = client(&server);
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     std::fs::rename(path.join("metadata"), path.join("unavailable"))
         .expect("directory unavailable");
     assert!(matches!(

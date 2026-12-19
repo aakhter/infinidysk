@@ -628,11 +628,11 @@ pub struct Classification {
     pub matches: Vec<Matching>,
     pub total_matches: u32,
 }
-#[utoipa::path(get,operation_id="library_plex_status",path="/api/v1/library/plex",responses((status=200,body=Status)))]
+#[utoipa::path(get,operation_id="library_plex_status", tag = "library", summary = "Read Plex library matching status",path="/api/v1/library/plex",responses((status=200,body=Status)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Json<Status> {
     Json(admin.library_metadata.status().await)
 }
-#[utoipa::path(post,operation_id="library_plex_sync",path="/api/v1/library/plex",responses((status=200,body=Status)))]
+#[utoipa::path(post,operation_id="library_plex_sync", tag = "library", summary = "Refresh Plex library matching",path="/api/v1/library/plex",responses((status=200,body=Status)))]
 pub async fn sync(State(admin): State<Arc<Admin>>) -> Result<Json<Status>, Fail> {
     admin.library_metadata.tick(true).await.map_err(|_| {
         Fail::Unavailable(

@@ -1,0 +1,633 @@
+//! The item tree: looking an item up, listing a folder, inserting and deleting, and
+//! the blobs items link to.
+//!
+//! [`Item`] and the SQL that reads its columns stay in the crate root, because the
+//! other domains decode items too.
+
+use std::sync::atomic::Ordering;
+
+use infinidysk_core::{BlobId, ItemId, ItemKind, JobId, name::fold};
+use uuid::Uuid;
+
+use crate::health::{HealthCheck, INSERT_HEALTH_CHECK, bind_health_check};
+use crate::{
+    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Guarded, HealthState, Item, ItemRow,
+    JobStatus, LOCK_SUBTREE, ListingChange, Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree,
+    insert_rows, item_columns, now_ms, on, release_nzb, select_items,
+};
+
+/// `1` when a file is anywhere below item `$1`.
+const HOLDS_FILES: &str = "WITH RECURSIVE sub (id) AS ( \
+        SELECT id FROM items WHERE parent_id = $1 \
+        UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+    SELECT 1 FROM items WHERE id IN (SELECT id FROM sub) AND kind <> 1 LIMIT 1";
+
+impl Db {
+    pub async fn item(&self, id: ItemId) -> Result<Option<Item>, Error> {
+        let sql = select_items!("WHERE id = $1");
+        let row: Option<ItemRow> =
+            on!(self, pool => sqlx::query_as(sql).bind(id.0).fetch_optional(pool).await?);
+        row.map(Item::try_from).transpose()
+    }
+
+    pub async fn item_by_path(&self, path: &str) -> Result<Option<Item>, Error> {
+        let sql = select_items!("WHERE path = $1");
+        let row: Option<ItemRow> =
+            on!(self, pool => sqlx::query_as(sql).bind(path).fetch_optional(pool).await?);
+        row.map(Item::try_from).transpose()
+    }
+
+    /// Children of `parent`, ordered by name.
+    pub async fn children(&self, parent: ItemId) -> Result<Vec<Item>, Error> {
+        let sql = select_items!("WHERE parent_id = $1 ORDER BY name");
+        let rows: Vec<ItemRow> =
+            on!(self, pool => sqlx::query_as(sql).bind(parent.0).fetch_all(pool).await?);
+        rows.into_iter().map(Item::try_from).collect()
+    }
+
+    /// Whether `parent` has a child named `name`, compared case-insensitively with
+    /// [`fold`] as Windows clients do.
+    pub async fn has_child_named(&self, parent: ItemId, name: &str) -> Result<bool, Error> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM items WHERE parent_id = $1 AND name_folded = $2)";
+        Ok(on!(self, pool => sqlx::query_scalar(sql)
+            .bind(parent.0)
+            .bind(fold(name))
+            .fetch_one(pool)
+            .await?))
+    }
+
+    /// Files (not directories) with ids in `start..end`, ordered by id.
+    pub async fn files_in_id_range(
+        &self,
+        start: ItemId,
+        end: Option<ItemId>,
+    ) -> Result<Vec<Item>, Error> {
+        let sql =
+            select_items!("WHERE id >= $1 AND ($2 IS NULL OR id < $2) AND kind <> $3 ORDER BY id");
+        let rows: Vec<ItemRow> = on!(self, pool => sqlx::query_as(sql)
+            .bind(start.0)
+            .bind(end.map(|e| e.0))
+            .bind(ItemKind::Directory as i16)
+            .fetch_all(pool)
+            .await?);
+        rows.into_iter().map(Item::try_from).collect()
+    }
+
+    /// Children of `parent` that are the directory of a completed download, by name.
+    pub async fn completed_dirs(&self, parent: ItemId) -> Result<Vec<Item>, Error> {
+        let sql = select_items!(
+            "WHERE parent_id = $1 AND id IN (SELECT download_dir FROM history WHERE status = $2) AND id NOT IN (SELECT item_id FROM completed_link_removals) ORDER BY name"
+        );
+        let rows: Vec<ItemRow> = on!(self, pool => sqlx::query_as(sql)
+            .bind(parent.0)
+            .bind(JobStatus::Completed as i16)
+            .fetch_all(pool)
+            .await?);
+        rows.into_iter().map(Item::try_from).collect()
+    }
+
+    /// Whether `id` is the directory of a completed download.
+    pub async fn is_completed_dir(&self, id: ItemId) -> Result<bool, Error> {
+        let found: Option<i32> = on!(self, pool => sqlx::query_scalar(
+            "SELECT 1 FROM history WHERE download_dir = $1 AND status = $2 LIMIT 1",
+        )
+        .bind(id.0)
+        .bind(JobStatus::Completed as i16)
+        .fetch_optional(pool)
+        .await?);
+        Ok(found.is_some())
+    }
+
+    /// Inserts `blobs` then `items` (parents before children) in one transaction.
+    pub async fn insert(&self, items: &[Item], blobs: &[(BlobId, &[u8])]) -> Result<(), Error> {
+        on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            insert_rows!(tx, items, blobs);
+            tx.commit().await?;
+        });
+        self.items_changed(items);
+        Ok(())
+    }
+
+    pub async fn item_ids(&self) -> Result<Vec<ItemId>, Error> {
+        let ids: Vec<Uuid> =
+            on!(self, pool => sqlx::query_scalar("SELECT id FROM items").fetch_all(pool).await?);
+        Ok(ids.into_iter().map(ItemId).collect())
+    }
+
+    pub async fn blob_ids(&self) -> Result<Vec<BlobId>, Error> {
+        let ids: Vec<Uuid> =
+            on!(self, pool => sqlx::query_scalar("SELECT id FROM blobs").fetch_all(pool).await?);
+        Ok(ids.into_iter().map(BlobId).collect())
+    }
+
+    /// Deletes `id`, its subtree, the job folders this leaves empty, and the blobs nothing
+    /// references anymore.
+    pub async fn delete_item(&self, id: ItemId) -> Result<(), Error> {
+        let removed = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let removed = delete_subtree!(self, tx, id.0);
+            tx.commit().await?;
+            removed
+        });
+        if removed > 0 {
+            self.legacy_paths_changed();
+            self.listing_changed(|| ListingChange::Tree);
+        }
+        // A job whose download directory is gone reports as failed.
+        self.notify(Change::History);
+        Ok(())
+    }
+
+    /// Deletes file `id` like [`Db::delete_item`] while it is in health state `state`,
+    /// checked in the same transaction, so a file that left the state stays. A folder is
+    /// never deleted here: it reads as [`Guarded::NotFound`].
+    pub async fn delete_item_in_state(
+        &self,
+        id: ItemId,
+        state: HealthState,
+    ) -> Result<Guarded, Error> {
+        self.delete_in_state(id, state, None, || None).await
+    }
+
+    /// Automatic deletion after an unowned verdict. A new repair request,
+    /// patch reset or reader during the owner lookup keeps the file.
+    pub async fn delete_after_check(
+        &self,
+        check: &HealthCheck,
+        request: i64,
+        defer: impl Fn() -> Option<i64>,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .delete_in_state(
+                check.item_id,
+                HealthState::Repairing,
+                Some((request, check)),
+                defer,
+            )
+            .await?
+            == Guarded::Applied)
+    }
+
+    async fn delete_in_state(
+        &self,
+        id: ItemId,
+        state: HealthState,
+        request: Option<(i64, &HealthCheck)>,
+        defer: impl Fn() -> Option<i64>,
+    ) -> Result<Guarded, Error> {
+        // The files `files_in_state!` lists; a folder has no metadata blob.
+        const LOCK: &str = "SELECT health_state, repair_request FROM items \
+                            WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL FOR UPDATE";
+        const STATE: &str = "SELECT health_state, repair_request FROM items \
+                             WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL";
+        let read = if matches!(self.pool, Pool::Postgres(_)) {
+            LOCK
+        } else {
+            STATE
+        };
+        let done = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let stored: Option<(i16, i64)> = sqlx::query_as(read)
+                .bind(id.0)
+                .bind(ItemKind::Directory as i16)
+                .fetch_optional(&mut *tx)
+                .await?;
+            match stored {
+                None => {
+                    tx.rollback().await?;
+                    Guarded::NotFound
+                }
+                Some((stored, revision)) if stored != state as i16 || request.is_some_and(|(r,_)| r != revision) => {
+                    tx.rollback().await?;
+                    Guarded::LeftState
+                }
+                Some((_, revision)) => {
+                    let mut hold = defer();
+                    if hold.is_none() {
+                        if let Some((_, check)) = request {
+                            bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
+                                .execute(&mut *tx).await?;
+                        }
+                        delete_subtree!(self, tx, id.0);
+                        hold = defer();
+                    }
+                    if let Some(until) = hold {
+                        tx.rollback().await?;
+                        self.postpone_health(id, until, revision).await?;
+                        return Ok(Guarded::LeftState);
+                    }
+                    tx.commit().await?;
+                    Guarded::Applied
+                }
+            }
+        });
+        if done == Guarded::Applied {
+            self.legacy_paths_changed();
+            self.listing_changed(|| ListingChange::Tree);
+            // A job whose download directory is gone reports as failed, and the file left
+            // the list of its health state.
+            self.notify(Change::History);
+            self.notify(Change::Health);
+        }
+        Ok(done)
+    }
+
+    /// Deletes folder `id` like [`Db::delete_item`] if no file is below it, checked in the
+    /// same transaction. Returns whether it went.
+    pub async fn delete_without_files(&self, id: ItemId) -> Result<bool, Error> {
+        let deleted = on!(self, pool => {
+            let holds: Option<i32> = sqlx::query_scalar(HOLDS_FILES)
+                .bind(id.0)
+                .fetch_optional(pool)
+                .await?;
+            if holds.is_some() {
+                return Ok(false);
+            }
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let holds: Option<i32> = sqlx::query_scalar(HOLDS_FILES)
+                .bind(id.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let removed = if holds.is_none() {
+                let removed = delete_subtree!(self, tx, id.0);
+                tx.commit().await?;
+                removed
+            } else {
+                tx.rollback().await?;
+                0
+            };
+            if removed > 0 {
+                self.legacy_paths_changed();
+                self.listing_changed(|| ListingChange::Tree);
+            }
+            holds.is_none()
+        });
+        if deleted {
+            self.notify(Change::History);
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes `id` like [`Db::delete_item`] if its subtree still holds exactly `files`
+    /// files, checked in the same transaction. Returns whether it went.
+    pub async fn delete_item_holding(&self, id: ItemId, files: u64) -> Result<bool, Error> {
+        // Locking every folder in the subtree holds new files out; SQLite has one writer.
+        // READ COMMITTED lets the count below see files committed while the lock waited.
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        const COUNT: &str = "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT CAST(COUNT(*) AS BIGINT) FROM items \
+            WHERE id IN (SELECT id FROM sub) AND kind <> $2";
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let deleted = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
+            }
+            let held: i64 = sqlx::query_scalar(COUNT)
+                .bind(id.0)
+                .bind(ItemKind::Directory as i16)
+                .fetch_one(&mut *tx)
+                .await?;
+            let matches = held.cast_unsigned() == files;
+            if matches {
+                delete_subtree!(self, tx, id.0);
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            matches
+        });
+        if deleted {
+            self.legacy_paths_changed();
+            self.listing_changed(|| ListingChange::Tree);
+            self.notify(Change::History);
+        }
+        Ok(deleted)
+    }
+
+    pub async fn blob(&self, id: BlobId) -> Result<Option<Vec<u8>>, Error> {
+        Ok(
+            on!(self, pool => sqlx::query_scalar("SELECT data FROM blobs WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?),
+        )
+    }
+
+    /// A blob's bytes with the generation every write of them advances.
+    pub async fn blob_with_generation(&self, id: BlobId) -> Result<Option<(i64, Vec<u8>)>, Error> {
+        Ok(
+            on!(self, pool => sqlx::query_as("SELECT generation, data FROM blobs WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(pool)
+            .await?),
+        )
+    }
+
+    /// The metadata blob `item` links to now, with its generation.
+    pub async fn item_meta_generation(&self, item: ItemId) -> Result<Option<(BlobId, i64)>, Error> {
+        let row: Option<(Uuid, i64)> = on!(self, pool => sqlx::query_as(
+            "SELECT b.id, b.generation FROM items i JOIN blobs b ON b.id = i.meta_blob WHERE i.id = $1")
+            .bind(item.0)
+            .fetch_optional(pool)
+            .await?);
+        Ok(row.map(|(id, generation)| (BlobId(id), generation)))
+    }
+
+    /// Replaces a blob's bytes, e.g. after health checks record missing segments.
+    pub async fn update_blob(&self, id: BlobId, data: &[u8]) -> Result<(), Error> {
+        on!(self, pool => {
+            sqlx::query("UPDATE blobs SET data = $2, generation = generation + 1 WHERE id = $1")
+                .bind(id.0)
+                .bind(data)
+                .execute(pool)
+                .await?;
+        });
+        self.blob_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Replaces a blob's bytes only while it is still at `generation`, so a write
+    /// computed from older bytes never replaces a newer one. `false` when it changed.
+    pub async fn update_blob_if(
+        &self,
+        id: BlobId,
+        generation: i64,
+        data: &[u8],
+    ) -> Result<bool, Error> {
+        let updated = on!(self, pool => sqlx::query(
+            "UPDATE blobs SET data = $2, generation = generation + 1 WHERE id = $1 AND generation = $3")
+            .bind(id.0)
+            .bind(data)
+            .bind(generation)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        if updated == 0 {
+            return Ok(false);
+        }
+        self.blob_epoch.fetch_add(1, Ordering::Release);
+        Ok(true)
+    }
+
+    /// The job, as `(id, name)`, that created the download directory at `dir_path`; it
+    /// outlives the job's history row.
+    pub async fn job_at(&self, dir_path: &str) -> Result<Option<(JobId, String)>, Error> {
+        let sql = "SELECT job_id, job_name FROM items \
+                   WHERE path = $1 AND job_id IS NOT NULL AND job_name IS NOT NULL";
+        let row: Option<(Uuid, String)> =
+            on!(self, pool => sqlx::query_as(sql).bind(dir_path).fetch_optional(pool).await?);
+        Ok(row.map(|(id, name)| (JobId(id), name)))
+    }
+
+    /// The path of the download directory job `job` created, while it exists.
+    pub async fn job_dir(&self, job: JobId) -> Result<Option<String>, Error> {
+        let sql = "SELECT path FROM items WHERE job_id = $1";
+        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(job.0).fetch_optional(pool).await?))
+    }
+}
+
+impl Db {
+    pub async fn item_labels(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, String)>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = &ids[..ids.len().min(2000)];
+        let placeholders = (1..=ids.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id,name FROM items WHERE id IN ({placeholders})");
+        Ok(on!(self,pool=>{
+            // Only generated numeric placeholders enter SQL; all IDs are bound.
+            let mut query=sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in ids {query=query.bind(*id);}
+            query.fetch_all(pool).await?
+        }))
+    }
+
+    /// Bounded metadata-only lookup for catalogue joins; no blob payloads are loaded.
+    pub async fn items_by_ids(&self, ids: &[Uuid]) -> Result<Vec<Item>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.len() > 1000 {
+            return Err(Error::Corrupt("catalogue item batch exceeds 1000"));
+        }
+        let placeholders = (1..=ids.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("{} WHERE id IN ({placeholders})", select_items!(""));
+        let rows: Vec<ItemRow> = on!(self,pool=>{
+            // Only generated numeric placeholders enter SQL; identifiers remain bound.
+            let mut query=sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()));
+            for id in ids { query=query.bind(*id); }
+            query.fetch_all(pool).await?
+        });
+        rows.into_iter().map(Item::try_from).collect()
+    }
+
+    /// Children still visible as completed-download pointers; source items stay intact.
+    pub async fn completed_link_children(&self, parent: ItemId) -> Result<Vec<Item>, Error> {
+        let sql = select_items!(
+            "WHERE parent_id=$1 AND id NOT IN (SELECT item_id FROM completed_link_removals) ORDER BY name"
+        );
+        let rows: Vec<ItemRow> =
+            on!(self,pool=>sqlx::query_as(sql).bind(parent.0).fetch_all(pool).await?);
+        rows.into_iter().map(Item::try_from).collect()
+    }
+
+    pub async fn completed_link_removed(&self, item: ItemId) -> Result<bool, Error> {
+        let found: Option<i32> = on!(self,pool=>sqlx::query_scalar("SELECT 1 FROM completed_link_removals WHERE item_id=$1").bind(item.0).fetch_optional(pool).await?);
+        Ok(found.is_some())
+    }
+
+    /// Names of the children of `parent`, in no particular order.
+    pub async fn child_names(&self, parent: ItemId) -> Result<Vec<String>, Error> {
+        let sql = "SELECT name FROM items WHERE parent_id = $1";
+        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(parent.0).fetch_all(pool).await?))
+    }
+
+    /// One bounded recursive statement proves membership in a recorded import,
+    /// independently of names, sizes and current filesystem paths.
+    pub async fn item_descends_from(&self, item: ItemId, root: ItemId) -> Result<bool, Error> {
+        let sql = "WITH RECURSIVE chain(id,parent_id,depth) AS (SELECT id,parent_id,0 FROM items WHERE id=$1 UNION ALL SELECT i.id,i.parent_id,c.depth+1 FROM items i JOIN chain c ON i.id=c.parent_id WHERE c.depth<64) SELECT EXISTS(SELECT 1 FROM chain WHERE id=$2)";
+        Ok(on!(self,pool=>sqlx::query_scalar(sql).bind(item.0).bind(root.0).fetch_one(pool).await?))
+    }
+
+    /// Read a compressed blob only when it fits the caller's metadata allowance.
+    /// Oversized/missing blobs return None without materializing their payload.
+    pub async fn blob_limited(&self, id: BlobId, maximum: u64) -> Result<Option<Vec<u8>>, Error> {
+        let maximum =
+            i64::try_from(maximum).map_err(|_| Error::Corrupt("invalid blob read allowance"))?;
+        Ok(
+            on!(self,pool=>sqlx::query_scalar("SELECT data FROM blobs WHERE id=$1 AND LENGTH(data)<=$2").bind(id.0).bind(maximum).fetch_optional(pool).await?),
+        )
+    }
+
+    pub async fn metadata_is_current(
+        &self,
+        item: ItemId,
+        id: BlobId,
+        data: &[u8],
+    ) -> Result<bool, Error> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM items i JOIN blobs b ON b.id=i.meta_blob WHERE i.id=$1 AND i.meta_blob=$2 AND b.data=$3)";
+        Ok(
+            on!(self,pool=>sqlx::query_scalar(sql).bind(item.0).bind(id.0).bind(data).fetch_one(pool).await?),
+        )
+    }
+
+    /// Idempotently remove one download's pointer subtree, never its source content.
+    pub async fn remove_completed_links(&self, item: ItemId) -> Result<(), Error> {
+        on!(self,pool=>sqlx::query("WITH RECURSIVE sub(id) AS (SELECT id FROM items WHERE id=$1 UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id=sub.id) INSERT INTO completed_link_removals(item_id,removed_at) SELECT id,$2 FROM sub WHERE 1=1 ON CONFLICT(item_id) DO NOTHING")
+            .bind(item.0).bind(now_ms()).execute(pool).await?.rows_affected());
+        self.listing_changed(|| ListingChange::Completed);
+        Ok(())
+    }
+
+    /// An in-flight check cannot overwrite a newer playback report or a replacement.
+    pub async fn update_metadata_if_current(
+        &self,
+        item: ItemId,
+        id: BlobId,
+        previous: &[u8],
+        data: &[u8],
+    ) -> Result<bool, Error> {
+        let sql = "UPDATE blobs SET data=$4, generation=generation+1 WHERE id=$2 AND data=$3 AND EXISTS(SELECT 1 FROM items WHERE id=$1 AND meta_blob=$2)";
+        let changed = on!(self,pool=>sqlx::query(sql).bind(item.0).bind(id.0).bind(previous).bind(data).execute(pool).await?.rows_affected())
+            == 1;
+        if changed {
+            self.blob_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(changed)
+    }
+
+    /// Retire only the exact imported file checked by the caller, never a subtree or
+    /// a new generation at its old ID. Caller holds VFS reader/publication admission.
+    /// Evidence and the retirement receipt commit with deletion, and outlive it.
+    pub async fn retire_legacy_source(
+        &self,
+        evidence: &str,
+        item: &Item,
+        raw: &[u8],
+        provenance: &str,
+        proof: &str,
+    ) -> Result<bool, Error> {
+        let Some(meta) = item.meta_blob else {
+            return Ok(false);
+        };
+        if item.kind == ItemKind::Directory || !item.path.starts_with("/content/") {
+            return Ok(false);
+        }
+        let deleted = on!(self,pool=>{
+            let mut tx=pool.begin_with(self.begin_write()).await?;
+            // Take the writer/row lock before reading predicates on both backends.
+            sqlx::query("UPDATE items SET id=id WHERE id=$1").bind(item.id.0).execute(&mut *tx).await?;
+            sqlx::query("UPDATE blobs SET id=id WHERE id=$1").bind(meta.0).execute(&mut *tx).await?;
+            sqlx::query("UPDATE import_sources SET item_id=item_id WHERE item_id=$1").bind(item.id.0).execute(&mut *tx).await?;
+            let sql="SELECT EXISTS(SELECT 1 FROM items i JOIN blobs b ON b.id=i.meta_blob JOIN import_sources s ON s.item_id=i.id JOIN legacy_repair_holds h ON h.item_id=i.id WHERE h.evidence_id=$1 AND h.kind='arr-request' AND h.resolved_at IS NOT NULL AND h.retired_at IS NULL AND i.id=$2 AND i.meta_blob=$3 AND b.data=$4 AND s.provenance=$5 AND i.size=$6 AND i.path=$7 AND i.created_at=$8 AND i.kind=$9 AND i.health_state=$10 AND NOT EXISTS(SELECT 1 FROM items child WHERE child.parent_id=i.id) AND NOT EXISTS(SELECT 1 FROM legacy_repair_holds unresolved WHERE unresolved.resolved_at IS NULL AND (unresolved.item_id=i.id OR unresolved.item_id IS NULL)) AND NOT EXISTS(SELECT 1 FROM regrab_intents r WHERE r.item_id=i.id AND r.terminal=0))";
+            let matches:bool=sqlx::query_scalar(sql).bind(evidence).bind(item.id.0).bind(meta.0).bind(raw).bind(provenance).bind(item.size.map(u64::cast_signed)).bind(&item.path).bind(item.created_at).bind(item.kind as i16).bind(item.health_state as i16).fetch_one(&mut *tx).await?;
+            if matches {
+                sqlx::query("UPDATE legacy_repair_holds SET retired_at=$2,retirement_proof=$3 WHERE evidence_id=$1").bind(evidence).bind(now_ms()).bind(proof).execute(&mut *tx).await?;
+                delete_subtree!(self,tx,item.id.0);
+                tx.commit().await?;
+            }
+            matches
+        });
+        if deleted {
+            self.notify(Change::History);
+            self.listing_changed(|| ListingChange::Tree);
+        }
+        Ok(deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::str::FromStr as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{ConnectOptions as _, Connection as _};
+    use tokio::sync::Barrier;
+
+    use super::*;
+    use crate::AFTER_SUBTREE_READ;
+
+    struct TempSqlite(PathBuf);
+
+    impl Drop for TempSqlite {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_item_holds_sqlite_write_lock_before_reading_subtree() {
+        const WAIT: Duration = Duration::from_secs(5);
+
+        let temp = TempSqlite(
+            std::env::temp_dir().join(format!("infinidysk-db-delete-{}.sqlite", ItemId::new())),
+        );
+        let url = format!("sqlite:{}", temp.0.display());
+        let db = Db::connect(&url).await.expect("connect");
+
+        let content = db
+            .item(ItemId::CONTENT)
+            .await
+            .expect("root")
+            .expect("seeded");
+        let file = Item::child(&content, "a.mkv", ItemKind::NzbFile).expect("file");
+        db.insert(std::slice::from_ref(&file), &[])
+            .await
+            .expect("insert");
+
+        let mut other = SqliteConnectOptions::from_str(&url)
+            .expect("sqlite url")
+            .busy_timeout(Duration::ZERO)
+            .connect()
+            .await
+            .expect("other connection");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let delete = AFTER_SUBTREE_READ.scope(Arc::clone(&barrier), db.delete_item(file.id));
+        let writer = async {
+            barrier.wait().await;
+            let result = sqlx::query("INSERT INTO blobs (id, data) VALUES ($1, $2)")
+                .bind(Uuid::now_v7())
+                .bind(b"concurrent".as_slice())
+                .execute(&mut other)
+                .await;
+            barrier.wait().await;
+            result
+        };
+        let (deleted, competing) =
+            tokio::time::timeout(WAIT, async { tokio::join!(delete, writer) })
+                .await
+                .expect("timed out coordinating delete_item and the competing writer");
+
+        other.close().await.expect("close other");
+
+        deleted.expect("delete_item survives a concurrent writer");
+        let err = competing.expect_err(
+            "delete_item must already hold the SQLite write lock before reading the subtree",
+        );
+        let code = err
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code);
+        assert_eq!(code.as_deref(), Some("5"), "{err}");
+
+        assert!(db.item(file.id).await.expect("query file").is_none());
+
+        db.close().await;
+    }
+}

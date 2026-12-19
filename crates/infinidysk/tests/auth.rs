@@ -261,3 +261,171 @@ async fn auth_mode_exempts_clients() {
         Some(true)
     );
 }
+
+#[tokio::test]
+async fn login_throttles_each_client_on_its_own() {
+    let path = std::env::temp_dir().join(format!("infinidysk-auth-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let config = Arc::new(RwLock::new(
+        ConfigStore::load(db.clone(), std::iter::empty())
+            .await
+            .unwrap(),
+    ));
+    let app = router(Arc::new(Auth::load(db, config).await.unwrap()));
+    let setup = r#"{"username":"admin","password":"password1"}"#;
+    assert_eq!(
+        send(&app, "POST", "/api/v1/auth/setup", None, setup)
+            .await
+            .code,
+        StatusCode::NO_CONTENT
+    );
+    let login = |peer: &'static str, password: &'static str| {
+        let app = app.clone();
+        async move {
+            let body = format!(r#"{{"username":"admin","password":"{password}"}}"#);
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                // Both untrusted peers claim the same forwarded address.
+                .header("x-forwarded-for", "192.0.2.1")
+                .extension(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 1)))
+                .body(Body::from(body))
+                .unwrap();
+            app.oneshot(req).await.unwrap()
+        }
+    };
+
+    // Five free failures, then the sixth blocks the client.
+    for _ in 0..6 {
+        let r = login("203.0.113.9", "wrong-pass").await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    // Blocked: even the right password is refused, before it is checked.
+    let r = login("203.0.113.9", "password1").await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "1");
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], "too many failed sign-ins; try again in 1 s");
+    // Another client is not affected.
+    assert_eq!(
+        login("198.51.100.7", "password1").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    // Once the block passes, the right password signs in and clears the record.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(
+        login("203.0.113.9", "password1").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    for _ in 0..5 {
+        let r = login("203.0.113.9", "wrong-pass").await;
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn require_inserts_viewer_for_all_auth_paths() {
+    use axum::{Extension, routing::get};
+    use infinidysk::auth::Viewer;
+
+    let path = std::env::temp_dir().join(format!("infinidysk-viewer-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let env = [
+        ("INFINIDYSK__AUTH__MODE".to_owned(), "local".to_owned()),
+        (
+            "INFINIDYSK__AUTH__API_KEY".to_owned(),
+            "secret-key".to_owned(),
+        ),
+    ];
+    let config = Arc::new(RwLock::new(
+        ConfigStore::load(db.clone(), env).await.unwrap(),
+    ));
+    config
+        .write()
+        .await
+        .generate_missing_secrets()
+        .await
+        .unwrap();
+    let auth = Arc::new(Auth::load(db, config).await.unwrap());
+    let app = Router::new()
+        .route(
+            "/whoami",
+            get(|Extension(viewer): Extension<Viewer>| async move {
+                match viewer {
+                    Viewer::Default => "default".to_owned(),
+                    Viewer::Sso(u) => format!("sso:{u}"),
+                }
+            }),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&auth),
+            infinidysk::auth::require,
+        ))
+        .merge(router(auth));
+
+    let setup = r#"{"username":"admin","password":"password1"}"#;
+    let r = send(&app, "POST", "/api/v1/auth/setup", None, setup).await;
+    let cookie = r.cookie.expect("setup sets session cookie");
+
+    // Password cookie from remote peer -> Viewer::Default.
+    let req = Request::builder()
+        .uri("/whoami")
+        .header(header::COOKIE, &cookie)
+        .extension(ConnectInfo(SocketAddr::new(
+            "203.0.113.9".parse().unwrap(),
+            1,
+        )))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"default");
+
+    // API key from remote peer -> Viewer::Default.
+    let req = Request::builder()
+        .uri("/whoami")
+        .header("x-api-key", "secret-key")
+        .extension(ConnectInfo(SocketAddr::new(
+            "203.0.113.9".parse().unwrap(),
+            1,
+        )))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"default");
+
+    // Exempt local peer without cookie -> Viewer::Default.
+    let req = Request::builder()
+        .uri("/whoami")
+        .extension(ConnectInfo(SocketAddr::new(
+            "127.0.0.1".parse().unwrap(),
+            1,
+        )))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"default");
+
+    // Remote peer without credentials -> 401.
+    let req = Request::builder()
+        .uri("/whoami")
+        .extension(ConnectInfo(SocketAddr::new(
+            "203.0.113.9".parse().unwrap(),
+            1,
+        )))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}

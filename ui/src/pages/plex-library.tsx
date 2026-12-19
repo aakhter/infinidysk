@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Link, Navigate, useLocation, useSearchParams } from "react-router";
 import { Failure, Loading, PageHeader } from "../ui";
@@ -38,14 +39,14 @@ export function LibraryPage() {
   return (
     <>
       <PageHeader
-        title="Library"
-        description="Browse Plex and local files from one place"
+        title={i18n.t("plex_library.library")}
+        description={i18n.t("plex_library.browse_plex_and_local_files_from_one")}
       >
         <Button variant="outline" asChild>
-          <Link to="/smart-prefetch">Smart Prefetch</Link>
+          <Link to="/smart-prefetch">{i18n.t("plex_library.smart_prefetch")}</Link>
         </Button>
       </PageHeader>
-      <nav aria-label="Library views" className="mb-4 flex flex-wrap gap-2">
+      <nav aria-label={i18n.t("plex_library.library_views")} className="mb-4 flex flex-wrap gap-2">
         {(
           [
             ["plex", "Browse media"],

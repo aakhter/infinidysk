@@ -282,6 +282,7 @@ fn big(head: &[Article]) -> FileMeta {
         out
     };
     let proof = Par2Proof {
+        set_id: None,
         file_length: len,
         slice_size,
         slice_md5: (0..slices).map(|_| md5()).collect(),
@@ -338,7 +339,7 @@ async fn seed(port: u16, metas: &[(&str, FileMeta)]) -> Result<(Arc<Vfs>, Router
     for (name, meta) in metas {
         let kind = match meta {
             FileMeta::Nzb(_) => ItemKind::NzbFile,
-            FileMeta::Multipart(_) => ItemKind::Multipart,
+            FileMeta::Multipart(_) | FileMeta::Sliced(_) => ItemKind::Multipart,
         };
         let mut item = Item::child(&job, name, kind)?;
         let id = BlobId::new();
@@ -387,6 +388,7 @@ async fn seed(port: u16, metas: &[(&str, FileMeta)]) -> Result<(Arc<Vfs>, Router
             strm_key: None,
             previous_strm: Vec::new(),
             legacy_strm: None,
+            altmount_strm: None,
             trusted_proxies: Vec::new(),
         }),
     };

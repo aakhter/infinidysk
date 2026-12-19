@@ -382,7 +382,7 @@ async fn the_actual_ledger_serves_body_and_stat_without_providers_and_checks_geo
     let path = directory();
     let store = Store::open(&path).await.expect("store");
     let client = Client::new([]);
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     store
         .publish(vec![patch("a@fixture", b"restored")])
         .await
@@ -408,7 +408,13 @@ async fn the_actual_ledger_serves_body_and_stat_without_providers_and_checks_geo
         .expect("STAT against verified repair");
     assert!(
         client
-            .body_with("a@fixture", Workload::Stream, None, None, Some(9))
+            .body_with(
+                "a@fixture",
+                Workload::Stream,
+                None,
+                None,
+                Some(infinidysk_nntp::Expect::at(9))
+            )
             .await
             .is_err()
     );

@@ -1,6 +1,6 @@
 //! Bootstrap and publication against actual main/native/decoded metadata stores.
 use axum::body::Bytes;
-use infinidysk::repair::open;
+use infinidysk::repair::fork::open;
 use infinidysk_db::Db;
 use infinidysk_native_cache::{
     Cache as NativeCache, Settings,

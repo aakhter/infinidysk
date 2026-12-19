@@ -487,13 +487,19 @@ where
                     // Existing journals lack a baseline. Observe conservatively: ongoing own
                     // searches still hold deletion, but old history cannot prove a new grab.
                     let since = progress.search_since.unwrap_or(i64::MAX);
-                    if super::own_search(&s, Some(job), &progress.owner, since, wait).await? {
+                    if super::own_search(&s, Some(job), &progress.owner, since, wait)
+                        .await?
+                        .is_some()
+                    {
                         let mut next = progress.clone();
                         next.stage = RegrabStage::Submitted;
                         save(progress, next, &checkpoint).await?;
                         return Ok(());
                     }
-                } else if super::own_search(&s, None, &progress.owner, i64::MAX, wait).await? {
+                } else if super::own_search(&s, None, &progress.owner, i64::MAX, wait)
+                    .await?
+                    .is_some()
+                {
                     let mut next = progress.clone();
                     next.stage = RegrabStage::Submitted;
                     save(progress, next, &checkpoint).await?;

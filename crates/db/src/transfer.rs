@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 pub use sqlx::postgres::PgConnection;
 
-use crate::{Db, Error, Pool, migrated};
+use crate::{ConnectFailure, Db, Error, Pool, migrated};
 
 /// A table's primary key. A table without one is replaced whole when it changes.
 #[derive(Clone, Copy, Debug)]
@@ -53,8 +53,18 @@ impl Key {
 /// Every table, parents before children (foreign keys).
 pub(crate) const TABLES: &[(&str, Key)] = &[
     ("blobs", Key::One("id")),
+    ("repair_patches", Key::One("id")),
+    ("repair_patch_copies", Key::One("patch_id")),
+    ("repair_bucket", Key::One("id")),
+    ("repair_bucket_sets", Key::One("id")),
+    ("repair_bucket_recovery", Key::Two("set_ref", "exponent")),
+    ("repair_bucket_inventory", Key::One("id")),
     ("items", Key::One("id")),
+    ("cache_pins", Key::Two("item_id", "source")),
     ("queue", Key::One("id")),
+    ("repair_jobs", Key::One("id")),
+    ("repair_coverage", Key::Two("job_id", "item_id")),
+    ("legacy_repair_articles", Key::One("hash")),
     ("history", Key::One("id")),
     ("health_checks", Key::One("id")),
     ("media_probes", Key::One("item_id")),
@@ -62,11 +72,18 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("rejected_articles", Key::Two("message_id", "release_id")),
     ("arr_refresh", Key::One("category")),
     ("search_reservations", Key::None),
+    ("replacement_attempts", Key::One("id")),
+    ("replacement_media", Key::Two("attempt_id", "media_id")),
+    ("replacement_results", Key::One("item_id")),
+    ("replacement_imports", Key::One("id")),
+    ("replacement_reports", Key::Two("item_id", "successor")),
     ("arr_owners", Key::Two("instance_id", "item_id")),
     ("arr_events", Key::One("id")),
     ("config", Key::One("key")),
     ("accounts", Key::Two("kind", "username")),
     ("handoff_files", Key::One("path")),
+    ("legacy_paths", Key::One("path_hash")),
+    ("legacy_job_ids", Key::One("external_id_hash")),
     ("library_files", Key::One("source")),
     ("completed_link_removals", Key::One("item_id")),
     ("import_sources", Key::One("item_id")),
@@ -90,6 +107,7 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("library_scan_links", Key::Two("root", "path")),
     ("migration_submissions", Key::One("intent")),
     ("legacy_repair_holds", Key::One("evidence_id")),
+    ("unlinked_files", Key::One("item_id")),
 ];
 
 /// Tables a foreign key points at. Their deletes run after every upsert.
@@ -99,6 +117,8 @@ const PARENTS: &[&str] = &[
     "rejected_releases",
     "library_catalogue",
     "library_scan",
+    "repair_jobs",
+    "replacement_attempts",
 ];
 
 const CHANGES: &str = "pg_sync_changes";
@@ -154,10 +174,14 @@ pub async fn connect(url: &str, lock_timeout: Duration) -> Result<PgConnection, 
     if !(url.starts_with("postgres:") || url.starts_with("postgresql:")) {
         return Err(Error::NotPostgres);
     }
-    let options = PgConnectOptions::from_str(url)?
+    crate::check_postgres_url(url)?;
+    let options = parse(url)?
         .application_name("infinidysk-transfer")
         .options([("lock_timeout", format!("{}ms", lock_timeout.as_millis()))]);
-    Ok(options.connect().await?)
+    options
+        .connect()
+        .await
+        .map_err(|e| Error::postgres_connect(&e))
 }
 
 /// `user@host:port/database` for a PostgreSQL URL; never the password.
@@ -165,7 +189,8 @@ pub fn describe(url: &str) -> Result<String, Error> {
     if !(url.starts_with("postgres:") || url.starts_with("postgresql:")) {
         return Err(Error::NotPostgres);
     }
-    let options = PgConnectOptions::from_str(url)?;
+    crate::check_postgres_url(url)?;
+    let options = parse(url)?;
     let user = options.get_username();
     Ok(format!(
         "{user}@{}:{}/{}",
@@ -175,15 +200,16 @@ pub fn describe(url: &str) -> Result<String, Error> {
     ))
 }
 
+/// Parses a PostgreSQL URL. The parser's text stays out: it is built from the URL.
+fn parse(url: &str) -> Result<PgConnectOptions, Error> {
+    PgConnectOptions::from_str(url).map_err(|_| Error::PostgresConnect(ConnectFailure::InvalidUrl))
+}
+
 /// Brings `conn`'s database to this build's schema.
 pub async fn migrate(conn: &mut PgConnection) -> Result<(), Error> {
     // `run_direct` is `run` without the generic `Acquire`, whose future fails rustc's
     // higher-ranked `Send` check inside spawned tasks.
-    migrated(
-        sqlx::migrate!("./migrations/postgres")
-            .run_direct(None, conn, false)
-            .await,
-    )
+    migrated(crate::POSTGRES_MIGRATOR.run_direct(None, conn, false).await)
 }
 
 /// Empties every table we own.
@@ -372,6 +398,7 @@ impl Db {
         let pool = self.sqlite()?;
         let mut snap = pool.begin().await?;
         if !has_changes(&mut snap).await? {
+            let _ = snap.rollback().await;
             return Err(Error::NotCapturing);
         }
         let tables = load_tables(target).await?;
@@ -429,6 +456,7 @@ impl Db {
         let pool = self.sqlite()?;
         let mut snap = pool.begin().await?;
         if !has_changes(&mut snap).await? {
+            let _ = snap.rollback().await;
             return Err(Error::NotCapturing);
         }
         let tables = load_tables(target).await?;

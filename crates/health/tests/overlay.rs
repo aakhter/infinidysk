@@ -54,7 +54,7 @@ async fn setup(count: usize) -> (Db, Item, Arc<Client>, Arc<Store>, std::path::P
         .await
         .expect("repair pending");
     let client = Arc::new(Client::new([]));
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     (db, item, client, store, path)
 }
 fn patch(length: u64) -> Patch {

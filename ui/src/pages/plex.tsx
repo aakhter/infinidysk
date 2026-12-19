@@ -1,7 +1,8 @@
+import i18n from "../i18n";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, type Schemas } from "../api/client";
-import { useSettings, useSaveSettings, notAPassword } from "../settings";
+import { useSettings, usePatchSettings, notAPassword } from "../settings";
 import { Failure, Field, Loading, SettingsPanel, Toggle } from "../ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -36,7 +37,7 @@ type Update = (change: (current: Plex) => Plex) => Promise<void>;
 
 export function PlexConnections() {
   const view = useSettings();
-  const save = useSaveSettings();
+  const save = usePatchSettings();
   const client = useQueryClient();
   const [login, setLogin] = useState<Schemas["PlexLoginStart"] | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -120,8 +121,8 @@ export function PlexConnections() {
   const update: Update = async (change) => {
     const latest = await body(api.GET("/api/v1/settings"));
     await save.mutateAsync({
-      ...latest.settings,
-      plex: change(latest.settings.plex),
+      revision: latest.revision,
+      changes: { plex: change(latest.settings.plex) },
     });
   };
   if (view.isPending) return <Loading />;
@@ -137,15 +138,11 @@ export function PlexConnections() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              Disconnect this Plex connection?
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              Stop using this connection for future Plex refreshes.
-            </AlertDialogDescription>
+            <AlertDialogTitle>{i18n.t("plex.disconnect_this_plex_connection")}{" "}</AlertDialogTitle>
+            <AlertDialogDescription>{i18n.t("plex.stop_using_this_connection_for_future_plex")}{" "}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{i18n.t("plex.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
                 if (remove) {
@@ -167,21 +164,14 @@ export function PlexConnections() {
                 }
                 setRemove(null);
               }}
-            >
-              Disconnect
-            </AlertDialogAction>
+            >{i18n.t("plex.disconnect")}{" "}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <SettingsPanel title="Plex accounts">
-        <p className="text-sm text-muted-foreground">
-          Connect the profiles used to watch your library. Watched-state access
-          is verified for each viewer. Sign in with Plex, then return here.
-        </p>
+      <SettingsPanel title={i18n.t("plex.plex_accounts")}>
+        <p className="text-sm text-muted-foreground">{i18n.t("plex.connect_the_profiles_used_to_watch_your")}{" "}</p>
         {locked("plex.accounts") && (
-          <p className="text-sm text-muted-foreground">
-            Accounts are managed by the environment.
-          </p>
+          <p className="text-sm text-muted-foreground">{i18n.t("plex.accounts_are_managed_by_the_environment")}{" "}</p>
         )}
         {[
           view.error,
@@ -205,9 +195,7 @@ export function PlexConnections() {
           type="button"
           disabled={locked("plex.accounts") || start.isPending || !!login}
           onClick={() => start.mutate()}
-        >
-          Connect Plex account
-        </Button>
+        >{i18n.t("plex.connect_plex_account")}{" "}</Button>
         {login && (
           <div className="space-y-2 rounded-lg border p-3">
             <a
@@ -215,29 +203,22 @@ export function PlexConnections() {
               href={login.url}
               target="_blank"
               rel="noopener noreferrer"
-            >
-              Open Plex sign-in
-            </a>
+            >{i18n.t("plex.open_plex_sign_in")}{" "}</a>
             <p className="text-sm text-muted-foreground">
               {status.error
                 ? "Connection check failed. Cancel and try again."
-                : "Waiting for Plex approval"}{" "}
-              · expires {new Date(login.expires_at_ms).toLocaleTimeString()}
+                : "Waiting for Plex approval"}{" "}{i18n.t("plex.expires")}{" "}{new Date(login.expires_at_ms).toLocaleTimeString()}
             </p>
             <Button
               type="button"
               variant="outline"
               disabled={cancel.isPending}
               onClick={() => cancel.mutate()}
-            >
-              Cancel connection
-            </Button>
+            >{i18n.t("plex.cancel_connection")}{" "}</Button>
           </div>
         )}
         {!config.accounts.length && (
-          <p className="text-sm text-muted-foreground">
-            No profiles connected.
-          </p>
+          <p className="text-sm text-muted-foreground">{i18n.t("plex.no_profiles_connected")}{" "}</p>
         )}
         {config.accounts.map((account) => (
           <div key={account.id} className="space-y-3 rounded-lg border p-3">
@@ -250,18 +231,14 @@ export function PlexConnections() {
                   size="sm"
                   disabled={discover.isPending}
                   onClick={() => discover.mutate(account.id)}
-                >
-                  Discover servers
-                </Button>
+                >{i18n.t("plex.discover_servers")}{" "}</Button>
                 <Button
                   type="button"
                   variant="ghost"
                   size="sm"
                   disabled={locked("plex.accounts") || save.isPending}
                   onClick={() => setRemove({ kind: "account", id: account.id })}
-                >
-                  Disconnect
-                </Button>
+                >{i18n.t("plex.disconnect")}{" "}</Button>
               </div>
             </div>
             <HomeProfiles account={account} locked={locked("plex.accounts")} />
@@ -269,7 +246,7 @@ export function PlexConnections() {
         ))}
       </SettingsPanel>
       {discovered && (
-        <SettingsPanel title="Available Plex servers">
+        <SettingsPanel title={i18n.t("plex.available_plex_servers")}>
           {discovered.servers.map((server) => (
             <div
               key={server.handle}
@@ -302,30 +279,22 @@ export function PlexConnections() {
                         url: connection.uri,
                       })
                     }
-                  >
-                    Connect server
-                  </Button>
+                  >{i18n.t("plex.connect_server")}{" "}</Button>
                 </div>
               ))}
               {!server.connections.length && (
-                <p className="text-sm text-muted-foreground">
-                  No supported endpoint was advertised.
-                </p>
+                <p className="text-sm text-muted-foreground">{i18n.t("plex.no_supported_endpoint_was_advertised")}{" "}</p>
               )}
             </div>
           ))}
         </SettingsPanel>
       )}
-      <SettingsPanel title="Plex servers">
+      <SettingsPanel title={i18n.t("plex.plex_servers")}>
         {locked("plex.servers") && (
-          <p className="text-sm text-muted-foreground">
-            Servers are managed by the environment.
-          </p>
+          <p className="text-sm text-muted-foreground">{i18n.t("plex.servers_are_managed_by_the_environment")}{" "}</p>
         )}
         {!config.servers.length && (
-          <p className="text-sm text-muted-foreground">
-            Discover a server from a connected account.
-          </p>
+          <p className="text-sm text-muted-foreground">{i18n.t("plex.discover_a_server_from_a_connected_account")}{" "}</p>
         )}
         {config.servers.map((server) => (
           <ServerSettings
@@ -380,9 +349,7 @@ function HomeProfiles({
         size="sm"
         disabled={users.isPending}
         onClick={() => users.mutate()}
-      >
-        Home profiles
-      </Button>
+      >{i18n.t("plex.home_profiles")}{" "}</Button>
       {users.error && <Failure error={users.error} />}{" "}
       {connect.error && <Failure error={connect.error} />}
       {users.data?.map((user) => (
@@ -402,13 +369,11 @@ function HomeProfiles({
                 if (user.protected) setSelected(user.id);
                 else connect.mutate({ user: user.id, pin: null });
               }}
-            >
-              Connect profile
-            </Button>
+            >{i18n.t("plex.connect_profile")}{" "}</Button>
           </div>
           {selected === user.id && (
             <div className="flex flex-wrap items-end gap-2">
-              <Field id={`plex-home-${account.id}-${user.id}`} label="Home PIN">
+              <Field id={`plex-home-${account.id}-${user.id}`} label={i18n.t("plex.home_pin")}>
                 <Input
                   id={`plex-home-${account.id}-${user.id}`}
                   type="password"
@@ -425,9 +390,7 @@ function HomeProfiles({
                 type="button"
                 disabled={locked || pin.length !== 4 || connect.isPending}
                 onClick={() => connect.mutate({ user: user.id, pin })}
-              >
-                Confirm profile
-              </Button>
+              >{i18n.t("plex.confirm_profile")}{" "}</Button>
             </div>
           )}
         </div>
@@ -506,9 +469,7 @@ function ServerSettings({
             size="sm"
             disabled={libraries.isPending}
             onClick={() => libraries.mutate()}
-          >
-            Test connection
-          </Button>
+          >{i18n.t("plex.test_connection")}{" "}</Button>
           <Button
             type="button"
             variant="outline"
@@ -519,29 +480,23 @@ function ServerSettings({
               setDraft(serverDefaults(server));
               setEditing(!editing);
             }}
-          >
-            Edit
-          </Button>
+          >{i18n.t("plex.edit")}{" "}</Button>
           <Button
             type="button"
             variant="ghost"
             size="sm"
             disabled={locked || save.isPending}
             onClick={onRemove}
-          >
-            Disconnect
-          </Button>
+          >{i18n.t("plex.disconnect")}{" "}</Button>
         </div>
       </div>
       {libraries.error && <Failure error={libraries.error} />}{" "}
       {libraries.data && (
-        <p className="text-sm text-muted-foreground">
-          Connection test passed · {libraries.data.length} supported libraries
-        </p>
+        <p className="text-sm text-muted-foreground">{i18n.t("plex.connection_test_passed")}{" "}{libraries.data.length}{" "}{i18n.t("plex.supported_libraries")}{" "}</p>
       )}
       {editing && (
         <div className="space-y-3">
-          <Field id={`plex-${server.id}-name`} label="Server name">
+          <Field id={`plex-${server.id}-name`} label={i18n.t("plex.server_name")}>
             <Input
               id={`plex-${server.id}-name`}
               value={draft.name}
@@ -551,7 +506,7 @@ function ServerSettings({
               }
             />
           </Field>
-          <Field id={`plex-${server.id}-url`} label="Server URL">
+          <Field id={`plex-${server.id}-url`} label={i18n.t("plex.server_url")}>
             <Input
               id={`plex-${server.id}-url`}
               value={draft.url}
@@ -563,20 +518,17 @@ function ServerSettings({
           </Field>
           <Toggle
             id={`plex-${server.id}-enabled`}
-            label="Enabled"
+            label={i18n.t("plex.enabled")}
             checked={draft.enabled}
             disabled={locked || save.isPending}
             onChange={(enabled) => setDraft({ ...draft, enabled })}
           />
-          <p className="text-sm text-muted-foreground">
-            Map exact Plex folders to this installation's DAV paths or local
-            library folders.
-          </p>
+          <p className="text-sm text-muted-foreground">{i18n.t("plex.map_exact_plex_folders_to_this_installation")}{" "}</p>
           {draft.path_mappings.map((value, index) => (
             <div key={index} className="space-y-2 rounded-lg border p-3">
               <Field
                 id={`plex-${server.id}-${index}-source`}
-                label="Plex folder"
+                label={i18n.t("plex.plex_folder")}
               >
                 <Input
                   id={`plex-${server.id}-${index}-source`}
@@ -587,7 +539,7 @@ function ServerSettings({
                   }
                 />
               </Field>
-              <Field id={`plex-${server.id}-${index}-kind`} label="Target type">
+              <Field id={`plex-${server.id}-${index}-kind`} label={i18n.t("plex.target_type")}>
                 <Select
                   value={value.local_path != null ? "local" : "dav"}
                   disabled={locked || save.isPending}
@@ -611,14 +563,14 @@ function ServerSettings({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="dav">DAV path</SelectItem>
-                    <SelectItem value="local">Local library path</SelectItem>
+                    <SelectItem value="dav">{i18n.t("plex.dav_path")}</SelectItem>
+                    <SelectItem value="local">{i18n.t("plex.local_library_path")}</SelectItem>
                   </SelectContent>
                 </Select>
               </Field>
               <Field
                 id={`plex-${server.id}-${index}-target`}
-                label="Target path"
+                label={i18n.t("plex.target_path")}
               >
                 <Input
                   id={`plex-${server.id}-${index}-target`}
@@ -647,9 +599,7 @@ function ServerSettings({
                     ),
                   })
                 }
-              >
-                Remove mapping
-              </Button>
+              >{i18n.t("plex.remove_mapping")}{" "}</Button>
             </div>
           ))}
           <Button
@@ -665,26 +615,20 @@ function ServerSettings({
                 ],
               })
             }
-          >
-            Add path mapping
-          </Button>
+          >{i18n.t("plex.add_path_mapping")}{" "}</Button>
           {save.error && <Failure error={save.error} />}
           <div className="flex gap-2">
             <Button
               type="button"
               disabled={locked || save.isPending || !draft.url}
               onClick={() => save.mutate()}
-            >
-              Save server
-            </Button>
+            >{i18n.t("plex.save_server")}{" "}</Button>
             <Button
               type="button"
               variant="outline"
               disabled={save.isPending}
               onClick={() => setEditing(false)}
-            >
-              Cancel edit
-            </Button>
+            >{i18n.t("plex.cancel_edit")}{" "}</Button>
           </div>
         </div>
       )}

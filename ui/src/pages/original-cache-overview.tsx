@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { FileLink } from "../file-link";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
@@ -69,7 +70,7 @@ export function OriginalCacheOverview({
     <div className="space-y-5">
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <div className="rounded-lg border bg-card p-4">
-          <p className="text-xs text-muted-foreground">Allocated storage</p>
+          <p className="text-xs text-muted-foreground">{i18n.t("original_cache_overview.allocated_storage")}</p>
           <p className="mt-2 text-xl font-medium tabular-nums">
             {bytes(total)}{" "}
             {quota != null && (
@@ -82,13 +83,12 @@ export function OriginalCacheOverview({
             <div className="mt-2">
               <CacheMeter
                 percent={(total / quota) * 100}
-                label="Total cache capacity"
+                label={i18n.t("original_cache_overview.total_cache_capacity")}
               />
             </div>
           )}
           <p className="mt-1 text-xs text-muted-foreground">
-            {folders.length} existing folders · includes retired allocation
-          </p>
+            {folders.length}{" "}{i18n.t("original_cache_overview.existing_folders_includes_retired_allocation")}{" "}</p>
         </div>
         {metric(
           "Catalogue files",
@@ -108,32 +108,26 @@ export function OriginalCacheOverview({
           "Compatible bytes committed since restart",
         )}
       </div>
-      <p className="text-xs text-muted-foreground">
-        Runtime counters cover verified block lookups since service restart.
-        Folder totals come from the existing catalogue. These are not 24-hour
-        delivered-bandwidth measurements.
-      </p>
-      <section aria-label="Original cache storage" className="space-y-3">
+      <p className="text-xs text-muted-foreground">{i18n.t("original_cache_overview.runtime_counters_cover_verified_block_lookups_since")}{" "}</p>
+      <section aria-label={i18n.t("original_cache_overview.original_cache_storage")} className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-lg font-medium">Original cache storage</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
-              Capacity, placement and retention for the same folders used by v1.
-            </p>
+            <h2 className="text-lg font-medium">{i18n.t("original_cache_overview.original_cache_storage")}</h2>
+            <p className="mt-1 text-xs text-muted-foreground">{i18n.t("original_cache_overview.capacity_placement_and_retention_for_the_same")}{" "}</p>
           </div>
           <Button size="sm" variant="outline" asChild>
-            <Link to="/settings/native-cache">Manage folders</Link>
+            <Link to="/settings/native-cache">{i18n.t("original_cache_overview.manage_folders")}</Link>
           </Button>
         </div>
         <div className="overflow-hidden rounded-lg border bg-card">
           <div
             className={`${columns} hidden gap-4 border-b px-4 py-2 text-xs text-muted-foreground md:grid`}
           >
-            <span>Folder</span>
-            <span>Allocated / quota</span>
-            <span>Files</span>
-            <span>Priority</span>
-            <span>Mode</span>
+            <span>{i18n.t("original_cache_overview.folder")}</span>
+            <span>{i18n.t("original_cache_overview.allocated_quota")}</span>
+            <span>{i18n.t("original_cache_overview.files")}</span>
+            <span>{i18n.t("original_cache_overview.priority")}</span>
+            <span>{i18n.t("original_cache_overview.mode")}</span>
           </div>
           {folders.map((f) => {
             const cfg =
@@ -173,8 +167,7 @@ export function OriginalCacheOverview({
                 <p className="text-sm tabular-nums">
                   {f.files.toLocaleString()}
                   <span className="block text-xs text-muted-foreground">
-                    {f.held_files.toLocaleString()} held
-                  </span>
+                    {f.held_files.toLocaleString()}{" "}{i18n.t("original_cache_overview.held")}{" "}</span>
                 </p>
                 <p className="text-sm tabular-nums">{cfg?.priority ?? "—"}</p>
                 <div className="space-y-2">
@@ -192,29 +185,24 @@ export function OriginalCacheOverview({
           })}
         </div>
         <details className="rounded-lg border p-3 text-xs text-muted-foreground">
-          <summary className="cursor-pointer">
-            Pending publication and retirement
-          </summary>
+          <summary className="cursor-pointer">{i18n.t("original_cache_overview.pending_publication_and_retirement")}{" "}</summary>
           <div className="mt-3 space-y-2">
             {folders.map((f) => (
               <p key={f.id}>
-                {f.id}: {bytes(f.pending_bytes)} pending ·{" "}
-                {bytes(f.retired_bytes)} retired
-              </p>
+                {f.id}: {bytes(f.pending_bytes)}{" "}{i18n.t("original_cache_overview.pending")}{" "}
+                {bytes(f.retired_bytes)}{" "}{i18n.t("original_cache_overview.retired")}{" "}</p>
             ))}
             <p>
-              {data.recency_pending} recency updates pending ·{" "}
-              {data.recency_dropped} dropped. Uncertain recency, active readers
-              and protected pins hold eviction.
-            </p>
+              {data.recency_pending}{" "}{i18n.t("original_cache_overview.recency_updates_pending")}{" "}
+              {data.recency_dropped}{" "}{i18n.t("original_cache_overview.dropped_uncertain_recency_active_readers_and_protected")}{" "}</p>
           </div>
         </details>
       </section>
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-lg font-medium">Active warming</h2>
+          <h2 className="text-lg font-medium">{i18n.t("original_cache_overview.active_warming")}</h2>
           <Button variant="ghost" size="sm" asChild>
-            <Link to="/smart-prefetch">Open Smart Prefetch</Link>
+            <Link to="/smart-prefetch">{i18n.t("original_cache_overview.open_smart_prefetch")}</Link>
           </Button>
         </div>
         <div className="rounded-lg border bg-card">
@@ -252,7 +240,7 @@ export function OriginalCacheOverview({
                     </p>
                   </div>
                   <div className="text-xs tabular-nums">
-                    <p>{bytes(job.verified_bytes)} verified</p>
+                    <p>{bytes(job.verified_bytes)}{" "}{i18n.t("original_cache_overview.verified")}</p>
                     <p className="text-muted-foreground">
                       {r.recent_fill_bytes_per_second == null
                         ? "Collecting speed"
@@ -267,10 +255,8 @@ export function OriginalCacheOverview({
       </section>
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-lg font-medium">Recently accessed</h2>
-          <Button type="button" variant="ghost" size="sm" onClick={onFiles}>
-            Browse files
-          </Button>
+          <h2 className="text-lg font-medium">{i18n.t("original_cache_overview.recently_accessed")}</h2>
+          <Button type="button" variant="ghost" size="sm" onClick={onFiles}>{i18n.t("original_cache_overview.browse_files")}{" "}</Button>
         </div>
         <div className="rounded-lg border bg-card">
           {data.entries.slice(0, 8).map((e) => (
@@ -294,9 +280,7 @@ export function OriginalCacheOverview({
             </div>
           ))}
           {!data.entries.length && (
-            <p className="p-4 text-sm text-muted-foreground">
-              No cached files recorded.
-            </p>
+            <p className="p-4 text-sm text-muted-foreground">{i18n.t("original_cache_overview.no_cached_files_recorded")}{" "}</p>
           )}
         </div>
       </section>

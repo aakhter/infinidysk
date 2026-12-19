@@ -125,6 +125,7 @@ async fn launch(root: &Path, mount: Option<&Path>) -> (SocketAddr, Server, Cance
         home: root.to_owned(),
         config_dir: root.to_owned(),
         ffprobe: "ffprobe".to_owned(),
+        api_docs: false,
     };
     let mut vars = vec![(
         "INFINIDYSK__AUTH__API_KEY".to_owned(),
@@ -147,7 +148,7 @@ async fn launch(root: &Path, mount: Option<&Path>) -> (SocketAddr, Server, Cance
 
 /// A one-minute maintenance window half a day away, so a scheduled job never holds the slot.
 fn closed_window() -> [(String, String); 2] {
-    let start = jiff::Zoned::now()
+    let start = jiff::ZonedDateTime::now()
         .time()
         .wrapping_add(jiff::Span::new().hours(12));
     let end = start.wrapping_add(jiff::Span::new().minutes(1));
@@ -217,6 +218,19 @@ async fn add(db: &Db, folder: &str) {
     db.add_history(&history, &[dir, file], &[]).await.unwrap();
 }
 
+const FLOOR_KEY: &str = "maintenance.unread_observed_since_ms";
+
+/// When the live database says read recording started.
+async fn floor(root: &Path) -> Option<i64> {
+    let db = Db::connect(&db_url(root)).await.unwrap();
+    let config = db.config().await.unwrap();
+    db.close().await;
+    config
+        .into_iter()
+        .find(|(k, _)| k == FLOOR_KEY)
+        .and_then(|(_, v)| v.parse().ok())
+}
+
 async fn has(root: &Path, folder: &str) -> bool {
     let db = Db::connect(&db_url(root)).await.unwrap();
     let found = db
@@ -258,6 +272,11 @@ async fn backs_up_downloads_restores_and_undoes() {
     let root = root();
     let (addr, server, _) = start(&root).await;
     download(&root, "a").await;
+    // An old floor in the copy would let remove unread downloads trust reads the restored
+    // database never saw.
+    let db = Db::connect(&db_url(&root)).await.unwrap();
+    db.write_config(&[(FLOOR_KEY, "1")], &[]).await.unwrap();
+    db.close().await;
     let name = back_up(addr).await;
     let file = root.join("backups").join(&name);
     assert_eq!(mode(&file), 0o600);
@@ -271,6 +290,15 @@ async fn backs_up_downloads_restores_and_undoes() {
     assert_eq!(listed["kind"], "manual");
     assert!(listed["sha256"].is_string() && listed["verified_ms"].is_i64());
     assert!(listed["items"].as_u64().unwrap() >= 1);
+    // No repairs here; the check still records what a restore would write.
+    assert_eq!(
+        (
+            listed["repair_files"].as_u64(),
+            listed["repair_bytes"].as_u64()
+        ),
+        (Some(0), Some(0))
+    );
+    assert_eq!(view["repair_quota_bytes"], 4_000_000_000_u64);
     let range = request(
         addr,
         "GET",
@@ -293,6 +321,10 @@ async fn backs_up_downloads_restores_and_undoes() {
     assert_eq!(view["last_restore"]["backup"], name.as_str());
     assert!(view["undo"]["size_bytes"].as_u64().unwrap() > 0);
     assert!(intent(&root).is_none());
+    assert!(
+        floor(&root).await.is_some_and(|f| f > 1),
+        "a restore starts over"
+    );
 
     undo(addr, server).await;
     let (addr, server, cancel) = start(&root).await;
@@ -301,6 +333,10 @@ async fn backs_up_downloads_restores_and_undoes() {
     assert!(
         view["undo"].is_null() && view["last_restore"].is_null(),
         "{view}"
+    );
+    assert!(
+        floor(&root).await.is_some_and(|f| f > 1),
+        "an undo starts over"
     );
     stop(server, &cancel).await;
     fs::remove_dir_all(root).unwrap();
@@ -453,6 +489,96 @@ async fn an_open_failure_records_a_rollback_and_restarts() {
 }
 
 #[tokio::test]
+async fn a_bad_variable_stops_startup_before_a_restore_swaps() {
+    // Each is out of range with any saved settings: neither database is at fault.
+    for (key, value, want) in [
+        ("INFINIDYSK__QUEUE__CONCURRENCY", "50", "Concurrency"),
+        (
+            "INFINIDYSK__PERFORMANCE__MEMORY_CACHE_MB",
+            "0",
+            "Memory cache size",
+        ),
+        (
+            "INFINIDYSK__PERFORMANCE__DISK_CACHE_DIR",
+            "cache",
+            "Disk cache dir",
+        ),
+        // No saved start makes this end valid.
+        ("INFINIDYSK__MAINTENANCE__WINDOW__END", "25:00", "HH:MM"),
+        (
+            "INFINIDYSK__AUTH__OIDC__ISSUER",
+            "not-a-url",
+            "Issuer must be",
+        ),
+        ("INFINIDYSK__RCLONE_RC__URL", "ftp://rclone", "RC base URL"),
+        // Both ends from the variable: no saved end can make them differ.
+        (
+            "INFINIDYSK__MAINTENANCE__WINDOW",
+            r#"{"start":"07:00","end":"07:00"}"#,
+            "different end",
+        ),
+        // A setting, but startup could not build its TLS endpoint.
+        (
+            "INFINIDYSK__PROVIDERS",
+            r#"[{"name":"p","hostname":"news.example:563","tls":true}]"#,
+            "providers[0].hostname",
+        ),
+    ] {
+        let root = root();
+        let (_, server, cancel) = start(&root).await;
+        stop(server, &cancel).await;
+        let restored = fs::read(live(&root, "")).unwrap();
+        download(&root, "a").await;
+        stage(&root, &restored);
+        let before = fs::read(live(&root, "")).unwrap();
+
+        let boot = Boot {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            database_url: db_url(&root),
+            database_source: infinidysk::database::Source::Env,
+            uid: 0,
+            gid: 0,
+            trace_minutes: 0,
+            metrics_path: root.join("metrics.sqlite"),
+            log_dir: root.join("logs"),
+            home: root.clone(),
+            config_dir: root.clone(),
+            ffprobe: "ffprobe".to_owned(),
+            api_docs: false,
+        };
+        let vars = [
+            ("INFINIDYSK__AUTH__API_KEY", "adminkey".to_owned()),
+            (
+                "INFINIDYSK__MOUNT__DIR",
+                root.join("mnt").display().to_string(),
+            ),
+            (key, value.to_owned()),
+        ]
+        .map(|(k, v)| (k.to_owned(), v));
+        let listener = TcpListener::bind(boot.listen).await.unwrap();
+        let error = serve(listener, &boot, vars, CancellationToken::new())
+            .await
+            .expect_err("a bad variable stops startup");
+        assert!(format!("{error:#}").contains(want), "{key}: {error:#}");
+        assert_eq!(
+            intent(&root).unwrap()["phase"],
+            "requested",
+            "{key}: nothing moved"
+        );
+        assert_eq!(fs::read(live(&root, "")).unwrap(), before, "{key}");
+        assert!(
+            fs::metadata(live(&root, ".before-restore")).is_err(),
+            "{key}"
+        );
+        assert!(
+            has(&root, "a").await,
+            "{key}: the live database stays in place"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_restore_that_does_not_open_rolls_back_in_a_fresh_process() {
     for future in [false, true] {
         let root = root();
@@ -518,6 +644,142 @@ async fn a_restore_that_does_not_open_rolls_back_in_a_fresh_process() {
         }
         child.kill().await.unwrap();
         assert!(has(&root, "a").await, "future: {future}");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Grows the live database by `bytes`, so copying a backup of it takes a while.
+async fn pad(root: &Path, bytes: usize) {
+    use sqlx::ConnectOptions as _;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(live(root, ""))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE pad (bytes BLOB NOT NULL)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    // Random bytes: zeros would let a filesystem that compresses copy them in no time.
+    let chunk = usize::try_from(i32::MAX / 256).unwrap();
+    for _ in 0..bytes.div_ceil(chunk) {
+        sqlx::query("INSERT INTO pad VALUES (randomblob(?))")
+            .bind(i64::try_from(chunk).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    sqlx::Connection::close(conn).await.unwrap();
+}
+
+/// Characterizes a process that ends while a restore copies its backup. The exit signal
+/// does not reach the restore: it holds the maintenance slot's own cancel token, which
+/// only `POST /maintenance/cancel` fires. So nothing stops the copy.
+///
+/// - SIGTERM: the process ends by itself with status 0. A copy that was still running
+///   leaves no file and no restore request. A staging that finished while the server
+///   stopped leaves a whole request, and the next start applies it.
+/// - SIGKILL: the copy stays as `.restore.part` with no request; the next start deletes it.
+///
+/// Either way the next start has the live database or the whole backup, never a mix.
+#[tokio::test]
+async fn an_exit_during_a_restore_copy_leaves_the_live_database_or_the_whole_backup() {
+    for signal in ["TERM", "KILL"] {
+        let root = root();
+        let (addr, server, cancel) = start(&root).await;
+        download(&root, "a").await;
+        pad(&root, 96 * 1024 * 1024).await;
+        let name = back_up(addr).await;
+        // Only the live database has download B.
+        download(&root, "b").await;
+        stop(server, &cancel).await;
+        let size = fs::metadata(root.join("backups").join(&name))
+            .unwrap()
+            .len();
+
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_infinidysk"))
+            .env("INFINIDYSK_DATABASE_URL", db_url(&root))
+            .env("INFINIDYSK_LISTEN", addr.to_string())
+            .env("INFINIDYSK_METRICS_PATH", root.join("metrics.sqlite"))
+            .env("INFINIDYSK_LOG_DIR", root.join("logs"))
+            .env("INFINIDYSK__AUTH__API_KEY", "adminkey")
+            .env("INFINIDYSK__MOUNT__DIR", root.join("mnt"))
+            .envs(closed_window())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            // A refused connection panics the request task.
+            let reply = tokio::spawn(admin(addr, "GET", "/api/v1/backups", "")).await;
+            if reply.is_ok_and(|r| r.code == 200) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the server did not start");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let reply = admin(addr, "POST", &format!("/api/v1/backups/{name}/restore"), "").await;
+        assert_eq!(reply.code, 202, "{}", reply.json());
+        let part = live(&root, ".restore.part");
+        let copied = loop {
+            let copied = fs::metadata(&part).map_or(0, |m| m.len());
+            if copied > 0 {
+                break copied;
+            }
+            assert!(Instant::now() < deadline, "the copy did not start");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let pid = child.id().unwrap().to_string();
+        let sent = std::process::Command::new("kill")
+            .args([&format!("-{signal}"), &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "{signal}");
+        let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{signal}: the process did not end"))
+            .unwrap();
+
+        let requested = intent(&root);
+        if signal == "TERM" {
+            assert!(status.success(), "{status}");
+            assert!(fs::metadata(&part).is_err(), "a clean exit leaves no copy");
+            assert_eq!(
+                fs::metadata(live(&root, ".restore")).is_ok(),
+                requested.is_some(),
+                "a staged copy and its request come together"
+            );
+        } else {
+            assert!(copied < size, "the copy ended before the signal");
+            assert!(fs::metadata(&part).is_ok(), "the kill leaves the copy");
+            assert!(requested.is_none());
+        }
+
+        let (addr, server, cancel) = start(&root).await;
+        let view = backups(addr).await;
+        stop(server, &cancel).await;
+        for s in [".restore.part", ".restore", ".restore.json"] {
+            assert!(fs::metadata(live(&root, s)).is_err(), "{signal}: {s}");
+        }
+        assert!(has(&root, "a").await, "{signal}");
+        if requested.is_some() {
+            assert_eq!(view["last_restore"]["backup"], name.as_str(), "{view}");
+            assert!(!has(&root, "b").await, "the backup is live");
+        } else {
+            assert!(view["last_restore"].is_null(), "{signal}: {view}");
+            assert!(view["undo"].is_null(), "{signal}: {view}");
+            assert!(has(&root, "b").await, "{signal}: the live database stays");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

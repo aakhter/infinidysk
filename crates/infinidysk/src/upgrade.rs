@@ -1,4 +1,4 @@
-//! Settings carried over from a C# install; deleted together with the importer.
+//! Startup, settings and compatibility state for one-time imports.
 
 mod fork;
 
@@ -18,9 +18,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use infinidysk_core::ItemId;
 use infinidysk_db::Db;
-use infinidysk_import::{ArrKind, Config, ProviderKind, Source};
+use infinidysk_import::{ArrKind, Config, ProviderKind, Source, SourceKind};
 use infinidysk_nntp::{Bandwidth, Client, catalog};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -37,7 +36,12 @@ use crate::config::{
 };
 use crate::quota::Quotas;
 
+mod decypharr;
 pub mod leftovers;
+pub const DECYPHARR_STATE_KEY: &str = "upgrade.decypharr_state";
+pub const DECYPHARR_SOURCE_KEY: &str = "upgrade.decypharr_source";
+pub const DECYPHARR_STRM_KEY: &str = "upgrade.decypharr_strm";
+pub const DECYPHARR_PATHS_KEY: &str = "upgrade.decypharr_paths";
 
 /// Config key of the C# `WebDAV` password hash waiting for its first use.
 pub const WEBDAV_KEY: &str = "upgrade.webdav";
@@ -349,7 +353,7 @@ pub fn settings(cs: &Config, default_cache_dir: &str) -> anyhow::Result<Upgrade>
     let mut quota_used = Vec::new();
     match cs.providers() {
         Ok(list) => {
-            s.providers = providers(list, |p| cs.quota_used(p), &mut quota_used, &mut notes);
+            s.providers = providers(list, &mut quota_used, &mut notes);
         }
         Err(error) => notes.push(format!(
             "Usenet providers: the C# list is unreadable ({error}); add them again"
@@ -457,29 +461,39 @@ type Fallback = (&'static str, fn(&mut Settings));
 /// Saving invalid settings keeps none of them, so this leaves out the values C# accepted
 /// and we reject, one at a time, until the rest is valid.
 fn keep_valid(s: &mut Settings, notes: &mut Vec<String>, default_cache_dir: &str) {
-    let fallbacks: [Fallback; 3] = [
+    let fallbacks: [Fallback; 5] = [
         ("library folders", |s| s.imports.library_dirs.clear()),
         ("public URL", |s| s.network.public_url.clear()),
+        ("STRM import strategy", |s| {
+            s.imports.strategy = ImportStrategy::Symlinks;
+        }),
         ("trusted proxies", |s| {
             s.network.trusted_proxies = Settings::default().network.trusted_proxies;
         }),
+        ("mount directory", |s| {
+            s.mount.dir = Settings::default().mount.dir;
+        }),
     ];
-    let mut fallbacks = fallbacks.into_iter();
+    let mut fallbacks = Vec::from(fallbacks);
+    // Whichever fallback clears the current error goes next, so this does not depend on
+    // the order validation reports errors in.
     while let Err(error) = s.validate_in(default_cache_dir) {
-        let Some((what, reset)) = fallbacks.next() else {
+        let cleared = fallbacks.iter().enumerate().find_map(|(i, (_, reset))| {
+            let mut next = s.clone();
+            reset(&mut next);
+            (next
+                .validate_in(default_cache_dir)
+                .map_err(|e| e.to_string())
+                != Err(error.to_string()))
+            .then_some((i, next))
+        });
+        let Some((i, next)) = cleared else {
             notes.push(format!("the carried-over settings are invalid: {error}"));
             return;
         };
-        let mut next = s.clone();
-        reset(&mut next);
-        if next
-            .validate_in(default_cache_dir)
-            .map_err(|e| e.to_string())
-            != Err(error.to_string())
-        {
-            notes.push(format!("{what} not carried over: {error}"));
-            *s = next;
-        }
+        let (what, _) = fallbacks.remove(i);
+        notes.push(format!("{what} not carried over: {error}"));
+        *s = next;
     }
 }
 
@@ -517,7 +531,6 @@ fn download_limit(mbps: &str) -> Result<Option<u32>, std::num::ParseFloatError> 
 /// storage group.
 fn providers(
     list: Vec<infinidysk_import::Provider>,
-    used: impl Fn(&infinidysk_import::Provider) -> u64,
     quota_used: &mut Vec<(Uuid, u64)>,
     notes: &mut Vec<String>,
 ) -> Vec<Provider> {
@@ -586,18 +599,34 @@ fn providers(
                     "provider {name}: TLS certificates are now always verified"
                 ));
             }
+            if p.proxy_url.is_some() {
+                notes.push(format!(
+                    "provider {name}: per-provider proxy not carried over; set the shared SOCKS5 proxy under Settings → Network"
+                ));
+            }
+            if p.retention_days.is_some() {
+                notes.push(format!(
+                    "provider {name}: per-provider retention limit not carried over"
+                ));
+            }
             let quota = p
                 .byte_limit
                 .and_then(|b| u64::try_from(b).ok())
                 .filter(|b| *b > 0)
                 .map(|b| {
-                    notes.push(format!(
-                        "provider {name}: download limit carried over as a prepaid block; \
-                         make it monthly if it resets"
-                    ));
+                    let period = match p.quota_period_hours {
+                        Some(h) if (672..=744).contains(&h) => QuotaPeriod::Monthly,
+                        _ => {
+                            notes.push(format!(
+                                "provider {name}: download limit carried over as a prepaid block; \
+                                 make it monthly if it resets"
+                            ));
+                            QuotaPeriod::Block
+                        }
+                    };
                     Quota {
                         gb: u32::try_from(b.div_ceil(1_000_000_000)).unwrap_or(u32::MAX),
-                        period: QuotaPeriod::Block,
+                        period,
                         reset_day: 1,
                     }
                 });
@@ -615,7 +644,7 @@ fn providers(
                 p.provider_id
             };
             if quota.is_some() {
-                quota_used.push((id, used(&p)));
+                quota_used.push((id, p.quota_used));
             }
             Provider {
                 id,
@@ -651,7 +680,9 @@ fn arr_instances(
             ArrKind::Radarr => (ArrProfile::Radarr, "Radarr"),
             ArrKind::Sonarr => (ArrProfile::Sonarr, "Sonarr"),
             ArrKind::Lidarr => (ArrProfile::Lidarr, "Lidarr"),
+            ArrKind::Chaptarr => (ArrProfile::Chaptarr, "Chaptarr"),
             ArrKind::Whisparr => (ArrProfile::Whisparr, "Whisparr"),
+            ArrKind::Sportarr => (ArrProfile::Sportarr, "Sportarr"),
         };
         let base = a
             .name
@@ -683,6 +714,167 @@ fn arr_instances(
     out
 }
 
+/// Settings carried over from a stopped altmount install.
+pub fn altmount_settings(
+    install: &infinidysk_import::altmount::InstallSettings,
+    default_cache_dir: &str,
+) -> anyhow::Result<Upgrade> {
+    Ok(altmount_settings_with_public_url(
+        install,
+        default_cache_dir,
+        None,
+    ))
+}
+
+fn altmount_settings_with_public_url(
+    install: &infinidysk_import::altmount::InstallSettings,
+    default_cache_dir: &str,
+    public_url_override: Option<&str>,
+) -> Upgrade {
+    let cfg = &install.config;
+    let mut s = Settings::default();
+    // Ownership rebuilds through Arr reconciliation; keep unowned files safe until then.
+    s.health.unowned_action = UnownedAction::ActionNeeded;
+    let mut notes = Vec::new();
+    if let Some(key) = &install.sab_api_key {
+        s.sab.api_key = Secret(key.clone());
+    }
+    let cats = cfg.sab_categories();
+    if !cats.is_empty() {
+        s.sab.categories = cats
+            .into_iter()
+            .filter(|c| c != &s.sab.manual_category)
+            .collect();
+    }
+    if !cfg.webdav.user.trim().is_empty() {
+        cfg.webdav.user.trim().clone_into(&mut s.webdav.user);
+    }
+    if !cfg.webdav.password.is_empty() {
+        s.webdav.password = Secret(cfg.webdav.password.clone());
+    }
+    let mount = cfg.mount_dir().trim_end_matches('/');
+    if !mount.is_empty() {
+        mount.clone_into(&mut s.mount.dir);
+    }
+    if let Some(n) = cfg.import.max_processor_workers {
+        s.queue.concurrency = u8::try_from(n.clamp(1, 10)).unwrap_or(s.queue.concurrency);
+    }
+    if let Some(on) = cfg.health.enabled {
+        s.health.enabled = on;
+    }
+    if cfg.strategy().eq_ignore_ascii_case("strm") {
+        if let Some(dir) = cfg
+            .import
+            .dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            dir.clone_into(&mut s.imports.strm_dir);
+        }
+        // Never persist an environment-supplied INFINIDYSK__NETWORK__PUBLIC_URL into the
+        // database: keep `s.network.public_url` at the source-derived URL so removing the
+        // temporary variable later restores it cleanly.
+        let source_url = cfg.strm_public_url();
+        match (public_url_override.map(str::trim), source_url) {
+            (Some(""), Some(url)) => {
+                s.network.public_url = url;
+                notes.push(
+                    "STRM import strategy not carried over: network.public_url is overridden to \
+                     empty; set a public URL first, then switch Settings → Imports to STRM"
+                        .to_owned(),
+                );
+            }
+            (Some(""), None) => {
+                notes.push(
+                    "STRM import strategy not carried over: network.public_url is overridden to \
+                     empty; set a public URL first, then switch Settings → Imports to STRM"
+                        .to_owned(),
+                );
+            }
+            (Some(_), Some(url)) => {
+                s.network.public_url = url;
+                s.imports.strategy = ImportStrategy::Strm;
+            }
+            (Some(_), None) => {
+                notes.push(
+                    "STRM import strategy not saved because public URL came only from \
+                     INFINIDYSK__NETWORK__PUBLIC_URL; save a public URL under Settings → Network \
+                     then switch Settings → Imports to STRM"
+                        .to_owned(),
+                );
+            }
+            (None, Some(url)) => {
+                notes.push(format!(
+                    "STRM public URL carried over as {url}; update Settings → Network → Public \
+                     URL if media servers reach infinidysk at a different address"
+                ));
+                s.network.public_url = url;
+                s.imports.strategy = ImportStrategy::Strm;
+            }
+            (None, None) => {
+                notes.push(
+                    "STRM import strategy not carried over: set Settings → Network → Public \
+                     URL first, then switch Settings → Imports to STRM"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    if let Some(dir) = cfg
+        .health
+        .library_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        s.imports.library_dirs = vec![crate::config::LibraryDir {
+            path: dir.to_owned(),
+            arr_path: String::new(),
+        }];
+    }
+    let mut quota_used = Vec::new();
+    let mut models = install.model_providers();
+    for (index, p) in models.iter_mut().enumerate() {
+        if p.provider_id.is_nil() {
+            p.provider_id = imported_provider_id(index, p);
+        }
+    }
+    s.providers = providers(models, &mut quota_used, &mut notes);
+    s.arr_instances = arr_instances(cfg.model_arr_instances(), &mut notes);
+    if cfg.readarr_count() > 0 {
+        notes.push(format!(
+            "Readarr ({} instance(s)) not carried over: infinidysk no longer supports Readarr; \
+             add Chaptarr under Settings → Automation → Arr instances instead",
+            cfg.readarr_count()
+        ));
+    }
+    keep_valid(&mut s, &mut notes, default_cache_dir);
+    notes.push(
+        "accounts are not carried over from altmount; create the admin account on first visit"
+            .to_owned(),
+    );
+    Upgrade {
+        settings: s,
+        webdav_hash: None,
+        quota_used,
+        notes,
+    }
+}
+
+/// Derive a missing provider UUID from its place and endpoint,
+/// so a resumed import finds the quota counters an earlier attempt stored.
+fn imported_provider_id(index: usize, p: &infinidysk_import::Provider) -> Uuid {
+    const NAMESPACE: Uuid = uuid::uuid!("6a5466b0-ecd4-4895-a6fd-113348ba3887");
+    let key = format!(
+        "{index}/{}/{}/{}",
+        p.host.to_ascii_lowercase(),
+        p.port,
+        p.user
+    );
+    Uuid::new_v5(&NAMESPACE, key.as_bytes())
+}
+
 /// The survey of the C# `/config` at `config` plus the settings it would become, as
 /// text without secrets or usernames.
 pub async fn report(
@@ -702,6 +894,299 @@ pub async fn report(
     let survey = infinidysk_import::survey_with_progress(config, progress).await?;
     let cs = Config::read(config, std::env::vars()).await?;
     describe(&survey, &cs, &settings(&cs, default_cache_dir)?)
+}
+
+const SOURCE_USAGE: &str = "usage: import-report --from altmount <folder> [--seen-as <path>]\n\
+    usage: import-report --from decypharr <folder> [--library-dir <folder>]...\n\
+    For altmount, <folder> holds config.yaml and --seen-as is what altmount called it (default /config).\n\
+    For decypharr, <folder> holds config.json, db/, and usenet/meta/; pass --library-dir to inspect symlinks.";
+
+const ROLLBACK_USAGE: &str = "usage: import-rollback --to decypharr [--decypharr-dir <folder> --decypharr-url <origin>] [--dry-run] [--library-dir <folder>]...\n\
+    usage: import-rollback --to altmount [--dry-run] \
+    [--altmount-key <key> | --altmount-dir <folder> [--seen-as <path>]] \
+    [--library-dir <folder>]...\n\
+    Rebuilds altmount path-based symlinks and /api/files/stream .strm files from legacy_paths.\n\
+    Stop infinidysk first unless using --dry-run.";
+
+/// `import-rollback --to <target> …`: reverses swept native pointers back into another
+/// app's format using persisted `legacy_paths`.
+pub async fn source_rollback(args: &[String]) -> anyhow::Result<String> {
+    let opts = parse_rollback_args(args)?;
+    let setting = crate::app::config_dir_from_env()?;
+    let boot = crate::app::Boot::from_env(setting.as_deref())?;
+    let _lock = if opts.dry_run {
+        None
+    } else {
+        match crate::instance::InstanceLock::try_acquire(&boot.home) {
+            Ok(crate::instance::Attempt::Acquired(lock)) => Some(lock),
+            Ok(crate::instance::Attempt::Busy(_)) => {
+                anyhow::bail!(
+                    "another infinidysk is running on {}; stop infinidysk before running import-rollback",
+                    boot.home.display()
+                );
+            }
+            Err(crate::instance::Error::Open { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(error) => {
+                anyhow::bail!(
+                    "cannot lock {} before rollback: {error}",
+                    boot.home.display()
+                );
+            }
+        }
+    };
+    if let Some(path) = crate::app::sqlite_path(&boot.database_url) {
+        anyhow::ensure!(
+            path.is_file(),
+            "no infinidysk database at {}; check INFINIDYSK_CONFIG_DIR",
+            path.display()
+        );
+    }
+    let db = Db::connect(&boot.database_url).await?;
+    let default_cache_dir = boot.home.join("cache").display().to_string();
+    let store = ConfigStore::load_in(db.clone(), std::env::vars(), default_cache_dir).await?;
+    let mut opts = opts;
+    opts.owner = (boot.uid, boot.gid);
+    let report = crate::library::rollback_imported(&db, store.settings(), &opts).await?;
+    db.close().await;
+    // A partial rollback fails the command, so a script sees it; the report still prints.
+    anyhow::ensure!(
+        report.errors == 0,
+        "{report}could not restore {} pointers:\n  {}",
+        report.errors,
+        report.failures.join("\n  ")
+    );
+    Ok(report.to_string())
+}
+
+fn parse_rollback_args(args: &[String]) -> anyhow::Result<crate::library::RollbackOptions> {
+    let mut target: Option<&str> = None;
+    let mut opts = crate::library::RollbackOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--to" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    anyhow::bail!(ROLLBACK_USAGE);
+                };
+                target = Some(val.as_str());
+            }
+            "--dry-run" => {
+                opts.dry_run = true;
+            }
+            "--decypharr-dir" | "--decypharr-url" => {
+                let dir = args[i] == "--decypharr-dir";
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    anyhow::bail!(ROLLBACK_USAGE)
+                };
+                if dir {
+                    opts.decypharr_dir = Some(value.into());
+                } else {
+                    opts.decypharr_url = Some(value.clone());
+                }
+            }
+            "--altmount-key" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    anyhow::bail!(ROLLBACK_USAGE);
+                };
+                opts.altmount_key = Some(val.clone());
+            }
+            "--altmount-dir" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    anyhow::bail!(ROLLBACK_USAGE);
+                };
+                opts.altmount_dir = Some(PathBuf::from(val));
+            }
+            "--seen-as" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    anyhow::bail!(ROLLBACK_USAGE);
+                };
+                opts.seen_as = Some(PathBuf::from(val));
+            }
+            "--library-dir" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    anyhow::bail!(ROLLBACK_USAGE);
+                };
+                opts.library_dirs.push(PathBuf::from(val));
+            }
+            _ => anyhow::bail!(ROLLBACK_USAGE),
+        }
+        i += 1;
+    }
+    let Some(target) = target else {
+        anyhow::bail!(ROLLBACK_USAGE);
+    };
+    if target.eq_ignore_ascii_case("decypharr") {
+        anyhow::ensure!(
+            opts.altmount_key.is_none() && opts.altmount_dir.is_none() && opts.seen_as.is_none(),
+            ROLLBACK_USAGE
+        );
+        opts.source = PathSource::Decypharr;
+    } else {
+        anyhow::ensure!(
+            target.eq_ignore_ascii_case("altmount"),
+            "unknown rollback target. Choose altmount or decypharr"
+        );
+    }
+    anyhow::ensure!(
+        (opts.decypharr_dir.is_none() && opts.decypharr_url.is_none())
+            || (opts.source == PathSource::Decypharr
+                && opts.decypharr_dir.is_some()
+                && opts.decypharr_url.is_some()),
+        ROLLBACK_USAGE
+    );
+    anyhow::ensure!(
+        !(opts.altmount_key.is_some() && opts.altmount_dir.is_some()),
+        "pass either --altmount-key or --altmount-dir, not both"
+    );
+    anyhow::ensure!(
+        opts.seen_as.is_none() || opts.altmount_dir.is_some(),
+        "--seen-as is only valid with --altmount-dir"
+    );
+    Ok(opts)
+}
+
+#[cfg(test)]
+mod rollback_arg_tests {
+    use super::*;
+
+    #[test]
+    fn parses_rollback_flags_and_rejects_conflicts() {
+        let s = |list: &[&str]| list.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let opts = parse_rollback_args(&s(&[
+            "--to",
+            "altmount",
+            "--dry-run",
+            "--altmount-dir",
+            "/mnt/am",
+            "--seen-as",
+            "/cfg",
+            "--library-dir",
+            "/lib/tv",
+            "--library-dir",
+            "/lib/movies",
+        ]))
+        .unwrap();
+        assert!(opts.dry_run);
+        assert_eq!(opts.altmount_dir.as_deref(), Some(Path::new("/mnt/am")));
+        assert_eq!(opts.seen_as.as_deref(), Some(Path::new("/cfg")));
+        assert_eq!(
+            opts.library_dirs,
+            vec![PathBuf::from("/lib/tv"), PathBuf::from("/lib/movies")]
+        );
+
+        let dp = parse_rollback_args(&s(&["--to", "decypharr", "--dry-run"])).unwrap();
+        assert_eq!(dp.source, PathSource::Decypharr);
+        assert!(dp.dry_run);
+        assert!(parse_rollback_args(&s(&["--to", "decypharr", "--altmount-key", "k"])).is_err());
+        let mut signed = s(&["--to", "decypharr", "--decypharr-dir", "/source"]);
+        assert!(parse_rollback_args(&signed).is_err());
+        signed.extend(s(&["--decypharr-url", "https://old.example"]));
+        let opts = parse_rollback_args(&signed).unwrap();
+        assert_eq!(opts.decypharr_dir.as_deref(), Some(Path::new("/source")));
+        assert_eq!(opts.decypharr_url.as_deref(), Some("https://old.example"));
+        signed[1] = "altmount".into();
+        assert!(parse_rollback_args(&signed).is_err());
+        assert!(parse_rollback_args(&s(&[])).is_err());
+        assert!(parse_rollback_args(&s(&["--to", "other"])).is_err());
+        assert!(
+            parse_rollback_args(&s(&[
+                "--to",
+                "altmount",
+                "--altmount-key",
+                "k",
+                "--altmount-dir",
+                "/d",
+            ]))
+            .is_err()
+        );
+        assert!(parse_rollback_args(&s(&["--to", "altmount", "--seen-as", "/cfg"])).is_err());
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SourceReportArgs {
+    Altmount {
+        dir: PathBuf,
+        seen_as: PathBuf,
+    },
+    Decypharr {
+        dir: PathBuf,
+        library_dirs: Vec<PathBuf>,
+    },
+}
+
+fn parse_source_report_args(args: &[String]) -> anyhow::Result<SourceReportArgs> {
+    let (source, dir, rest) = match args {
+        [source, dir, rest @ ..] => (source.as_str(), PathBuf::from(dir), rest),
+        _ => anyhow::bail!(SOURCE_USAGE),
+    };
+    if source.eq_ignore_ascii_case("altmount") {
+        let seen_as = match rest {
+            [] => PathBuf::from(infinidysk_import::altmount::DEFAULT_SEEN_AS),
+            [flag, path] if flag == "--seen-as" => PathBuf::from(path),
+            _ => anyhow::bail!(SOURCE_USAGE),
+        };
+        return Ok(SourceReportArgs::Altmount { dir, seen_as });
+    }
+    if source.eq_ignore_ascii_case("decypharr") {
+        let mut library_dirs = Vec::new();
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == "--library-dir" {
+                i += 1;
+                let Some(val) = rest.get(i) else {
+                    anyhow::bail!(SOURCE_USAGE);
+                };
+                library_dirs.push(PathBuf::from(val));
+            } else {
+                anyhow::bail!(SOURCE_USAGE);
+            }
+            i += 1;
+        }
+        return Ok(SourceReportArgs::Decypharr { dir, library_dirs });
+    }
+    anyhow::bail!("unknown source {source:?}; supported sources are altmount and decypharr");
+}
+
+/// `import-report --from <source> …`: the survey of another app's install, as text without
+/// secrets or names. `args` follow `--from`.
+pub async fn source_report(
+    args: &[String],
+    progress: impl Fn(infinidysk_import::Progress),
+) -> anyhow::Result<String> {
+    match parse_source_report_args(args)? {
+        SourceReportArgs::Altmount { dir, seen_as } => {
+            eprintln!(
+                "Reading the altmount install in {}. A large install takes a few minutes; the report prints when done.",
+                dir.display()
+            );
+            let survey = infinidysk_import::altmount::survey(&dir, &seen_as, progress).await?;
+            Ok(survey.to_string())
+        }
+        SourceReportArgs::Decypharr { dir, library_dirs } => {
+            eprintln!(
+                "Reading the Decypharr install in {}. A large install takes a few minutes; the report prints when done.",
+                dir.display()
+            );
+            let survey = infinidysk_import::decypharr::survey_with_library_dirs(
+                &dir,
+                &library_dirs,
+                progress,
+            )
+            .await?;
+            Ok(survey.to_string())
+        }
+    }
 }
 
 /// `import-report`'s progress lines: the first, one every 5 seconds, and the last once.
@@ -728,8 +1213,111 @@ impl ReportProgress {
 
 /// Config key: `"started"` while an import from C# runs, `"done"` once it finished.
 const STATE_KEY: &str = "upgrade.state";
+/// Environment variable that explicitly requests an import from another app:
+/// `INFINIDYSK_IMPORT_FROM=altmount:<folder>`.
+pub const IMPORT_FROM_VAR: &str = "INFINIDYSK_IMPORT_FROM";
+/// Optional path altmount saw its config folder as (defaults to `/config`).
+pub const IMPORT_SEEN_AS_VAR: &str = "INFINIDYSK_IMPORT_SEEN_AS";
+/// Optional read-only mount of altmount's staged queue folder (normally `/tmp/.altmount-queue`).
+pub const IMPORT_QUEUE_DIR_VAR: &str = "INFINIDYSK_IMPORT_QUEUE_DIR";
+/// Config key: `"started"` while an altmount import runs, `"done"` once it finished.
+pub const ALTMOUNT_STATE_KEY: &str = "upgrade.altmount_state";
+/// Config key: stable source fingerprint recorded with `"started"` so a resumed import
+/// only continues from the same altmount installation (even if remounted at another path).
+pub const ALTMOUNT_SOURCE_KEY: &str = "upgrade.altmount_source";
+/// Config key: compatibility flag and counter for altmount's old path-based symlinks.
+pub const ALTMOUNT_PATHS_KEY: &str = "upgrade.altmount_paths";
+/// Config key: compatibility flag and counter for altmount's old `/api/files/stream` STRM URLs.
+pub const ALTMOUNT_STRM_KEY: &str = "upgrade.altmount_strm";
 /// Config key: what the import carried over and what it left behind, as text.
 pub const REPORT_KEY: &str = "upgrade.report";
+
+/// Only one external source can import into a fresh database. Both use the
+/// same lookup-only VFS index, with independent state and sweep keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PathSource {
+    #[default]
+    Altmount,
+    Decypharr,
+}
+
+impl PathSource {
+    pub(crate) fn from_config(config: &[(String, String)]) -> Self {
+        if config
+            .iter()
+            .any(|(k, _)| k == DECYPHARR_PATHS_KEY || k == DECYPHARR_STRM_KEY)
+        {
+            Self::Decypharr
+        } else {
+            Self::Altmount
+        }
+    }
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Altmount => ALTMOUNT_PATHS_KEY,
+            Self::Decypharr => DECYPHARR_PATHS_KEY,
+        }
+    }
+    pub(crate) const fn strm_key(self) -> &'static str {
+        match self {
+            Self::Altmount => ALTMOUNT_STRM_KEY,
+            Self::Decypharr => DECYPHARR_STRM_KEY,
+        }
+    }
+    pub(crate) const fn strm_sweep_key(self) -> &'static str {
+        match self {
+            Self::Altmount => "library.altmount_strm_sweep",
+            Self::Decypharr => "library.decypharr_strm_sweep",
+        }
+    }
+    pub(crate) const fn sweep_key(self) -> &'static str {
+        match self {
+            Self::Altmount => "library.altmount_paths_sweep",
+            Self::Decypharr => "library.decypharr_paths_sweep",
+        }
+    }
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Altmount => "altmount",
+            Self::Decypharr => "Decypharr",
+        }
+    }
+}
+
+/// Saved compatibility state for imported path-based symlinks (`legacy_paths`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AltmountPaths {
+    pub mount_dir: String,
+    pub uses: u64,
+    pub last_used_ms: Option<i64>,
+}
+
+/// Schema version for [`AltmountStrm`]:
+/// - `0` (absent field): pre-Phase 3 builds storing single-hashed `sha256(api_key)`
+/// - `1`: stores `sha256(download_key)` (`sha256(sha256(api_key))`)
+pub const ALTMOUNT_STRM_VERSION: u8 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecypharrExport {
+    pub path: String,
+    pub route: String,
+}
+
+/// Saved compatibility state for altmount's `/api/files/stream` STRM URLs.
+/// Stores lowercase hex SHA-256 verifiers of altmount's `download_key`
+/// (`sha256(sha256(api_key))`), never raw API keys or replayable `download_key` tokens.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AltmountStrm {
+    #[serde(default)]
+    pub version: u8,
+    /// Original altmount origin or Decypharr URL base.
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decypharr_export: Option<DecypharrExport>,
+    pub key_hashes: Vec<String>,
+    pub uses: u64,
+    pub last_used_ms: Option<i64>,
+}
 /// What `import-report` prints for a 1.x install on PostgreSQL.
 const POSTGRES_REPORT: &str = "This 1.x install keeps its data in PostgreSQL. import-report reads only \
     1.x installs on SQLite.\nStart 2.x with DATABASE_PROVIDER and DATABASE_CONNECTION_STRING set as \
@@ -756,17 +1344,15 @@ pub struct LegacyStrm {
     pub last_used_ms: Option<i64>,
 }
 
+/// How often [`legacy_strm`]'s task adds the counted uses to [`LEGACY_STRM_KEY`].
+const LEGACY_STRM_SAVE_EVERY: Duration = Duration::from_secs(60);
+
 /// On an install imported from C#, the counter `/view` bumps for each STRM key in C#'s
-/// earlier form, with a task adding its uses to [`LEGACY_STRM_KEY`] every minute.
-// ponytail: uses in the last minute before a shutdown are not saved; the count only
-// decides when the form retires.
-pub async fn legacy_strm(db: &Db) -> Option<Arc<AtomicU64>> {
-    let stored = |config: Vec<(String, String)>| {
-        config
-            .into_iter()
-            .find(|(k, _)| k == LEGACY_STRM_KEY)
-            .map(|(_, v)| serde_json::from_str::<LegacyStrm>(&v).unwrap_or_default())
-    };
+/// earlier form, with a task adding its uses to [`LEGACY_STRM_KEY`] every minute and once
+/// more at shutdown ([`LegacyStrmSaver::finish`]).
+// ponytail: a crash loses the uses since the last save, at most a minute of them; the
+// count only decides when the form retires.
+pub async fn legacy_strm(db: &Db) -> Option<(Arc<AtomicU64>, LegacyStrmSaver)> {
     let config = match db.config().await {
         Ok(config) => config,
         Err(error) => {
@@ -774,33 +1360,366 @@ pub async fn legacy_strm(db: &Db) -> Option<Arc<AtomicU64>> {
             return None;
         }
     };
-    stored(config)?;
-    let uses = Arc::new(AtomicU64::new(0));
-    let (counter, db) = (Arc::clone(&uses), db.clone());
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-        loop {
-            tick.tick().await;
-            let n = counter.swap(0, Ordering::Relaxed);
-            if n == 0 {
-                continue;
-            }
-            let writing = db.write_permit().await;
-            let saved = async {
-                let mut state = stored(db.config().await?).unwrap_or_default();
-                state.uses += n;
-                state.last_used_ms = Some(infinidysk_db::now_ms());
-                let value = serde_json::to_string(&state).unwrap_or_default();
-                db.write_config(&[(LEGACY_STRM_KEY, &value)], &[]).await
-            };
-            if let Err(error) = saved.await {
-                counter.fetch_add(n, Ordering::Relaxed);
-                tracing::warn!(reason = %error, "could not save C# STRM key use");
-            }
-            drop(writing);
-        }
+    stored_legacy_strm(config)?;
+    Some(spawn_use_saver(db, "C# STRM key", |db, counter| {
+        Box::pin(async move { save_legacy_strm(&db, &counter).await })
+    }))
+}
+
+/// The counter `Vfs::lookup` bumps for each file resolved through `legacy_paths`,
+/// flushed to the owning import source every minute and
+/// once more at shutdown.
+pub(crate) async fn imported_paths(
+    db: &Db,
+) -> Result<(PathSource, Option<(Arc<AtomicU64>, LegacyStrmSaver)>), infinidysk_db::Error> {
+    let config = db.config().await?;
+    let source = PathSource::from_config(&config);
+    let saver = stored_imported_paths(config).map(|_| {
+        spawn_use_saver(db, "imported legacy path", move |db, counter| {
+            Box::pin(async move { save_imported_paths(&db, &counter, source).await })
+        })
     });
-    Some(uses)
+    Ok((source, saver))
+}
+
+/// On an install imported from altmount with STRM key hashes, the access state and usage
+/// saver for `/api/files/stream`, flushed to [`ALTMOUNT_STRM_KEY`] every minute and once
+/// more at shutdown.
+pub async fn altmount_strm(db: &Db) -> Option<(infinidysk_webdav::AltmountStrm, LegacyStrmSaver)> {
+    let config = match db.config().await {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(reason = %error, "reading the altmount STRM state failed");
+            return None;
+        }
+    };
+    let source = PathSource::from_config(&config);
+    let mut state = stored_altmount_strm(config)?;
+    let decypharr = if source == PathSource::Decypharr {
+        match infinidysk_webdav::DecypharrStreams::load(
+            db,
+            &state.origin,
+            state.decypharr_export.as_ref().map(|e| e.route.as_str()),
+        )
+        .await
+        {
+            Ok(streams) => Some(Arc::new(streams)),
+            Err(error) => {
+                tracing::warn!(reason = %error, "could not load Decypharr STRM verifiers");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    if decypharr.is_none() && state.key_hashes.is_empty() {
+        return None;
+    }
+    if decypharr.is_none() && state.version < ALTMOUNT_STRM_VERSION {
+        let mut upgraded = None;
+        let writing = db.write_permit().await;
+        let res = db
+            .update_config_entry(ALTMOUNT_STRM_KEY, |current| {
+                let mut stored = match serde_json::from_str::<AltmountStrm>(current) {
+                    Ok(s) => s,
+                    Err(error) => {
+                        tracing::warn!(reason = %error, "stored altmount STRM state is invalid");
+                        return None;
+                    }
+                };
+                if stored.version >= ALTMOUNT_STRM_VERSION {
+                    upgraded = Some(stored);
+                    return None;
+                }
+                let mut hashes = Vec::with_capacity(stored.key_hashes.len());
+                for h in &stored.key_hashes {
+                    let trimmed = h.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let verifier = sha256_hex(trimmed);
+                    if !hashes.contains(&verifier) {
+                        hashes.push(verifier);
+                    }
+                }
+                stored.key_hashes = hashes;
+                stored.version = ALTMOUNT_STRM_VERSION;
+                let json = serde_json::to_string(&stored).ok()?;
+                upgraded = Some(stored);
+                Some(json)
+            })
+            .await;
+        drop(writing);
+        match res {
+            Ok(_) => match upgraded {
+                Some(converted) => state = converted,
+                None => return None,
+            },
+            Err(error) => {
+                tracing::warn!(reason = %error, "upgrading altmount STRM key verifiers failed");
+                return None;
+            }
+        }
+        if state.key_hashes.is_empty() {
+            return None;
+        }
+    }
+    let (uses, saver) = spawn_use_saver(db, "imported STRM", move |db, counter| {
+        Box::pin(async move { save_altmount_strm(&db, &counter, source).await })
+    });
+    Some((
+        infinidysk_webdav::AltmountStrm {
+            decypharr,
+            key_hashes: state.key_hashes,
+            uses,
+        },
+        saver,
+    ))
+}
+
+fn sha256_hex(s: &str) -> String {
+    let digest = Sha256::digest(s.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn spawn_use_saver<F>(db: &Db, what: &'static str, save: F) -> (Arc<AtomicU64>, LegacyStrmSaver)
+where
+    F: Fn(Db, Arc<AtomicU64>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + 'static,
+{
+    let uses = Arc::new(AtomicU64::new(0));
+    let stop = CancellationToken::new();
+    let task = {
+        let (counter, db, stop) = (Arc::clone(&uses), db.clone(), stop.clone());
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + LEGACY_STRM_SAVE_EVERY;
+            let mut tick = tokio::time::interval_at(start, LEGACY_STRM_SAVE_EVERY);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = tick.tick() => save(db.clone(), Arc::clone(&counter)).await,
+                }
+            }
+            save(db, counter).await;
+        })
+    };
+    (uses, LegacyStrmSaver { what, stop, task })
+}
+
+/// The task that periodically flushes a legacy-compatibility usage counter to `config`.
+/// Dropping it without [`finish`](Self::finish) (an early return during startup) aborts
+/// the task without a final save, so the task never outlives its owner.
+pub struct LegacyStrmSaver {
+    what: &'static str,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LegacyStrmSaver {
+    /// Saves the uses counted since the last save and stops the task. Call it once no
+    /// request can count a use anymore and before the database closes. Gives up after
+    /// `within`, so shutdown does not hang on the database.
+    pub async fn finish(mut self, within: Duration) {
+        self.stop.cancel();
+        if tokio::time::timeout(within, &mut self.task).await.is_err() {
+            // `Drop` aborts the task.
+            tracing::warn!(
+                what = self.what,
+                reason = "the database did not answer in time",
+                "legacy compatibility uses since the last save are not saved"
+            );
+        }
+    }
+}
+
+impl Drop for LegacyStrmSaver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The saved [`LegacyStrm`] state in `config`; `None` on installs not imported from C#.
+fn stored_legacy_strm(config: Vec<(String, String)>) -> Option<LegacyStrm> {
+    config
+        .into_iter()
+        .find(|(k, _)| k == LEGACY_STRM_KEY)
+        .map(|(_, v)| serde_json::from_str::<LegacyStrm>(&v).unwrap_or_default())
+}
+
+/// The saved [`AltmountPaths`] state in `config`; `None` when absent or corrupt.
+fn stored_imported_paths(config: Vec<(String, String)>) -> Option<AltmountPaths> {
+    let source = PathSource::from_config(&config);
+    let (_, v) = config.into_iter().find(|(k, _)| k == source.key())?;
+    match serde_json::from_str::<AltmountPaths>(&v) {
+        Ok(state) => Some(state),
+        Err(error) => {
+            tracing::warn!(
+                reason = %error,
+                "stored imported path state is invalid"
+            );
+            None
+        }
+    }
+}
+
+/// The saved [`AltmountStrm`] state in `config`; `None` when absent or corrupt.
+fn stored_altmount_strm(config: Vec<(String, String)>) -> Option<AltmountStrm> {
+    let key = PathSource::from_config(&config).strm_key();
+    let (_, v) = config.into_iter().find(|(k, _)| k == key)?;
+    match serde_json::from_str::<AltmountStrm>(&v) {
+        Ok(state) => Some(state),
+        Err(error) => {
+            tracing::warn!(
+                reason = %error,
+                "stored altmount STRM state is invalid"
+            );
+            None
+        }
+    }
+}
+
+/// Adds the uses in `counter` to [`LEGACY_STRM_KEY`] in one atomic write transaction;
+/// skips if the flag was retired and keeps the count in `counter` on database error.
+async fn save_legacy_strm(db: &Db, counter: &AtomicU64) {
+    let n = counter.swap(0, Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    let writing = db.write_permit().await;
+    let saved = db
+        .update_config_entry(LEGACY_STRM_KEY, |current| {
+            let mut state = serde_json::from_str::<LegacyStrm>(current).unwrap_or_default();
+            state.uses = state.uses.saturating_add(n);
+            state.last_used_ms = Some(infinidysk_db::now_ms());
+            serde_json::to_string(&state).ok()
+        })
+        .await;
+    if let Err(error) = saved {
+        counter.fetch_add(n, Ordering::Relaxed);
+        tracing::warn!(reason = %error, "could not save C# STRM key use");
+    }
+    drop(writing);
+}
+
+/// Held while an altmount use counter is flushed and by every reader that judges those
+/// uses (retirement, the library view). A flush takes the hits out of its counter before
+/// it commits them, so without this lock a reader could see them in neither place.
+/// Take it after `db.write_permit()`, never before.
+pub(crate) static ALTMOUNT_USES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Extracts and zeroes the lower-63-bit pending hit count without disturbing
+/// [`infinidysk_webdav::ALTMOUNT_RETIRED_BIT`].
+fn take_altmount_uses(counter: &AtomicU64) -> u64 {
+    let mut taken = 0;
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        let count = v & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT;
+        if count == 0 {
+            return None;
+        }
+        taken = count;
+        Some(v & infinidysk_webdav::ALTMOUNT_RETIRED_BIT)
+    });
+    taken
+}
+
+/// Returns pending hits to the lower-63-bit counter after a failed DB flush, preserving
+/// [`infinidysk_webdav::ALTMOUNT_RETIRED_BIT`].
+fn restore_altmount_uses(counter: &AtomicU64, n: u64) {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        let retired = v & infinidysk_webdav::ALTMOUNT_RETIRED_BIT;
+        let count = (v & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT)
+            .saturating_add(n)
+            .min(infinidysk_webdav::ALTMOUNT_RETIRED_BIT - 1);
+        Some(retired | count)
+    });
+}
+
+/// Adds the uses in `counter` to the active path flag in one atomic write transaction;
+/// skips if the flag was retired and keeps the count in `counter` on database error.
+async fn save_imported_paths(db: &Db, counter: &AtomicU64, source: PathSource) {
+    if counter.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT == 0 {
+        return;
+    }
+    let writing = db.write_permit().await;
+    let uses = ALTMOUNT_USES.lock().await;
+    flush_imported_paths(db, counter, source).await;
+    drop(uses);
+    drop(writing);
+}
+
+/// Like [`save_imported_paths`], for callers that already hold `db.write_permit()` and
+/// [`ALTMOUNT_USES`].
+pub(crate) async fn flush_imported_paths(db: &Db, counter: &AtomicU64, source: PathSource) {
+    let n = take_altmount_uses(counter);
+    if n == 0 {
+        return;
+    }
+    let saved = db
+        .update_config_entry(source.key(), |current| {
+            let mut state = match serde_json::from_str::<AltmountPaths>(current) {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::warn!(
+                        reason = %error,
+                        "stored imported path state is invalid"
+                    );
+                    return None;
+                }
+            };
+            state.uses = state.uses.saturating_add(n);
+            state.last_used_ms = Some(infinidysk_db::now_ms());
+            serde_json::to_string(&state).ok()
+        })
+        .await;
+    if let Err(error) = saved {
+        restore_altmount_uses(counter, n);
+        tracing::warn!(reason = %error, "could not save imported path use");
+    }
+}
+
+/// Adds the uses in `counter` to [`ALTMOUNT_STRM_KEY`] in one atomic write transaction;
+/// skips if the flag was retired and keeps the count in `counter` on database error.
+async fn save_altmount_strm(db: &Db, counter: &AtomicU64, source: PathSource) {
+    if counter.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT == 0 {
+        return;
+    }
+    let writing = db.write_permit().await;
+    let uses = ALTMOUNT_USES.lock().await;
+    flush_altmount_strm(db, counter, source).await;
+    drop(uses);
+    drop(writing);
+}
+
+/// Like [`save_altmount_strm`], for callers that already hold `db.write_permit()` and
+/// [`ALTMOUNT_USES`].
+pub(crate) async fn flush_altmount_strm(db: &Db, counter: &AtomicU64, source: PathSource) {
+    let n = take_altmount_uses(counter);
+    if n == 0 {
+        return;
+    }
+    let saved = db
+        .update_config_entry(source.strm_key(), |current| {
+            let mut state = match serde_json::from_str::<AltmountStrm>(current) {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::warn!(reason = %error, "stored altmount STRM state is invalid");
+                    return None;
+                }
+            };
+            state.uses = state.uses.saturating_add(n);
+            state.last_used_ms = Some(infinidysk_db::now_ms());
+            serde_json::to_string(&state).ok()
+        })
+        .await;
+    if let Err(error) = saved {
+        restore_altmount_uses(counter, n);
+        tracing::warn!(reason = %error, "could not save altmount STRM use");
+    }
 }
 
 /// Imports the C# install whose `/config` is `config` when this database is new, or
@@ -810,21 +1729,166 @@ pub async fn import(db: &Db, config: &Path) -> anyhow::Result<()> {
     import_with_progress(db, config, &vars, crate::config::DEFAULT_CACHE_DIR, |_| {}).await
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ImportPlan {
+    None,
+    CSharp,
+    Decypharr {
+        dir: PathBuf,
+    },
+    Altmount {
+        dir: PathBuf,
+        seen_as: PathBuf,
+    },
+    /// An interrupted import cannot resume until the admin restores its source.
+    ResumeBlocked(String),
+}
+
+fn env_var<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    vars.iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_import_from(
+    vars: &[(String, String)],
+) -> anyhow::Result<Option<(SourceKind, PathBuf, PathBuf)>> {
+    let Some(raw) = env_var(vars, IMPORT_FROM_VAR) else {
+        return Ok(None);
+    };
+    let Some((source, path)) = raw.split_once(':') else {
+        anyhow::bail!(
+            "{IMPORT_FROM_VAR} must be formatted as altmount:<folder> or decypharr:<folder>"
+        );
+    };
+    let path = path.trim();
+    let kind = if source.eq_ignore_ascii_case("altmount") {
+        SourceKind::Altmount
+    } else if source.eq_ignore_ascii_case("decypharr") {
+        SourceKind::Decypharr
+    } else {
+        anyhow::bail!(
+            "unknown source in {IMPORT_FROM_VAR}; supported sources are altmount and decypharr"
+        )
+    };
+    anyhow::ensure!(
+        !path.is_empty(),
+        "{IMPORT_FROM_VAR} must include the path to the source folder"
+    );
+    let seen_as =
+        env_var(vars, IMPORT_SEEN_AS_VAR).unwrap_or(infinidysk_import::altmount::DEFAULT_SEEN_AS);
+    Ok(Some((kind, PathBuf::from(path), PathBuf::from(seen_as))))
+}
+
+/// Decides which one-time import (if any) must run at startup.
+async fn import_plan(
+    db: &Db,
+    config: &Path,
+    vars: &[(String, String)],
+) -> anyhow::Result<ImportPlan> {
+    let rows = db.config().await?;
+    let cs_state = rows
+        .iter()
+        .find(|(k, _)| k == STATE_KEY)
+        .map(|(_, v)| v.as_str());
+    let am_state = rows
+        .iter()
+        .find(|(k, _)| k == ALTMOUNT_STATE_KEY)
+        .map(|(_, v)| v.as_str());
+
+    let dp_state = rows
+        .iter()
+        .find(|(k, _)| k == DECYPHARR_STATE_KEY)
+        .map(|(_, v)| v.as_str());
+    if dp_state == Some("\"started\"") {
+        return Ok(match parse_import_from(vars) {
+            Ok(Some((SourceKind::Decypharr, dir, _))) => ImportPlan::Decypharr { dir },
+            _ => ImportPlan::ResumeBlocked(format!(
+                "restore {IMPORT_FROM_VAR}=decypharr:<folder> and the original read-only source to finish the interrupted Decypharr import"
+            )),
+        });
+    }
+    if am_state == Some("\"started\"") {
+        return match parse_import_from(vars) {
+            Ok(Some((SourceKind::Altmount, dir, seen_as))) => {
+                Ok(ImportPlan::Altmount { dir, seen_as })
+            }
+            Ok(_) => Ok(ImportPlan::ResumeBlocked(format!(
+                "an interrupted altmount import must finish before starting normally; \
+                 restore {IMPORT_FROM_VAR}=altmount:<folder> and the read-only mount, then retry"
+            ))),
+            Err(error) => Ok(ImportPlan::ResumeBlocked(error.to_string())),
+        };
+    }
+    if let Some(state) = cs_state
+        && state != "\"done\""
+    {
+        return Ok(ImportPlan::CSharp);
+    }
+    if dp_state == Some("\"done\"") {
+        if env_var(vars, IMPORT_FROM_VAR).is_some() {
+            tracing::warn!(
+                reason = "Decypharr import already completed",
+                "remove INFINIDYSK_IMPORT_FROM and the read-only source mount"
+            );
+        }
+        return Ok(ImportPlan::None);
+    }
+    if am_state == Some("\"done\"") {
+        if env_var(vars, IMPORT_FROM_VAR).is_some() {
+            tracing::warn!(
+                var = IMPORT_FROM_VAR,
+                "altmount import already completed; remove INFINIDYSK_IMPORT_FROM and the read-only mount"
+            );
+        }
+        return Ok(ImportPlan::None);
+    }
+    if cs_state == Some("\"done\"") {
+        anyhow::ensure!(
+            env_var(vars, IMPORT_FROM_VAR).is_none(),
+            "cannot import another source into a database already imported from C# 1.x; start with a fresh /config"
+        );
+        return Ok(ImportPlan::None);
+    }
+
+    let import_from = parse_import_from(vars)?;
+    let has_csharp = !matches!(infinidysk_import::source(config, vars), Ok(Source::None));
+    if let Some((source, dir, seen_as)) = import_from {
+        anyhow::ensure!(
+            !has_csharp,
+            "both a C# 1.x install in {} and {IMPORT_FROM_VAR} are present; \
+             use a fresh /config for an external import",
+            config.display()
+        );
+        anyhow::ensure!(
+            db.is_fresh().await?,
+            "cannot import into a database that already has data; start with a fresh /config"
+        );
+        return Ok(match source {
+            SourceKind::Decypharr => ImportPlan::Decypharr { dir },
+            SourceKind::Altmount => ImportPlan::Altmount { dir, seen_as },
+            SourceKind::CSharp => ImportPlan::CSharp,
+        });
+    }
+    if !has_csharp {
+        return Ok(ImportPlan::None);
+    }
+    Ok(if db.is_fresh().await? {
+        ImportPlan::CSharp
+    } else {
+        ImportPlan::None
+    })
+}
+
 /// Whether an import runs. An interrupted import always resumes, so a source that
 /// disappeared shows its reason instead of a half-imported start. A 1.x install whose
 /// source cannot be read counts too, so its reason shows on the upgrade screen.
 async fn import_needed(db: &Db, config: &Path, vars: &[(String, String)]) -> anyhow::Result<bool> {
-    let state = db
-        .config()
-        .await?
-        .into_iter()
-        .find_map(|(k, v)| (k == STATE_KEY).then_some(v));
-    match state.as_deref() {
-        Some("\"done\"") => Ok(false),
-        Some(_) => Ok(true),
-        None if matches!(infinidysk_import::source(config, vars), Ok(Source::None)) => Ok(false),
-        None => Ok(db.is_fresh().await?),
-    }
+    Ok(!matches!(
+        import_plan(db, config, vars).await?,
+        ImportPlan::None
+    ))
 }
 
 async fn import_with_progress(
@@ -843,8 +1907,32 @@ async fn import_with_progress(
     {
         infinidysk_import::repair_holds::import(config, db).await?;
     }
-    if !import_needed(db, config, vars).await? {
-        return Ok(());
+    match import_plan(db, config, vars).await? {
+        ImportPlan::None => return Ok(()),
+        ImportPlan::ResumeBlocked(reason) => anyhow::bail!("{reason}"),
+        ImportPlan::Decypharr { dir } => {
+            return Box::pin(decypharr::import(
+                db,
+                &dir,
+                vars,
+                default_cache_dir,
+                progress,
+            ))
+            .await;
+        }
+        ImportPlan::Altmount { dir, seen_as } => {
+            return Box::pin(import_altmount_with_progress(
+                db,
+                config,
+                &dir,
+                &seen_as,
+                vars,
+                default_cache_dir,
+                progress,
+            ))
+            .await;
+        }
+        ImportPlan::CSharp => {}
     }
     tracing::info!(config = %config.display(), "importing or resuming the C# install");
     let from_postgres = match infinidysk_import::source(config, vars)? {
@@ -952,8 +2040,19 @@ async fn import_with_progress(
         provider.pipeline_depth = 1;
         providers.push(provider);
     }
+    // A 1.x install has no provider proxy; one set by variable applies before the
+    // first provider read.
+    let proxy = {
+        let supplied =
+            crate::config::check_supplied(&crate::config::parse_overrides(vars.iter().cloned())?)?
+                .network
+                .provider_proxy;
+        supplied.validate()?;
+        crate::app::provider_proxy(&supplied)?
+    };
     let client = Client::new(crate::app::providers(
         &providers,
+        &proxy,
         &quotas,
         &Arc::new(Bandwidth::new(crate::app::download_limit(
             &upgrade.settings,
@@ -997,6 +2096,16 @@ async fn import_with_progress(
         );
     }
     upgrade.notes.push("Imported history and NZBs are held from daily cleanup until maintenance.imported_retention is explicitly enabled after review.".into());
+    // A resumed import keeps the handoffs an earlier build recorded without a job, and
+    // `HANDOFF_JOBS_KEY` below stops the start-up pass from tying them later. Runs while
+    // the PostgreSQL copy is still staged.
+    let filled = infinidysk_import::fill_handoff_jobs(config, db).await?;
+    if filled > 0 {
+        tracing::info!(
+            files = filled,
+            "tied C# STRM files and symlinks to their jobs"
+        );
+    }
 
     let mut store =
         ConfigStore::load_in(db.clone(), std::iter::empty(), default_cache_dir.to_owned()).await?;
@@ -1021,6 +2130,7 @@ async fn import_with_progress(
     });
     let mut text = describe(&survey, &cs, &upgrade)?;
     text.push_str(&imported.to_string());
+    let running = serde_json::to_string(crate::update::running())?;
     let mut set = vec![
         (STATE_KEY, "\"done\"".to_owned()),
         (REPORT_KEY, serde_json::to_string(&text)?),
@@ -1028,12 +2138,17 @@ async fn import_with_progress(
             LEGACY_STRM_KEY,
             serde_json::to_string(&LegacyStrm::default())?,
         ),
-        (DOWNLOAD_IDS_KEY, "true".to_owned()),
-        (UNOWNED_KEPT_KEY, "true".to_owned()),
-        (SKIPPED_RETRIED_KEY, "true".to_owned()),
+        (HANDOFF_JOBS_KEY, "true".to_owned()),
+        (crate::release_notes::VERSION_KEY, running.clone()),
+        (crate::release_notes::SINCE_KEY, running),
     ];
     if let Some(legacy) = legacy {
         set.push((WEBDAV_KEY, serde_json::to_string(&legacy)?));
+    }
+    // Library links to skipped files look dead. Written with "done", so no maintenance
+    // run sees a finished import without the review.
+    if imported.skipped_count > 0 {
+        set.push((crate::maintenance::DEAD_LINKS_REVIEW_KEY, "true".to_owned()));
     }
     let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
     // Before "done": a later import never runs again to remove it.
@@ -1047,6 +2162,278 @@ async fn import_with_progress(
         "imported the C# install"
     );
     Ok(())
+}
+
+/// Removes the temporary copy of altmount's PostgreSQL database from `/config` on error,
+/// panic, or task cancellation. Call [`Self::remove`] before writing `"done"` so I/O errors
+/// propagate on the normal path.
+struct StagedAltmountGuard<'a>(Option<&'a Path>);
+
+impl<'a> StagedAltmountGuard<'a> {
+    const fn new(config: &'a Path) -> Self {
+        Self(Some(config))
+    }
+
+    fn remove(mut self) -> Result<(), infinidysk_import::altmount::Error> {
+        if let Some(config) = self.0.take() {
+            infinidysk_import::altmount::postgres::remove_staged(config)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedAltmountGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(config) = self.0.take()
+            && let Err(error) = infinidysk_import::altmount::postgres::remove_staged(config)
+        {
+            tracing::warn!(
+                reason = %error,
+                "could not remove the temporary copy of the altmount PostgreSQL database"
+            );
+        }
+    }
+}
+
+async fn import_altmount_with_progress(
+    db: &Db,
+    config: &Path,
+    dir: &Path,
+    seen_as: &Path,
+    vars: &[(String, String)],
+    default_cache_dir: &str,
+    progress: impl Fn(infinidysk_import::Progress) + Sync,
+) -> anyhow::Result<()> {
+    tracing::info!(dir = %dir.display(), "importing or resuming the altmount install");
+    let (staged, staged_guard) = if let Some(dsn) = infinidysk_import::altmount::postgres_dsn(dir)?
+    {
+        let guard = StagedAltmountGuard::new(config);
+        Box::pin(copy_altmount_postgres(
+            config,
+            &dsn,
+            crate::database::LIMITS.stall,
+            &progress,
+        ))
+        .await?;
+        (
+            Some(config.join(infinidysk_import::altmount::postgres::STAGED)),
+            Some(guard),
+        )
+    } else {
+        infinidysk_import::altmount::postgres::remove_staged(config)?;
+        (None, None)
+    };
+    let survey =
+        infinidysk_import::altmount::survey_with_staged(dir, seen_as, staged.as_deref(), &progress)
+            .await?;
+    anyhow::ensure!(
+        survey.supported(),
+        "the altmount database is too old to import; upgrade altmount to migration {} or later first",
+        infinidysk_import::altmount::OLDEST_MIGRATION
+    );
+    anyhow::ensure!(
+        !survey.strategy.eq_ignore_ascii_case("NONE"),
+        "altmount import strategy NONE is not supported; switch altmount to SYMLINK or STRM first"
+    );
+    let install =
+        infinidysk_import::altmount::read_settings_with_staged(dir, seen_as, staged.as_deref())
+            .await?;
+    let source_id =
+        infinidysk_import::altmount::source_id_with_staged(dir, seen_as, staged.as_deref()).await?;
+    let existing_cfg = db.config().await?;
+    let resuming = existing_cfg
+        .iter()
+        .any(|(k, v)| k == ALTMOUNT_STATE_KEY && v == "\"started\"");
+    if resuming {
+        let recorded = existing_cfg
+            .iter()
+            .find(|(k, _)| k == ALTMOUNT_SOURCE_KEY)
+            .and_then(|(_, v)| serde_json::from_str::<String>(v).ok());
+        anyhow::ensure!(
+            recorded.as_deref() == Some(source_id.as_str()),
+            "the altmount folder in {} does not match the installation that started this import; \
+             mount the original altmount folder to finish resuming, or start with a fresh /config",
+            dir.display()
+        );
+    } else {
+        let source_json = serde_json::to_string(&source_id)?;
+        db.write_config(
+            &[
+                (ALTMOUNT_STATE_KEY, "\"started\""),
+                (ALTMOUNT_SOURCE_KEY, &source_json),
+            ],
+            &[],
+        )
+        .await?;
+    }
+
+    let overrides = crate::config::parse_overrides(vars.iter().cloned())?;
+    let supplied = crate::config::check_supplied(&overrides)?;
+    supplied.network.provider_proxy.validate()?;
+    let public_url_override = crate::config::overrides_path(&overrides, &["network", "public_url"])
+        .then_some(supplied.network.public_url.as_str());
+    let upgrade =
+        altmount_settings_with_public_url(&install, default_cache_dir, public_url_override);
+    // Startup applies the variables on top of the saved settings; check that pair now,
+    // before "done" makes the import skip on the next start.
+    if let Err(error) =
+        crate::config::check_saved_with(&upgrade.settings, &overrides, default_cache_dir)
+    {
+        anyhow::bail!(
+            "the settings carried over from altmount do not work with the INFINIDYSK__ \
+             variables that are set ({error}); change or remove that variable and restart \
+             to finish the import"
+        );
+    }
+
+    let providers_overridden = crate::config::overrides_path(&overrides, &["providers"]);
+    let effective_providers = if providers_overridden {
+        &supplied.providers
+    } else {
+        &upgrade.settings.providers
+    };
+    let quotas = Quotas::load(db.clone()).await?;
+    // A resumed import stored these counters with the earlier attempts' probe usage on top
+    // of the source balance; seed only the counters no attempt stored yet.
+    let unseeded: Vec<(Uuid, u64)> = upgrade
+        .quota_used
+        .iter()
+        .filter(|(id, _)| !quotas.tracks(*id))
+        .copied()
+        .collect();
+    quotas.configure(effective_providers);
+    if !providers_overridden {
+        quotas.seed(&unseeded).await;
+    }
+    let proxy = crate::app::provider_proxy(&supplied.network.provider_proxy)?;
+    let client = Client::new(crate::app::providers(
+        effective_providers,
+        &proxy,
+        &quotas,
+        &Arc::new(Bandwidth::new(crate::app::download_limit(
+            &upgrade.settings,
+        ))),
+    )?);
+    let queue_dir = env_var(vars, IMPORT_QUEUE_DIR_VAR).map(PathBuf::from);
+    let imported = infinidysk_import::altmount::apply_with_queue_dir_and_staged(
+        dir,
+        seen_as,
+        queue_dir.as_deref(),
+        staged.as_deref(),
+        db,
+        &client,
+        progress,
+    )
+    .await;
+    drop(client);
+    // Probes downloaded articles; store those bytes, even when the import failed, or the
+    // next attempt reloads the balance from before these probes.
+    quotas.flush().await;
+    let imported = imported?;
+
+    if imported.retryable_failures > 0 {
+        anyhow::bail!(
+            "altmount import paused with {} retryable failure(s) (unreachable provider, \
+             unmounted .altmount-queue folder, or unreadable NZB); {} file(s) already committed — \
+             fix the error and restart to resume",
+            imported.retryable_failures,
+            imported.files
+        );
+    }
+
+    let mut store =
+        ConfigStore::load_in(db.clone(), std::iter::empty(), default_cache_dir.to_owned()).await?;
+    if let Err(error) = store.save(upgrade.settings.clone()).await {
+        anyhow::bail!(
+            "saving the settings carried over from altmount failed ({error}); \
+             fix the configuration (for example, choose a config folder outside the mount path) \
+             and restart to finish the import"
+        );
+    }
+    if providers_overridden && !upgrade.quota_used.is_empty() {
+        quotas.configure(&upgrade.settings.providers);
+        quotas.seed(&upgrade.quota_used).await;
+    }
+    store.generate_missing_secrets().await?;
+
+    let mut text = survey.to_string();
+    if !upgrade.notes.is_empty() {
+        text.push_str("\nNotes:\n");
+        for note in &upgrade.notes {
+            let _ = writeln!(text, "  - {note}");
+        }
+    }
+    text.push_str(&imported.to_string());
+
+    let running = serde_json::to_string(crate::update::running())?;
+    let mut set = vec![
+        (ALTMOUNT_STATE_KEY, "\"done\"".to_owned()),
+        (REPORT_KEY, serde_json::to_string(&text)?),
+        (crate::release_notes::VERSION_KEY, running.clone()),
+        (crate::release_notes::SINCE_KEY, running),
+    ];
+    let mount_dir = install.config.mount_dir().trim_end_matches('/').to_owned();
+    if !mount_dir.is_empty() || db.has_legacy_paths().await? {
+        set.push((
+            ALTMOUNT_PATHS_KEY,
+            serde_json::to_string(&AltmountPaths {
+                mount_dir,
+                uses: 0,
+                last_used_ms: None,
+            })?,
+        ));
+    }
+    if !install.strm_key_hashes.is_empty() {
+        set.push((
+            ALTMOUNT_STRM_KEY,
+            serde_json::to_string(&AltmountStrm {
+                version: ALTMOUNT_STRM_VERSION,
+                origin: install.config.strm_origin(),
+                decypharr_export: None,
+                key_hashes: install.strm_key_hashes.clone(),
+                uses: 0,
+                last_used_ms: None,
+            })?,
+        ));
+    }
+    if imported.skipped_count > 0 {
+        set.push((crate::maintenance::DEAD_LINKS_REVIEW_KEY, "true".to_owned()));
+    }
+    if survey.postgres && !db.is_postgres() {
+        tracing::info!(
+            "imported altmount's PostgreSQL database into infinidysk's SQLite database; \
+             move to PostgreSQL under Settings -> System -> Database if you want PostgreSQL here"
+        );
+    }
+    let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    // Before "done": a later import never runs again to remove it.
+    if let Some(guard) = staged_guard {
+        guard.remove()?;
+    }
+    db.write_config(&set, &[ALTMOUNT_SOURCE_KEY]).await?;
+    tracing::info!(
+        files = imported.files,
+        skipped = imported.skipped_count,
+        history = imported.history,
+        "imported the altmount install"
+    );
+    Ok(())
+}
+
+/// Copies the altmount PostgreSQL tables; fails when no progress is reported for `stall`.
+async fn copy_altmount_postgres(
+    config: &Path,
+    dsn: &str,
+    stall: Duration,
+    progress: &(impl Fn(infinidysk_import::Progress) + Sync),
+) -> anyhow::Result<()> {
+    let beat = crate::database::Beat::new();
+    let report = |p| {
+        beat.touch();
+        progress(p);
+    };
+    let copy = infinidysk_import::altmount::postgres::stage(config, dsn, &report);
+    crate::database::watchdog(stall, &beat, async { Ok(copy.await?) }).await
 }
 
 /// Copies the 1.x PostgreSQL tables; fails when no progress is reported for `stall`.
@@ -1067,106 +2454,16 @@ async fn copy_v1_postgres(
     crate::database::watchdog(stall, &beat, async { Ok(copy.await?) }).await
 }
 
-/// Config key set once a finished C# import has had its folders' downloads stamped.
-const DOWNLOAD_IDS_KEY: &str = "upgrade.download_ids";
+/// Config key set once a finished C# import has its STRM and symlink handoffs tied to
+/// their jobs.
+const HANDOFF_JOBS_KEY: &str = "upgrade.handoff_jobs";
 
-/// Stamps the downloads of C# folders on installs imported before the importer did it.
-// ponytail: remove before beta 1; every alpha install has run it by then.
-pub async fn stamp_migrated(db: &Db, config: &Path) {
-    let stored = match db.config().await {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::warn!(reason = %error, "could not read the C# import state");
-            return;
-        }
-    };
-    let done = stored
-        .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
-    if !done || stored.iter().any(|(k, _)| k == DOWNLOAD_IDS_KEY) {
-        return;
-    }
-    if config.join("db.sqlite").is_file() {
-        match infinidysk_import::stamp_download_ids(config, db).await {
-            Ok(n) => tracing::info!(
-                folders = n,
-                "found the downloads of C# folders without history"
-            ),
-            Err(error) => {
-                tracing::warn!(reason = %error, "could not find the downloads of C# folders");
-                return;
-            }
-        }
-    } else {
-        tracing::warn!(
-            reason = "the C# database is gone",
-            "could not find the downloads of C# folders; broken ones stay unowned"
-        );
-    }
-    if let Err(error) = db.write_config(&[(DOWNLOAD_IDS_KEY, "true")], &[]).await {
-        tracing::warn!(reason = %error, "could not record the C# folder downloads");
-    }
-}
-
-/// Config key set once a finished C# import keeps broken unowned files for review.
-const UNOWNED_KEPT_KEY: &str = "upgrade.unowned_kept";
-
-/// Keeps broken files no Arr imported in Needs attention on installs imported from C#
-/// while the default was to delete them.
-// ponytail: remove before beta 1; every alpha install has run it by then.
-pub async fn keep_unowned_migrated(db: &Db, store: &mut ConfigStore) {
-    let stored = match db.config().await {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::warn!(reason = %error, "could not read the C# import state");
-            return;
-        }
-    };
-    let done = stored
-        .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
-    if !done || stored.iter().any(|(k, _)| k == UNOWNED_KEPT_KEY) {
-        return;
-    }
-    let mut next = store.settings().clone();
-    next.health.unowned_action = UnownedAction::ActionNeeded;
-    match store.save(next).await {
-        Ok(()) => tracing::info!("broken files not imported by an Arr now stay in Needs attention"),
-        Err(error @ crate::config::Error::Locked(_)) => {
-            tracing::warn!(reason = %error, "kept the configured action for broken unowned files");
-        }
-        Err(error) => {
-            tracing::warn!(reason = %error, "could not keep broken unowned files for review");
-            return;
-        }
-    }
-    if let Err(error) = db.write_config(&[(UNOWNED_KEPT_KEY, "true")], &[]).await {
-        tracing::warn!(reason = %error, "could not record the broken-file setting change");
-    }
-}
-
-/// Config key set once files an earlier C# import skipped were retried. Bumped when the
-/// importer learns to carry over files it used to skip, so installs retry once more.
-const SKIPPED_RETRIED_KEY: &str = "upgrade.skipped_retried.5";
-
-/// Whether files an earlier C# import skipped may still be brought back.
-pub(crate) async fn skipped_pending(db: &Db) -> Result<bool, infinidysk_db::Error> {
-    let stored = db.config().await?;
-    Ok(stored
-        .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"")
-        && !stored.iter().any(|(k, _)| k == SKIPPED_RETRIED_KEY))
-}
-
-/// Brings back files an earlier C# import skipped that a library symlink or STRM file
-/// still points at, now that the importer carries more over. Runs once, in the
-/// background; a run cut short, without a readable library or with provider errors
+/// Ties the STRM files and symlinks an earlier C# import recorded without a job to their
+/// job, so cleanup removes them with the job's history row. Runs once; a run that fails
 /// runs again on the next start.
-// ponytail: remove before beta 1; every alpha install has run it by then. Files written
-// by a run that hit provider errors are left out of the import report.
-pub async fn retry_skipped(db: Db, config: PathBuf, settings: Settings, cancel: CancellationToken) {
-    // Archived migration state never authorizes network activity on startup.
-    let client = Arc::new(Client::new(Vec::new()));
+// ponytail: remove with the importer; it only matters to installs imported before
+// handoffs carried their job.
+pub async fn fill_handoff_jobs_migrated(db: &Db, config: &Path) {
     let stored = match db.config().await {
         Ok(stored) => stored,
         Err(error) => {
@@ -1176,95 +2473,33 @@ pub async fn retry_skipped(db: Db, config: PathBuf, settings: Settings, cancel: 
     };
     let done = stored
         .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
-    if !done || stored.iter().any(|(k, _)| k == SKIPPED_RETRIED_KEY) {
+        .any(|(key, value)| key == STATE_KEY && value == r#""done""#);
+    if !done || stored.iter().any(|(k, _)| k == HANDOFF_JOBS_KEY) {
         return;
     }
-    let report: String = stored
-        .iter()
-        .find(|(k, _)| k == REPORT_KEY)
-        .and_then(|(_, v)| serde_json::from_str(v).ok())
-        .unwrap_or_default();
-    let mut set = vec![(SKIPPED_RETRIED_KEY, "true".to_owned())];
     if config.join("db.sqlite").is_file() {
-        match infinidysk_import::restore_nzb_downloads(&config, &db).await {
-            Ok(restored) => tracing::info!(restored, "restored missing C# NZB download links"),
+        match infinidysk_import::fill_handoff_jobs(config, db).await {
+            Ok(n) => tracing::info!(files = n, "tied C# STRM files and symlinks to their jobs"),
             Err(error) => {
-                tracing::warn!(reason = %error, "could not restore C# NZB download links");
+                tracing::warn!(reason = %error, "could not tie C# STRM files and symlinks to their jobs");
                 return;
             }
         }
-        let roots: Vec<PathBuf> = settings
-            .imports
-            .library_dirs
-            .iter()
-            .map(|d| PathBuf::from(&d.path))
-            .collect();
-        if roots.is_empty() {
-            return;
-        }
-        let mounts = [PathBuf::from(&settings.mount.dir)];
-        let walking = cancel.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            crate::maintenance::read_folders(&roots, Path::new(""), &mounts, &walking, &|_| {})
-        })
-        .await;
-        let pointers = match read {
-            Ok(Ok(pointers)) => pointers,
-            Ok(Err(crate::maintenance::Stop::Reason(reason))) => {
-                tracing::warn!(%reason, "could not read the library to bring back files the C# import skipped");
-                return;
-            }
-            Ok(Err(_)) => return,
-            Err(error) => {
-                tracing::warn!(reason = %error, "could not read the library to bring back files the C# import skipped");
-                return;
-            }
-        };
-        let retried = tokio::select! {
-            () = cancel.cancelled() => return,
-            r = infinidysk_import::retry_files(&config, &db, &client, |id, path| {
-                pointers.keep(ItemId(id), path)
-            }) => r,
-        };
-        let imported = match retried {
-            Ok(imported) => imported,
-            Err(error) => {
-                tracing::warn!(reason = %error, "could not bring back files the C# import skipped");
-                return;
-            }
-        };
-        tracing::info!(
-            files = imported.files,
-            skipped = imported.skipped_count,
-            "brought back files the C# import skipped that the library links to"
-        );
-        if imported.provider_errors > 0 {
-            tracing::warn!(
-                errors = imported.provider_errors,
-                "providers failed while bringing back files the C# import skipped; \
-                 trying again on the next start"
-            );
-            return;
-        }
-        let text = format!("{report}\nFiles the library links to, retried:\n{imported}");
-        set.push((REPORT_KEY, serde_json::to_string(&text).unwrap_or_default()));
     } else {
         tracing::warn!(
             reason = "the C# database is gone",
-            "could not bring back files the C# import skipped"
+            "could not tie C# STRM files and symlinks to their jobs; they are removed with their file"
         );
     }
-    let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    if let Err(error) = db.write_config(&set, &[]).await {
-        tracing::warn!(reason = %error, "could not record the retry of skipped C# files");
+    if let Err(error) = db.write_config(&[(HANDOFF_JOBS_KEY, "true")], &[]).await {
+        tracing::warn!(reason = %error, "could not record the C# handoff jobs");
     }
 }
 
 #[derive(Clone, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum UpgradeState {
-    /// Not imported from C#.
+    /// No import ran.
     None,
     Importing,
     Done,
@@ -1275,7 +2510,7 @@ pub enum UpgradeState {
 #[derive(Clone, Serialize, ToSchema)]
 pub struct UpgradeStatus {
     pub state: UpgradeState,
-    /// Why the import from C# failed.
+    /// Why the import failed.
     pub error: Option<String>,
     /// When that attempt failed, Unix milliseconds.
     pub failed_at_ms: Option<i64>,
@@ -1287,7 +2522,7 @@ pub struct UpgradeStatus {
 pub enum UpgradeStage {
     /// Copying the 1.x tables from PostgreSQL.
     Copying,
-    /// Reading the C# database and every file's metadata.
+    /// Reading the source database and every file's metadata.
     Checking,
     Directories,
     Nzbs,
@@ -1383,24 +2618,23 @@ impl UpgradeStatus {
 
 #[derive(Serialize, ToSchema)]
 pub struct ImportReport {
-    /// What the import from C# carried over and left behind; absent on other installs.
+    /// What the import carried over and left behind.
     pub report: Option<String>,
     pub seen: bool,
 }
 
-/// Whether this install was imported from C#, or its import failed. No sign-in needed.
+/// Whether this install was imported, or its import failed. No sign-in needed.
 #[utoipa::path(get, path = "/api/v1/upgrade/status", tag = "upgrade", security(()),
     responses((status = 200, body = UpgradeStatus)))]
 pub(crate) async fn get_upgrade_status(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<UpgradeStatus>, Fail> {
-    let done = admin
-        .queue
-        .db()
-        .config()
-        .await?
-        .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
+    let done = admin.queue.db().config().await?.iter().any(|(k, v)| {
+        matches!(
+            k.as_str(),
+            STATE_KEY | ALTMOUNT_STATE_KEY | DECYPHARR_STATE_KEY
+        ) && v == "\"done\""
+    });
     Ok(Json(UpgradeStatus {
         state: if done {
             UpgradeState::Done
@@ -1413,6 +2647,7 @@ pub(crate) async fn get_upgrade_status(
     }))
 }
 
+/// What the import carried over and left behind, and whether it was seen.
 #[utoipa::path(get, path = "/api/v1/upgrade/report", tag = "upgrade",
     responses((status = 200, body = ImportReport)))]
 pub(crate) async fn get_upgrade_report(
@@ -1431,6 +2666,7 @@ pub(crate) async fn get_upgrade_report(
     }))
 }
 
+/// Marks the import report as seen.
 #[utoipa::path(post, path = "/api/v1/upgrade/report/seen", tag = "upgrade",
     responses((status = 204)))]
 pub(crate) async fn post_upgrade_report_seen(
@@ -1475,7 +2711,7 @@ fn upgrade_unavailable() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::RETRY_AFTER, "60")],
         Json(serde_json::json!({
-            "error": "The C# import is in progress or awaiting retry; open the web UI for its status."
+            "error": "The import is in progress or awaiting retry. Open the web UI for its status."
         })),
     )
         .into_response()
@@ -1520,7 +2756,14 @@ pub async fn serve_import(
     cancel: &CancellationToken,
 ) -> anyhow::Result<TcpListener> {
     let vars: Vec<(String, String)> = std::env::vars().collect();
-    if matches!(import_needed(db, config, &vars).await, Ok(false)) {
+    // Fatal trigger errors (non-fresh DB, C# + env var conflict, malformed env var)
+    // fail startup fast instead of hanging on the upgrade screen.
+    if matches!(import_plan(db, config, &vars).await?, ImportPlan::None)
+        && matches!(
+            infinidysk_import::legacy_repairs::needed(config, db).await,
+            Ok(false)
+        )
+    {
         return Ok(listener);
     }
     let listener = listener.into_std()?;
@@ -1540,28 +2783,36 @@ pub async fn serve_import(
     let importing = async {
         loop {
             let clock = std::sync::Mutex::new(ProgressClock::default());
-            let result = import_with_progress(db, config, &vars, default_cache_dir, |progress| {
-                let elapsed = clock
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .elapsed(progress, Instant::now());
-                server.status.send_modify(|status| {
-                    status.progress = Some(UpgradeProgress::new(progress, elapsed));
-                });
-            })
-            .await;
+            let result = match import_needed(db, config, &vars).await {
+                Err(error) => Err(error),
+                Ok(false) => infinidysk_import::legacy_repairs::stage(config, db)
+                    .await
+                    .map_err(Into::into),
+                Ok(true) => {
+                    import_with_progress(db, config, &vars, default_cache_dir, |progress| {
+                        let elapsed = clock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .elapsed(progress, Instant::now());
+                        server.status.send_modify(|status| {
+                            status.progress = Some(UpgradeProgress::new(progress, elapsed));
+                        });
+                    })
+                    .await
+                }
+            };
             match result {
                 Ok(()) => break,
                 Err(error) => {
                     let reason = format!("{error:#}");
-                    tracing::warn!(%reason, "importing the C# install failed; the web UI offers a retry");
+                    tracing::warn!(%reason, "import failed. Retry in the web UI");
                     server.status.send_modify(|status| {
                         status.state = UpgradeState::Failed;
                         status.error = Some(reason);
                         status.failed_at_ms = Some(infinidysk_db::now_ms());
                     });
                     server.retry.notified().await;
-                    tracing::info!("retrying the import from C#");
+                    tracing::info!("retrying the import");
                 }
             }
         }
@@ -1711,6 +2962,62 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_source_report_names_its_mistakes() {
+        let args = |a: &[&str]| a.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+        for bad in [
+            &["altmount"][..],
+            &["altmount", "/x", "--seen"],
+            &["altmount", "/x", "--seen-as"],
+            &["altmount", "/x", "--library-dir", "/lib"],
+            &["decypharr"],
+            &["decypharr", "/x", "--seen-as", "/cfg"],
+            &["decypharr", "/x", "--library-dir"],
+        ] {
+            let error = source_report(&args(bad), |_| {}).await.unwrap_err();
+            assert!(
+                error.to_string().starts_with("usage: import-report"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            parse_source_report_args(&args(&[
+                "decypharr",
+                "/dec",
+                "--library-dir",
+                "/lib/tv",
+                "--library-dir",
+                "/lib/movies",
+            ]))
+            .unwrap(),
+            SourceReportArgs::Decypharr {
+                dir: PathBuf::from("/dec"),
+                library_dirs: vec![PathBuf::from("/lib/tv"), PathBuf::from("/lib/movies")],
+            }
+        );
+        let error = source_report(&args(&["other", "/x"]), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("altmount and decypharr"),
+            "{error}"
+        );
+        let error = source_report(&args(&["altmount", "/nonexistent-altmount"]), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no altmount config.yaml"),
+            "{error}"
+        );
+        let error = source_report(&args(&["decypharr", "/nonexistent-decypharr"]), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no Decypharr config.json"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn upgrade_clock_excludes_preparation_and_resets_between_stages_and_attempts() {
@@ -1956,23 +3263,167 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skipped_files_are_retried_after_the_previous_pass() {
+    async fn legacy_strm_uses_are_saved_at_shutdown() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
-        assert!(!skipped_pending(&db).await.unwrap());
+        let none = serde_json::to_string(&LegacyStrm::default()).unwrap();
+        db.write_config(&[(LEGACY_STRM_KEY, &none)], &[])
+            .await
+            .unwrap();
+        let (uses, saver) = legacy_strm(&db).await.unwrap();
+        uses.fetch_add(3, Ordering::Relaxed);
+        // Long before the first periodic save.
+        saver.finish(Duration::from_secs(5)).await;
+        let state = stored_legacy_strm(db.config().await.unwrap()).unwrap();
+        assert_eq!(state.uses, 3);
+        assert!(state.last_used_ms.is_some());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_strm_saver_dropped_without_finish_stops_its_task() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let none = serde_json::to_string(&LegacyStrm::default()).unwrap();
+        db.write_config(&[(LEGACY_STRM_KEY, &none)], &[])
+            .await
+            .unwrap();
+        let (uses, saver) = legacy_strm(&db).await.unwrap();
+        assert_eq!(Arc::strong_count(&uses), 2, "the task holds the counter");
+        drop(saver);
+        // The aborted task drops its clone of the counter.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&uses) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the task stops when the saver is dropped");
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_completed_csharp_imports_backfill_handoff_jobs() {
+        let dir = v1_dir();
+        for source in [DECYPHARR_STATE_KEY, ALTMOUNT_STATE_KEY, STATE_KEY] {
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            db.write_config(&[(source, r#""done""#)], &[])
+                .await
+                .unwrap();
+            fill_handoff_jobs_migrated(&db, &dir).await;
+            let config = db.config().await.unwrap();
+            assert_eq!(
+                config.iter().any(|(key, _)| key == HANDOFF_JOBS_KEY),
+                source == STATE_KEY,
+                "{source}"
+            );
+            db.close().await;
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_strm_is_not_counted_on_installs_not_imported() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        assert!(legacy_strm(&db).await.is_none());
+        assert!(imported_paths(&db).await.unwrap().1.is_none());
+        assert!(altmount_strm(&db).await.is_none());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn altmount_use_savers_flush_metadata_intact_and_do_not_resurrect_retired_keys() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let initial_paths = AltmountPaths {
+            mount_dir: "/mnt/altmount".to_owned(),
+            uses: 2,
+            last_used_ms: None,
+        };
+        let initial_strm = AltmountStrm {
+            version: ALTMOUNT_STRM_VERSION,
+            origin: "http://altmount:8080".to_owned(),
+            decypharr_export: None,
+            key_hashes: vec!["a".repeat(64)],
+            uses: 1,
+            last_used_ms: None,
+        };
+        let paths_json = serde_json::to_string(&initial_paths).unwrap();
+        let strm_json = serde_json::to_string(&initial_strm).unwrap();
         db.write_config(
             &[
-                (STATE_KEY, "\"done\""),
-                ("upgrade.skipped_retried.4", "true"),
+                (ALTMOUNT_PATHS_KEY, &paths_json),
+                (ALTMOUNT_STRM_KEY, &strm_json),
             ],
             &[],
         )
         .await
         .unwrap();
-        assert!(skipped_pending(&db).await.unwrap());
-        db.write_config(&[(SKIPPED_RETRIED_KEY, "true")], &[])
+
+        let (path_uses, path_saver) = imported_paths(&db).await.unwrap().1.unwrap();
+        let (strm_access, strm_saver) = altmount_strm(&db).await.unwrap();
+        assert_eq!(strm_access.key_hashes, ["a".repeat(64)]);
+        path_uses.fetch_add(4, Ordering::Relaxed);
+        strm_access.uses.fetch_add(3, Ordering::Relaxed);
+        path_saver.finish(Duration::from_secs(5)).await;
+        strm_saver.finish(Duration::from_secs(5)).await;
+
+        let cfg = db.config().await.unwrap();
+        let saved_paths = stored_imported_paths(cfg.clone()).unwrap();
+        assert_eq!(saved_paths.mount_dir, "/mnt/altmount");
+        assert_eq!(saved_paths.uses, 6);
+        assert!(saved_paths.last_used_ms.is_some());
+        let saved_strm = stored_altmount_strm(cfg).unwrap();
+        assert_eq!(saved_strm.origin, "http://altmount:8080");
+        assert_eq!(saved_strm.key_hashes, ["a".repeat(64)]);
+        assert_eq!(saved_strm.uses, 4);
+        assert!(saved_strm.last_used_ms.is_some());
+
+        // Retiring (deleting) the keys before a flush must NOT recreate them on shutdown.
+        let (path_uses2, path_saver2) = imported_paths(&db).await.unwrap().1.unwrap();
+        let (strm_access2, strm_saver2) = altmount_strm(&db).await.unwrap();
+        path_uses2.fetch_add(1, Ordering::Relaxed);
+        strm_access2.uses.fetch_add(1, Ordering::Relaxed);
+        db.write_config(&[], &[ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY])
             .await
             .unwrap();
-        assert!(!skipped_pending(&db).await.unwrap());
+        path_saver2.finish(Duration::from_secs(5)).await;
+        strm_saver2.finish(Duration::from_secs(5)).await;
+        let cfg = db.config().await.unwrap();
+        assert!(stored_imported_paths(cfg.clone()).is_none());
+        assert!(stored_altmount_strm(cfg).is_none());
+
+        // Empty `key_hashes` keeps `/api/files/stream` disabled.
+        let empty_strm = serde_json::to_string(&AltmountStrm::default()).unwrap();
+        db.write_config(&[(ALTMOUNT_STRM_KEY, &empty_strm)], &[])
+            .await
+            .unwrap();
+        assert!(altmount_strm(&db).await.is_none());
+
+        // Pre-Phase 3 v0 state (missing `version`, holding single-hashed `sha256(api_key)`)
+        // converts once atomically to v1 (`sha256(download_key)`), keeping metadata and uses.
+        let download_key = sha256_hex("legacy-api-key");
+        let expected_verifier = sha256_hex(&download_key);
+        let v0_json = serde_json::json!({
+            "origin": "http://altmount:8080",
+            "key_hashes": [download_key],
+            "uses": 7,
+            "last_used_ms": 123_456,
+        })
+        .to_string();
+        db.write_config(&[(ALTMOUNT_STRM_KEY, &v0_json)], &[])
+            .await
+            .unwrap();
+        let (converted, saver_v1) = altmount_strm(&db).await.unwrap();
+        assert_eq!(converted.key_hashes, [expected_verifier.as_str()]);
+        saver_v1.finish(Duration::from_secs(5)).await;
+        let stored_v1 = stored_altmount_strm(db.config().await.unwrap()).unwrap();
+        assert_eq!(stored_v1.version, ALTMOUNT_STRM_VERSION);
+        assert_eq!(stored_v1.origin, "http://altmount:8080");
+        assert_eq!(stored_v1.key_hashes, [expected_verifier.as_str()]);
+        assert_eq!(stored_v1.uses, 7);
+        assert_eq!(stored_v1.last_used_ms, Some(123_456));
+        // Second load sees v1 and does not hash again.
+        let (again, saver_again) = altmount_strm(&db).await.unwrap();
+        assert_eq!(again.key_hashes, [expected_verifier.as_str()]);
+        saver_again.finish(Duration::from_secs(5)).await;
         db.close().await;
     }
 
@@ -2228,40 +3679,251 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_postgres_install_upgrades_and_drops_its_copy() {
+    /// Quotes a value for a 1.x Npgsql keyword-value connection string when needed.
+    fn quote_npgsql(value: &str) -> String {
+        if value.contains([';', '"', '\'', '='])
+            || value.contains(char::is_control)
+            || value.trim() != value
+        {
+            format!("\"{}\"", value.replace('"', "\"\""))
+        } else {
+            value.to_owned()
+        }
+    }
+
+    fn parse_npgsql_ssl_mode(value: &str) -> Result<&'static str, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disable" => Ok("Disable"),
+            "allow" => Ok("Allow"),
+            "prefer" => Ok("Prefer"),
+            "require" => Ok("Require"),
+            "verify-ca" | "verify-full" => Err(
+                "1.x PostgreSQL import test does not support sslmode=verify-ca or verify-full"
+                    .to_owned(),
+            ),
+            _ => Err("1.x PostgreSQL import test has an unrecognized sslmode".to_owned()),
+        }
+    }
+
+    /// Translates `INFINIDYSK_TEST_POSTGRES_URL` into a 1.x Npgsql connection string targeting
+    /// `database`. Preserves supported SSL modes and `PGPORT`/`PGSSLMODE` fallbacks
+    /// (defaulting to Npgsql's `Prefer` when unset) and rejects unsupported certificate or
+    /// connection overrides without leaking credentials.
+    ///
+    /// A URL without a password takes the one `SQLx` resolves for `database` from
+    /// `PGPASSWORD`, `PGPASSFILE` or `~/.pgpass`, so the importer authenticates exactly
+    /// like `SQLx` does when it creates the fixture. A URL password still wins.
+    fn npgsql_connection_string(url: &str, database: &str) -> Result<String, String> {
+        use std::str::FromStr as _;
+
+        use sqlx::ConnectOptions as _;
+
+        let mut parsed = reqwest::Url::parse(url)
+            .map_err(|_| "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned())?;
+        if parsed.password().is_none() {
+            let target = crate::database::test_postgres_url(url, database);
+            let resolved = sqlx::postgres::PgConnectOptions::from_str(&target)
+                .map_err(|_| {
+                    "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned()
+                })?
+                .to_url_lossy();
+            if let Some(password) = resolved.password() {
+                // Already percent-encoded by SQLx; the translation below decodes it once.
+                parsed.set_password(Some(password)).map_err(|()| {
+                    "1.x PostgreSQL import test requires a TCP host in the URL".to_owned()
+                })?;
+            }
+        }
+        npgsql_connection_string_with(parsed.as_str(), database, |key| std::env::var(key).ok())
+    }
+
+    fn npgsql_connection_string_with(
+        url: &str,
+        database: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<String, String> {
+        for key in [
+            "PGSSLROOTCERT",
+            "PGSSLCERT",
+            "PGSSLKEY",
+            "PGHOSTADDR",
+            "PGOPTIONS",
+        ] {
+            if env(key).is_some_and(|v| !v.trim().is_empty()) {
+                return Err(format!(
+                    "1.x PostgreSQL import test does not support the `{key}` environment override"
+                ));
+            }
+        }
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned())?;
+        if !matches!(parsed.scheme(), "postgres" | "postgresql") {
+            return Err(
+                "INFINIDYSK_TEST_POSTGRES_URL must use postgres:// or postgresql://".to_owned(),
+            );
+        }
+        let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
+            "1.x PostgreSQL import test requires a TCP host in the URL".to_owned()
+        })?;
+        let decoded_host = percent_encoding::percent_decode_str(raw_host)
+            .decode_utf8()
+            .map_err(|_| "1.x PostgreSQL import test host is not valid UTF-8".to_owned())?;
+        if decoded_host.starts_with('/') {
+            return Err("1.x PostgreSQL import test does not support Unix socket hosts".to_owned());
+        }
+        let host = decoded_host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&decoded_host);
+        let port = match parsed.port() {
+            Some(port) => port,
+            None => match env("PGPORT").filter(|v| !v.trim().is_empty()) {
+                // SQLx parses `PGPORT` untrimmed and falls back to 5432 on a padded
+                // value, so reject padding instead of disagreeing about the port.
+                Some(raw) => raw.parse::<u16>().map_err(|_| {
+                    "1.x PostgreSQL import test has an invalid `PGPORT` environment value"
+                        .to_owned()
+                })?,
+                None => 5432,
+            },
+        };
+        let username = percent_encoding::percent_decode_str(parsed.username())
+            .decode_utf8()
+            .map_err(|_| "1.x PostgreSQL import test username is not valid UTF-8".to_owned())?;
+        if username.is_empty() {
+            return Err("1.x PostgreSQL import test requires a username in the URL".to_owned());
+        }
+        let password = match parsed.password() {
+            Some(raw) => Some(
+                percent_encoding::percent_decode_str(raw)
+                    .decode_utf8()
+                    .map_err(|_| {
+                        "1.x PostgreSQL import test password is not valid UTF-8".to_owned()
+                    })?,
+            ),
+            None => None,
+        };
+
+        let mut ssl_mode: Option<&'static str> = None;
+        for (key, value) in parsed.query_pairs() {
+            match key.as_ref() {
+                "dbname" | "database" | "application_name" => {}
+                "sslmode" | "ssl-mode" => {
+                    ssl_mode = Some(parse_npgsql_ssl_mode(&value)?);
+                }
+                "sslrootcert" | "ssl-root-cert" | "ssl-ca" | "sslcert" | "ssl-cert" | "sslkey"
+                | "ssl-key" => {
+                    return Err(format!(
+                        "1.x PostgreSQL import test does not support the `{key}` URL parameter"
+                    ));
+                }
+                "host" | "hostaddr" | "port" | "user" | "password" | "options" => {
+                    return Err(format!(
+                        "1.x PostgreSQL import test does not support the `{key}` query override"
+                    ));
+                }
+                k if k.starts_with("options[") => {
+                    return Err(
+                        "1.x PostgreSQL import test does not support `options[...]` query parameters"
+                            .to_owned(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "1.x PostgreSQL import test has an unsupported query parameter".to_owned(),
+                    );
+                }
+            }
+        }
+        if ssl_mode.is_none()
+            && let Some(raw) = env("PGSSLMODE").filter(|v| !v.trim().is_empty())
+        {
+            // SQLx parses `PGSSLMODE` untrimmed and falls back to `Prefer` on a padded
+            // value, so reject padding instead of disagreeing about the SSL mode.
+            if raw.trim() != raw {
+                return Err(
+                    "1.x PostgreSQL import test has an invalid `PGSSLMODE` environment value"
+                        .to_owned(),
+                );
+            }
+            ssl_mode = Some(parse_npgsql_ssl_mode(&raw)?);
+        }
+
+        let mut out = format!(
+            "Host={};Port={port};Database={};Username={}",
+            quote_npgsql(host),
+            quote_npgsql(database),
+            quote_npgsql(&username),
+        );
+        if let Some(password) = password {
+            out.push_str(";Password=");
+            out.push_str(&quote_npgsql(&password));
+        }
+        if let Some(mode) = ssl_mode {
+            out.push_str(";SSL Mode=");
+            out.push_str(mode);
+        }
+        Ok(out)
+    }
+
+    /// A 1.x PostgreSQL install from the fixture with `extra` SQL run after it, on the
+    /// server `INFINIDYSK_TEST_POSTGRES_URL` names: (admin pool, admin URL, database name,
+    /// 1.x connection string). `None` without that server.
+    async fn v1_postgres(extra: &str) -> Option<(sqlx::PgPool, String, String, String)> {
         const FIXTURE: &str = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../import/tests/fixtures/v1-postgres.sql"
         ));
         let Ok(admin_url) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
             eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
-            return;
+            return None;
         };
         let name = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
+        // Validate URL translation before creating temporary databases.
+        let test_url = crate::database::test_postgres_url(&admin_url, &name);
+        let connection =
+            npgsql_connection_string(&admin_url, &name).unwrap_or_else(|reason| panic!("{reason}"));
         let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await
             .unwrap();
-        let (base, _) = admin_url.rsplit_once('/').unwrap();
-        let pool = sqlx::PgPool::connect(&format!("{base}/{name}"))
+        let pool = sqlx::PgPool::connect(&test_url).await.unwrap();
+        let current: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&pool)
             .await
             .unwrap();
+        assert_eq!(current, name);
         sqlx::raw_sql(FIXTURE).execute(&pool).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(extra))
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("UPDATE \"DavItems\" SET \"FileSize\"=100 WHERE \"Type\"=2")
             .execute(&pool)
             .await
             .unwrap();
         pool.close().await;
-        let rest = base.strip_prefix("postgres://").unwrap();
-        let (credentials, address) = rest.split_once('@').unwrap();
-        let (user, password) = credentials.split_once(':').unwrap();
-        let (host, port) = address.split_once(':').unwrap_or((address, "5432"));
-        let connection = format!(
-            "Host={host};Port={port};Database={name};Username={user};Password={password};\
-             SSL Mode=Disable"
-        );
+        Some((admin, admin_url, name, connection))
+    }
+
+    async fn drop_databases(admin: sqlx::PgPool, names: &[&str]) {
+        for database in names {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE {database} WITH (FORCE)"
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+        admin.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_postgres_install_upgrades_and_drops_its_copy() {
+        let Some((admin, admin_url, name, connection)) = v1_postgres("").await else {
+            return;
+        };
 
         let dir = v1_dir();
         write_recorded_fixture(&dir);
@@ -2275,11 +3937,19 @@ mod tests {
             ("MOUNT_DIR", "/config/cache"),
         ]);
         let target = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
+        let target_url = crate::database::test_postgres_url(&admin_url, &target);
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {target}")))
             .execute(&admin)
             .await
             .unwrap();
-        for destination in ["sqlite::memory:".to_owned(), format!("{base}/{target}")] {
+        let check = sqlx::PgPool::connect(&target_url).await.unwrap();
+        let current: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&check)
+            .await
+            .unwrap();
+        assert_eq!(current, target);
+        check.close().await;
+        for destination in ["sqlite::memory:".to_owned(), target_url] {
             let db = Db::connect(&destination).await.unwrap();
             let stages = std::sync::Mutex::new(Vec::new());
             import_with_progress(&db, &dir, &vars, &cache, |p| {
@@ -2292,6 +3962,14 @@ mod tests {
             assert!(stages.contains(&infinidysk_import::Stage::Checking));
             let config: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
             assert_eq!(config[STATE_KEY], "\"done\"");
+            assert!(!config.contains_key(crate::maintenance::DEAD_LINKS_REVIEW_KEY));
+            assert!(
+                !config
+                    .keys()
+                    .any(|k| k.starts_with("upgrade.skipped_retried")
+                        || k == "upgrade.download_ids"
+                        || k == "upgrade.unowned_kept")
+            );
             let report: String = serde_json::from_str(&config[REPORT_KEY]).unwrap();
             assert_eq!(
                 report.contains("Settings > System > Database"),
@@ -2307,6 +3985,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(store.settings().mount.dir, "/config/cache");
+            assert_eq!(
+                store.settings().health.unowned_action,
+                UnownedAction::ActionNeeded
+            );
             assert!(!dir.join(infinidysk_import::postgres::STAGED).exists());
             assert_eq!(
                 std::fs::read_to_string(dir.join("db.sqlite")).unwrap(),
@@ -2319,24 +4001,58 @@ mod tests {
             db.close().await;
         }
         std::fs::remove_dir_all(dir).unwrap();
-        for database in [name, target] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP DATABASE {database} WITH (FORCE)"
-            )))
-            .execute(&admin)
-            .await
-            .unwrap();
+        drop_databases(admin, &[&name, &target]).await;
+    }
+
+    /// A failed source proof holds the migration and records what needs review even after a restart.
+    #[tokio::test]
+    async fn an_import_that_skips_files_records_the_hold_until_review() {
+        let Some((admin, _, name, connection)) = v1_postgres("").await else {
+            return;
+        };
+        let dir = v1_dir();
+        let cache = dir.join("cache").display().to_string();
+        let vars = vars(&[
+            ("DATABASE_PROVIDER", "postgres"),
+            ("DATABASE_CONNECTION_STRING", &connection),
+        ]);
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        for _ in 0..2 {
+            let error = import_with_progress(&db, &dir, &vars, &cache, |_| {})
+                .await
+                .expect_err("skipped sources hold the import");
+            assert!(error.to_string().contains("legacy files remain held"));
+            let config: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
+            assert_eq!(config[STATE_KEY], "\"started\"");
+            assert_eq!(config["upgrade.pending_files"], "1");
+            assert!(config.contains_key("upgrade.pending_report"));
         }
-        admin.close().await;
+        db.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        drop_databases(admin, &[&name]).await;
     }
 
     fn provider(kind: ProviderKind, priority: i64) -> infinidysk_import::Provider {
-        serde_json::from_value(serde_json::json!({
-            "Type": match kind { ProviderKind::Disabled => 0, ProviderKind::Pooled => 1, ProviderKind::Backup => 3 },
-            "Host": "news.example.net", "Port": 563, "UseSsl": true,
-            "MaxConnections": 20, "Priority": priority,
-        }))
-        .unwrap()
+        infinidysk_import::Provider {
+            provider_id: Uuid::nil(),
+            kind,
+            host: "news.example.net".to_owned(),
+            port: 563,
+            use_ssl: true,
+            skip_tls_verification: false,
+            user: String::new(),
+            pass: String::new(),
+            max_connections: 20,
+            priority,
+            pipelining_depth: None,
+            nickname: None,
+            storage_group: String::new(),
+            byte_limit: None,
+            quota_used: 0,
+            quota_period_hours: None,
+            proxy_url: None,
+            retention_days: None,
+        }
     }
 
     #[test]
@@ -2350,7 +4066,6 @@ mod tests {
                 provider(ProviderKind::Backup, 3),
                 provider(ProviderKind::Disabled, 1),
             ],
-            |_| 0,
             &mut Vec::new(),
             &mut notes,
         )
@@ -2397,12 +4112,25 @@ mod tests {
 
     #[test]
     fn a_custom_provider_takes_the_backbone_of_its_storage_group() {
-        let p = |host: &str, group: &str, limit: Option<i64>| {
-            serde_json::from_value::<infinidysk_import::Provider>(serde_json::json!({
-                "Type": 1, "Host": host, "Port": 563, "UseSsl": true, "MaxConnections": 20,
-                "StorageGroup": group, "ByteLimit": limit, "BytesUsedOffset": 7,
-            }))
-            .unwrap()
+        let p = |host: &str, group: &str, limit: Option<i64>| infinidysk_import::Provider {
+            provider_id: Uuid::nil(),
+            kind: ProviderKind::Pooled,
+            host: host.to_owned(),
+            port: 563,
+            use_ssl: true,
+            skip_tls_verification: false,
+            user: String::new(),
+            pass: String::new(),
+            max_connections: 20,
+            priority: 0,
+            pipelining_depth: None,
+            nickname: None,
+            storage_group: group.to_owned(),
+            byte_limit: limit,
+            quota_used: 7,
+            quota_period_hours: None,
+            proxy_url: None,
+            retention_days: None,
         };
         let (mut used, mut notes) = (Vec::new(), Vec::new());
         let out = providers(
@@ -2410,7 +4138,6 @@ mod tests {
                 p("news.newshosting.com", "Omicron", None),
                 p("custom.example.net", "omicron", Some(5_000_000_000)),
             ],
-            |p| u64::try_from(p.bytes_used_offset).unwrap(),
             &mut used,
             &mut notes,
         );
@@ -2486,13 +4213,1225 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("http://auth.example.com/") && error.contains("OIDC_*"),
+            error.contains("Issuer must be") && error.contains("OIDC_*"),
             "{error}"
+        );
+        assert!(
+            !error.contains("auth.example.com"),
+            "input stays out: {error}"
         );
         let mut notes = Vec::new();
         let o = oidc(|n| vars.get(n).copied(), true, &mut notes).unwrap();
         assert_eq!(o, Oidc::default());
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("not carried over"), "{notes:?}");
+    }
+
+    #[tokio::test]
+    async fn altmount_trigger_handles_fresh_non_fresh_conflict_resume_and_done() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let config_dir =
+            std::env::temp_dir().join(format!("infinidysk-am-trigger-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let am_vars = vec![(
+            IMPORT_FROM_VAR.to_owned(),
+            "altmount:/mnt/old-altmount".to_owned(),
+        )];
+
+        // 1. Fresh DB + env var -> Altmount plan with default /config seen_as.
+        assert_eq!(
+            import_plan(&db, &config_dir, &am_vars).await.unwrap(),
+            ImportPlan::Altmount {
+                dir: PathBuf::from("/mnt/old-altmount"),
+                seen_as: PathBuf::from("/config"),
+            }
+        );
+
+        // 2. Conflict with C# db.sqlite in /config fails fast.
+        std::fs::write(config_dir.join("db.sqlite"), b"").unwrap();
+        let err = import_plan(&db, &config_dir, &am_vars)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("both a C# 1.x install"), "{err}");
+        std::fs::remove_file(config_dir.join("db.sqlite")).unwrap();
+
+        // 3. Interrupted altmount import resumes with env var, and blocks cleanly without it.
+        db.write_config(&[(ALTMOUNT_STATE_KEY, "\"started\"")], &[])
+            .await
+            .unwrap();
+        assert!(matches!(
+            import_plan(&db, &config_dir, &[]).await.unwrap(),
+            ImportPlan::ResumeBlocked(_)
+        ));
+        assert_eq!(
+            import_plan(&db, &config_dir, &am_vars).await.unwrap(),
+            ImportPlan::Altmount {
+                dir: PathBuf::from("/mnt/old-altmount"),
+                seen_as: PathBuf::from("/config"),
+            }
+        );
+
+        // 4. Done altmount import ignores leftover env var and boots normally.
+        db.write_config(&[(ALTMOUNT_STATE_KEY, "\"done\"")], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            import_plan(&db, &config_dir, &am_vars).await.unwrap(),
+            ImportPlan::None
+        );
+
+        // 5. Non-fresh DB with no import state fails fast.
+        let non_fresh = Db::connect("sqlite::memory:").await.unwrap();
+        non_fresh.create_admin("admin", "hash").await.unwrap();
+        let err = import_plan(&non_fresh, &config_dir, &am_vars)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already has data"), "{err}");
+
+        std::fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[test]
+    fn altmount_settings_maps_providers_arrs_sab_webdav_and_notes() {
+        let yaml = "
+webdav:
+  port: 8080
+  user: davuser
+  password: davpassword123
+  host: media.local
+import:
+  import_strategy: STRM
+  import_dir: /strm
+  max_processor_workers: 4
+health:
+  library_dir: /library
+mount_path: /mnt/altmount/
+sabnzbd:
+  categories:
+    - name: Default
+    - name: tv
+    - name: movies
+arrs:
+  radarr_instances:
+    - name: Radarr
+      url: http://radarr:7878/
+      api_key: radarr-key
+      enabled: true
+  readarr_instances:
+    - name: Readarr
+      url: http://readarr:8787
+      api_key: readarr-key
+providers:
+  - id: primary
+    host: news.newshosting.com
+    port: 563
+    username: u1
+    password: p1
+    max_connections: 20
+    tls: true
+    enabled: true
+    is_backup_provider: false
+    proxy_url: socks5://proxy:1080
+    max_article_age_days: 100
+    quota_bytes: 500000000000
+    quota_period_hours: 720
+  - id: backup
+    host: custom.example.net
+    port: 119
+    username: u2
+    password: p2
+    max_connections: 10
+    tls: false
+    insecure_tls: true
+    is_backup_provider: true
+    quota_bytes: 100000000000
+";
+        let config = infinidysk_import::altmount::Config::parse(yaml).unwrap();
+        let install = infinidysk_import::altmount::InstallSettings {
+            config,
+            sab_api_key: Some("sab-secret-key".to_owned()),
+            strm_key_hashes: vec!["deadbeef".to_owned()],
+            provider_quota_used: Vec::new(),
+        };
+        let up = altmount_settings(&install, "/tmp/cache").unwrap();
+        assert_eq!(
+            up.settings.health.unowned_action,
+            UnownedAction::ActionNeeded
+        );
+        assert_eq!(up.settings.sab.api_key.0, "sab-secret-key");
+        assert_eq!(up.settings.sab.categories, ["tv", "movies"]);
+        assert_eq!(up.settings.webdav.user, "davuser");
+        assert_eq!(up.settings.webdav.password.0, "davpassword123");
+        assert_eq!(up.settings.mount.dir, "/mnt/altmount");
+        assert_eq!(up.settings.queue.concurrency, 4);
+        // Omitted health.enabled preserves our default instead of forcing it off.
+        assert_eq!(
+            up.settings.health.enabled,
+            Settings::default().health.enabled
+        );
+        assert_eq!(up.settings.imports.strategy, ImportStrategy::Strm);
+        assert_eq!(up.settings.network.public_url, "http://media.local:8080");
+        assert!(
+            up.settings.clone().validate_in("/tmp/cache").is_ok(),
+            "{:?}",
+            up.notes
+        );
+        assert_eq!(up.settings.imports.strm_dir, "/strm");
+        assert_eq!(up.settings.imports.library_dirs.len(), 1);
+        assert_eq!(up.settings.imports.library_dirs[0].path, "/library");
+
+        assert_eq!(up.settings.providers.len(), 2);
+        assert_eq!(up.settings.providers[0].priority, 0);
+        assert_eq!(
+            up.settings.providers[0].quota,
+            Some(Quota {
+                gb: 500,
+                period: QuotaPeriod::Monthly,
+                reset_day: 1,
+            })
+        );
+        assert_eq!(up.settings.providers[1].priority, 1);
+        assert_eq!(
+            up.settings.providers[1].quota,
+            Some(Quota {
+                gb: 100,
+                period: QuotaPeriod::Block,
+                reset_day: 1,
+            })
+        );
+        assert!(up.notes.iter().any(|n| n.contains("per-provider proxy")));
+        assert!(up.notes.iter().any(|n| n.contains("retention limit")));
+        assert!(up.notes.iter().any(|n| n.contains("TLS certificates")));
+
+        // Readarr is dropped with a note instead of mapped to Chaptarr.
+        assert_eq!(up.settings.arr_instances.len(), 1);
+        assert_eq!(up.settings.arr_instances[0].profile, ArrProfile::Radarr);
+        assert!(up.notes.iter().any(|n| n.contains("Readarr")));
+    }
+
+    #[tokio::test]
+    async fn altmount_end_to_end_startup_import_and_restart_after_done() {
+        use sqlx::ConnectOptions as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        fn copy_dir(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/altmount");
+        let work = std::env::temp_dir().join(format!("infinidysk-am-e2e-{}", Uuid::new_v4()));
+        let src = work.join("altmount");
+        let config_dir = work.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        copy_dir(&fixtures, &src);
+        // Remove the two Probe files so no live provider is needed.
+        std::fs::remove_file(src.join("metadata/tv/1/4.mkv.meta")).unwrap();
+        std::fs::remove_file(src.join("metadata/tv/3/11.mkv.meta")).unwrap();
+        let sql = std::fs::read_to_string(src.join("altmount.sql")).unwrap();
+        let mut raw_db = SqliteConnectOptions::new()
+            .filename(src.join("altmount.db"))
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut raw_db)
+            .await
+            .unwrap();
+        drop(raw_db);
+
+        let db = Db::connect(&format!(
+            "sqlite:{}",
+            config_dir.join("infinidysk.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let vars = vec![(
+            IMPORT_FROM_VAR.to_owned(),
+            format!("altmount:{}", src.display()),
+        )];
+        let cache = work.join("cache").to_string_lossy().into_owned();
+
+        // A mount variable that puts the imported library folder inside the mount fails
+        // before the import is done, so a start without it can still finish the import.
+        let mut clashing = vars.clone();
+        clashing.push(("INFINIDYSK__MOUNT__DIR".to_owned(), "/library".to_owned()));
+        let error = import_with_progress(&db, &config_dir, &clashing, &cache, |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("is inside the mount"),
+            "{error:#}"
+        );
+        let cfg: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
+        assert_ne!(
+            cfg.get(ALTMOUNT_STATE_KEY).map(String::as_str),
+            Some("\"done\"")
+        );
+
+        import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
+            .await
+            .unwrap();
+
+        let cfg: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
+        assert_eq!(
+            cfg.get(ALTMOUNT_STATE_KEY).map(String::as_str),
+            Some("\"done\"")
+        );
+        assert!(cfg.contains_key(REPORT_KEY));
+        let paths: AltmountPaths = serde_json::from_str(&cfg[ALTMOUNT_PATHS_KEY]).unwrap();
+        assert_eq!(paths.mount_dir, "/mnt/altmount");
+        let strm: AltmountStrm = serde_json::from_str(&cfg[ALTMOUNT_STRM_KEY]).unwrap();
+        assert_eq!(strm.key_hashes.len(), 1);
+        assert!(!cfg[ALTMOUNT_STRM_KEY].contains("fixture-api-key"));
+
+        let store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache.clone())
+            .await
+            .unwrap();
+        assert_eq!(store.settings().sab.api_key.0, "fixture-api-key");
+        assert_eq!(
+            store.settings().health.unowned_action,
+            UnownedAction::ActionNeeded
+        );
+        assert!(db.legacy_path("tv/1/1.mkv").await.unwrap().is_some());
+
+        // Second start with INFINIDYSK_IMPORT_FROM still set is a clean no-op.
+        import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
+            .await
+            .unwrap();
+
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[tokio::test]
+    async fn altmount_strm_startup_saves_settings_with_or_without_public_url() {
+        use sqlx::ConnectOptions as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        fn copy_dir(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/altmount");
+        for (host, env_override, expect_strm, expect_saved_url, expect_effective_url) in [
+            ("", None, false, "", ""),
+            (
+                "media.local",
+                None,
+                true,
+                "http://media.local:8080",
+                "http://media.local:8080",
+            ),
+            (
+                "media.local",
+                Some(""),
+                false,
+                "http://media.local:8080",
+                "",
+            ),
+            (
+                "media.local",
+                Some("https://temp.example.com"),
+                true,
+                "http://media.local:8080",
+                "https://temp.example.com",
+            ),
+        ] {
+            let work = std::env::temp_dir().join(format!("infinidysk-am-strm-{}", Uuid::new_v4()));
+            let src = work.join("altmount");
+            let config_dir = work.join("config");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            copy_dir(&fixtures, &src);
+            std::fs::remove_file(src.join("metadata/tv/1/4.mkv.meta")).unwrap();
+            std::fs::remove_file(src.join("metadata/tv/3/11.mkv.meta")).unwrap();
+            let cfg_yaml = std::fs::read_to_string(src.join("config.yaml"))
+                .unwrap()
+                .replace("import_strategy: 'SYMLINK'", "import_strategy: 'STRM'")
+                .replace("host: ''", &format!("host: '{host}'"));
+            std::fs::write(src.join("config.yaml"), cfg_yaml).unwrap();
+            let sql = std::fs::read_to_string(src.join("altmount.sql")).unwrap();
+            let mut raw_db = SqliteConnectOptions::new()
+                .filename(src.join("altmount.db"))
+                .create_if_missing(true)
+                .connect()
+                .await
+                .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&mut raw_db)
+                .await
+                .unwrap();
+            drop(raw_db);
+
+            let db = Db::connect(&format!(
+                "sqlite:{}",
+                config_dir.join("infinidysk.sqlite").display()
+            ))
+            .await
+            .unwrap();
+            let mut vars = vec![(
+                IMPORT_FROM_VAR.to_owned(),
+                format!("altmount:{}", src.display()),
+            )];
+            if let Some(url) = env_override {
+                vars.push(("INFINIDYSK__NETWORK__PUBLIC_URL".to_owned(), url.to_owned()));
+            }
+            let cache = work.join("cache").to_string_lossy().into_owned();
+            import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
+                .await
+                .unwrap();
+
+            // Loading with env vars active must validate cleanly and apply the override.
+            let effective = ConfigStore::load_in(db.clone(), vars.clone(), cache.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                effective.settings().network.public_url,
+                expect_effective_url
+            );
+
+            // Loading after removing the temporary env var must restore the saved source URL.
+            let store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache)
+                .await
+                .unwrap();
+            // Other settings (SAB API key, providers, strm_dir) must ALWAYS survive save.
+            assert_eq!(store.settings().sab.api_key.0, "fixture-api-key");
+            assert_eq!(store.settings().providers.len(), 1);
+            assert_eq!(store.settings().imports.strm_dir, "/import");
+            assert_eq!(store.settings().network.public_url, expect_saved_url);
+            if expect_strm {
+                assert_eq!(store.settings().imports.strategy, ImportStrategy::Strm);
+            } else {
+                assert_eq!(store.settings().imports.strategy, ImportStrategy::Symlinks);
+            }
+
+            std::fs::remove_dir_all(work).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn altmount_interrupted_resume_binds_source_allows_remount_and_saves_paths_key() {
+        use sqlx::ConnectOptions as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        fn copy_dir(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/altmount");
+        let work = std::env::temp_dir().join(format!("infinidysk-am-resume-{}", Uuid::new_v4()));
+        let src_a = work.join("altmount-a");
+        let src_b = work.join("altmount-b");
+        let config_dir = work.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        copy_dir(&fixtures, &src_a);
+        std::fs::remove_file(src_a.join("metadata/tv/1/4.mkv.meta")).unwrap();
+        std::fs::remove_file(src_a.join("metadata/tv/3/11.mkv.meta")).unwrap();
+        // Clear mount_path so ALTMOUNT_PATHS_KEY relies on persisted legacy_paths.
+        let cfg_yaml = std::fs::read_to_string(src_a.join("config.yaml"))
+            .unwrap()
+            .replace("mount_path: '/mnt/altmount'", "mount_path: ''")
+            .replace(
+                "    is_backup_provider: false",
+                "    is_backup_provider: false\n    quota_bytes: 100000000000",
+            );
+        std::fs::write(src_a.join("config.yaml"), cfg_yaml).unwrap();
+        let sql = std::fs::read_to_string(src_a.join("altmount.sql")).unwrap();
+        let mut raw_db = SqliteConnectOptions::new()
+            .filename(src_a.join("altmount.db"))
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut raw_db)
+            .await
+            .unwrap();
+        drop(raw_db);
+
+        // Make a distinct installation B by giving its database a different user identity.
+        copy_dir(&src_a, &src_b);
+        let mut db_b = SqliteConnectOptions::new()
+            .filename(src_b.join("altmount.db"))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET user_id = 'other-admin'")
+            .execute(&mut db_b)
+            .await
+            .unwrap();
+        drop(db_b);
+
+        // Trigger a retryable failure on attempt 1 (unreadable queued NZB) after all 8 files commit.
+        std::fs::create_dir_all(src_a.join(".nzbs/tv/3.nzb")).unwrap();
+        let db = Db::connect(&format!(
+            "sqlite:{}",
+            config_dir.join("infinidysk.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let cache = work.join("cache").to_string_lossy().into_owned();
+        let vars_a = vec![(
+            IMPORT_FROM_VAR.to_owned(),
+            format!("altmount:{}", src_a.display()),
+        )];
+        let err = import_with_progress(&db, &config_dir, &vars_a, &cache, |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("retryable failure"), "{err}");
+        let cfg: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
+        assert_eq!(
+            cfg.get(ALTMOUNT_STATE_KEY).map(String::as_str),
+            Some("\"started\"")
+        );
+        assert!(cfg.contains_key(ALTMOUNT_SOURCE_KEY));
+        assert!(db.has_legacy_paths().await.unwrap());
+        // Stand in for probe usage the first attempt stored; the resume must keep it.
+        let mut usage: HashMap<Uuid, serde_json::Value> =
+            serde_json::from_str(&cfg["provider_usage"]).unwrap();
+        let [provider_id] = usage.keys().copied().collect::<Vec<_>>()[..] else {
+            panic!("expected one provider counter: {usage:?}");
+        };
+        usage.get_mut(&provider_id).unwrap()["used"] = 1234.into();
+        let probed = serde_json::to_string(&usage).unwrap();
+        db.write_config(&[("provider_usage", &probed)], &[])
+            .await
+            .unwrap();
+
+        // Attempting to resume with a different installation B must be rejected.
+        let vars_b = vec![(
+            IMPORT_FROM_VAR.to_owned(),
+            format!("altmount:{}", src_b.display()),
+        )];
+        let mismatch = import_with_progress(&db, &config_dir, &vars_b, &cache, |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mismatch.contains("does not match the installation"),
+            "{mismatch}"
+        );
+
+        // Fix the queued NZB and remount installation A at a different local path: resume succeeds
+        // even though 0 new files are imported, and ALTMOUNT_PATHS_KEY is still written.
+        std::fs::remove_dir(src_a.join(".nzbs/tv/3.nzb")).unwrap();
+        std::fs::write(
+            src_a.join(".nzbs/tv/3.nzb"),
+            b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file poster=\"a\" date=\"1\" subject=\"1.bin\"><groups><group>alt.binaries.test</group></groups><segments><segment bytes=\"4096\" number=\"1\">q-0@loopback</segment></segments></file></nzb>",
+        )
+        .unwrap();
+        let src_a_remounted = work.join("altmount-a-remounted");
+        std::fs::rename(&src_a, &src_a_remounted).unwrap();
+        let vars_remounted = vec![(
+            IMPORT_FROM_VAR.to_owned(),
+            format!("altmount:{}", src_a_remounted.display()),
+        )];
+        import_with_progress(&db, &config_dir, &vars_remounted, &cache, |_| {})
+            .await
+            .unwrap();
+
+        let cfg: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
+        assert_eq!(
+            cfg.get(ALTMOUNT_STATE_KEY).map(String::as_str),
+            Some("\"done\"")
+        );
+        assert!(!cfg.contains_key(ALTMOUNT_SOURCE_KEY));
+        assert!(
+            cfg.contains_key(ALTMOUNT_PATHS_KEY),
+            "ALTMOUNT_PATHS_KEY must be written from persisted legacy_paths"
+        );
+        let usage: HashMap<Uuid, serde_json::Value> =
+            serde_json::from_str(&cfg["provider_usage"]).unwrap();
+        assert!(
+            usage
+                .get(&provider_id)
+                .and_then(|u| u["used"].as_u64())
+                .is_some_and(|used| used >= 1234),
+            "{usage:?}"
+        );
+
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[tokio::test]
+    async fn altmount_startup_uses_provider_env_override_for_probes_without_persisting_it() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, post};
+        use sqlx::ConnectOptions as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        fn copy_dir(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        const ARTICLE: usize = 4096;
+        let plain = Corpus::generate(1, 5, ARTICLE).data[..5 * ARTICLE - 100].to_vec();
+        let vol1 = Corpus::generate(2, 3, ARTICLE).data[..3 * ARTICLE - 10].to_vec();
+        let vol2 = Corpus::generate(3, 4, ARTICLE).data[..4 * ARTICLE - 20].to_vec();
+        let server = LoopbackServer::start(
+            [
+                post("plain", "1.bin", &plain, ARTICLE),
+                post("vol1", "2.bin", &vol1, ARTICLE),
+                post("vol2", "3.bin", &vol2, ARTICLE),
+            ]
+            .concat(),
+        )
+        .await
+        .unwrap();
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/altmount");
+        let work = std::env::temp_dir().join(format!("infinidysk-am-prov-{}", Uuid::new_v4()));
+        let src = work.join("altmount");
+        let config_dir = work.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        copy_dir(&fixtures, &src);
+        let sql = std::fs::read_to_string(src.join("altmount.sql")).unwrap();
+        let mut raw_db = SqliteConnectOptions::new()
+            .filename(src.join("altmount.db"))
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut raw_db)
+            .await
+            .unwrap();
+        drop(raw_db);
+
+        let db = Db::connect(&format!(
+            "sqlite:{}",
+            config_dir.join("infinidysk.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let override_providers = serde_json::json!([{
+            "id": Uuid::now_v7(),
+            "name": "override-loopback",
+            "hostname": "127.0.0.1",
+            "port": server.addr().port(),
+            "tls": false,
+            "username": "",
+            "password": "env-only-password",
+            "max_connections": 2,
+            "pipeline_depth": 1,
+            "priority": 0,
+            "enabled": true
+        }])
+        .to_string();
+        let vars = vec![
+            (
+                IMPORT_FROM_VAR.to_owned(),
+                format!("altmount:{}", src.display()),
+            ),
+            ("INFINIDYSK__PROVIDERS".to_owned(), override_providers),
+        ];
+        let cache = work.join("cache").to_string_lossy().into_owned();
+        import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
+            .await
+            .unwrap();
+
+        // Both Probe files imported via the overridden loopback provider.
+        assert!(
+            db.item_by_path("/content/tv/1/4.mkv")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.item_by_path("/content/tv/3/11.mkv")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(server.body_commands() > 0);
+        // Saved DB settings keep the migrated provider, NOT the environment-owned override.
+        let store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache)
+            .await
+            .unwrap();
+        assert_eq!(store.settings().providers.len(), 1);
+        assert_eq!(
+            store.settings().providers[0].hostname,
+            "news.example.invalid"
+        );
+
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn altmount_settings_falls_back_when_mount_overlaps_config_dir() {
+        let yaml = "
+mount_path: /mnt
+providers:
+  - id: primary
+    host: news.newshosting.com
+    port: 563
+    username: u1
+    password: p1
+    max_connections: 20
+    tls: true
+    enabled: true
+    quota_bytes: 100000000000
+";
+        let config = infinidysk_import::altmount::Config::parse(yaml).unwrap();
+        let install = infinidysk_import::altmount::InstallSettings {
+            config,
+            sab_api_key: Some("kept-sab-key".to_owned()),
+            strm_key_hashes: Vec::new(),
+            provider_quota_used: vec![75_000_000_000],
+        };
+        let up = altmount_settings(&install, "/mnt/config/cache").unwrap();
+        assert_eq!(up.settings.mount.dir, Settings::default().mount.dir);
+        assert_eq!(up.settings.sab.api_key.0, "kept-sab-key");
+        assert_eq!(up.settings.providers.len(), 1);
+        assert_eq!(
+            up.quota_used,
+            [(up.settings.providers[0].id, 75_000_000_000)]
+        );
+        assert!(
+            up.notes
+                .iter()
+                .any(|n| n.contains("mount directory not carried over")),
+            "{:?}",
+            up.notes
+        );
+        let mut settings = up.settings;
+        assert!(settings.validate_in("/mnt/config/cache").is_ok());
+    }
+
+    #[tokio::test]
+    async fn altmount_startup_seeds_provider_quota_usage_into_db() {
+        use sqlx::ConnectOptions as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        let work = std::env::temp_dir().join(format!("infinidysk-am-quota-{}", Uuid::new_v4()));
+        let src = work.join("altmount");
+        let config_dir = work.join("config");
+        std::fs::create_dir_all(src.join("metadata")).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            src.join("config.yaml"),
+            "import:
+  import_strategy: SYMLINK
+providers:
+  - id: primary
+    host: news.example.invalid
+    port: 563
+    username: u1
+    password: p1
+    max_connections: 10
+    tls: true
+    enabled: true
+    quota_bytes: 100000000000
+",
+        )
+        .unwrap();
+        let sql = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../import/tests/fixtures/altmount/altmount.sql"),
+        )
+        .unwrap();
+        let mut raw_db = SqliteConnectOptions::new()
+            .filename(src.join("altmount.db"))
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut raw_db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "DELETE FROM import_queue;
+             DELETE FROM import_history;
+             INSERT OR REPLACE INTO system_stats (key, value) \
+             VALUES ('quota_used:primary', 100000000000);",
+        )
+        .execute(&mut raw_db)
+        .await
+        .unwrap();
+        drop(raw_db);
+
+        let db = Db::connect(&format!(
+            "sqlite:{}",
+            config_dir.join("infinidysk.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let cache = work.join("cache").to_string_lossy().into_owned();
+        let vars = vec![(
+            IMPORT_FROM_VAR.to_owned(),
+            format!("altmount:{}", src.display()),
+        )];
+        import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
+            .await
+            .unwrap();
+
+        let store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache)
+            .await
+            .unwrap();
+        let provider_id = store.settings().providers[0].id;
+        let reloaded = Quotas::load(db).await.unwrap();
+        reloaded.configure(&store.settings().providers);
+        let usage = reloaded.usage(provider_id);
+        assert_eq!(usage.used(), 100_000_000_000);
+        assert!(usage.exhausted());
+
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn staged_altmount_guard_removes_snapshot_on_drop_and_explicit_remove() {
+        let dir = std::env::temp_dir().join(format!("infinidysk-pg-guard-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join(infinidysk_import::altmount::postgres::STAGED);
+        let tmp = dir.join("altmount-postgres-import.sqlite.tmp");
+
+        // Simulates an error, panic, or cancellation after staging: Drop deletes the snapshot.
+        {
+            let _guard = StagedAltmountGuard::new(&dir);
+            std::fs::write(&staged, b"secret-snapshot").unwrap();
+            std::fs::write(&tmp, b"partial").unwrap();
+        }
+        assert!(!staged.exists());
+        assert!(!tmp.exists());
+
+        // Normal completion calls remove() explicitly before writing "done".
+        let guard = StagedAltmountGuard::new(&dir);
+        std::fs::write(&staged, b"secret-snapshot").unwrap();
+        guard.remove().unwrap();
+        assert!(!staged.exists());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn altmount_postgres_failed_import_removes_staged_snapshot() {
+        let Ok(base) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
+            eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let name = format!("altmount_pg_fail_{}", Uuid::new_v4().simple());
+        let dsn = crate::database::test_postgres_url(&base, &name);
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let expected_db = name.clone();
+        let outcome = tokio::spawn(async move {
+            let pg = sqlx::PgPool::connect(&dsn).await.unwrap();
+            let current: String = sqlx::query_scalar("SELECT current_database()")
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+            assert_eq!(current, expected_db);
+            sqlx::raw_sql(
+                "CREATE TABLE goose_db_version (id SERIAL PRIMARY KEY, version_id BIGINT NOT NULL, is_applied BOOLEAN NOT NULL);
+                 INSERT INTO goose_db_version (version_id, is_applied) VALUES (66, TRUE);
+                 CREATE TABLE users (id BIGSERIAL PRIMARY KEY, user_id TEXT NOT NULL, is_admin BOOLEAN NOT NULL DEFAULT FALSE, api_key TEXT);
+                 INSERT INTO users (user_id, is_admin, api_key) VALUES ('admin', TRUE, 'secret-key');
+                 CREATE TABLE system_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE system_stats (key TEXT PRIMARY KEY, value BIGINT NOT NULL);
+                 CREATE TABLE import_history (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_name TEXT NOT NULL, file_size BIGINT, virtual_path TEXT NOT NULL, category TEXT, completed_at TIMESTAMPTZ);
+                 CREATE TABLE file_health (id BIGSERIAL PRIMARY KEY, file_path TEXT NOT NULL, status TEXT NOT NULL, last_checked TIMESTAMPTZ, scheduled_check_at TIMESTAMPTZ);
+                 CREATE TABLE import_queue (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_path TEXT NOT NULL, status TEXT NOT NULL, category TEXT, priority BIGINT NOT NULL DEFAULT 2, file_size BIGINT, created_at TIMESTAMPTZ);",
+            )
+            .execute(&pg)
+            .await
+            .unwrap();
+            pg.close().await;
+
+            let work = std::env::temp_dir().join(format!("infinidysk-am-pg-fail-{}", Uuid::new_v4()));
+            let src = work.join("altmount");
+            let config_dir = work.join("config");
+            std::fs::create_dir_all(src.join("metadata")).unwrap();
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let yaml_dsn = dsn.replace('\'', "''");
+            std::fs::write(
+                src.join("config.yaml"),
+                format!(
+                    "database:\n  type: postgres\n  dsn: '{yaml_dsn}'\n\
+                     metadata:\n  root_path: '/config/metadata'\n\
+                     import:\n  import_strategy: 'NONE'\n"
+                ),
+            )
+            .unwrap();
+
+            let db = Db::connect(&format!(
+                "sqlite:{}",
+                config_dir.join("infinidysk.sqlite").display()
+            ))
+            .await
+            .unwrap();
+            let cache = work.join("cache").to_string_lossy().into_owned();
+            let err = Box::pin(import_altmount_with_progress(
+                &db,
+                &config_dir,
+                &src,
+                Path::new("/config"),
+                &[],
+                &cache,
+                |_| {},
+            ))
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("NONE is not supported"), "{err}");
+            assert!(
+                !config_dir
+                    .join(infinidysk_import::altmount::postgres::STAGED)
+                    .exists(),
+                "staged PostgreSQL snapshot must be deleted when import fails after copying"
+            );
+            std::fs::remove_dir_all(work).unwrap();
+        })
+        .await;
+        let dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await;
+        admin.close().await;
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
+        dropped.expect("drop the test database");
+    }
+
+    #[test]
+    fn npgsql_connection_string_preserves_supported_settings_and_rejects_unsupported_ssl() {
+        let no_env = |_: &str| None;
+        // Omitting sslmode omits SSL Mode so 1.x uses its default (Prefer), not Disable.
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice:s%3Becret%3D1@db.example:5433/postgres?application_name=upgrade/test&dbname=postgres",
+                "tmp_db",
+                no_env,
+            )
+            .unwrap(),
+            "Host=db.example;Port=5433;Database=tmp_db;Username=alice;Password=\"s;ecret=1\""
+        );
+        // A decoded control character is quoted: the 1.x parser rejects it unquoted.
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice:p%0Aq@db.example/postgres",
+                "tmp_db",
+                no_env
+            )
+            .unwrap(),
+            "Host=db.example;Port=5432;Database=tmp_db;Username=alice;Password=\"p\nq\""
+        );
+
+        // postgresql:// scheme, IPv6 host, default port, optional password, and explicit sslmode.
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgresql://alice@[::1]/postgres?sslmode=require",
+                "tmp_db",
+                no_env,
+            )
+            .unwrap(),
+            "Host=::1;Port=5432;Database=tmp_db;Username=alice;SSL Mode=Require"
+        );
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice:pw@localhost?ssl-mode=disable",
+                "tmp_db",
+                no_env,
+            )
+            .unwrap(),
+            "Host=localhost;Port=5432;Database=tmp_db;Username=alice;Password=pw;SSL Mode=Disable"
+        );
+
+        // PGPORT and PGSSLMODE apply when absent from the URL, while URL values take precedence.
+        assert_eq!(
+            npgsql_connection_string_with("postgres://alice@localhost/postgres", "tmp_db", |key| {
+                match key {
+                    "PGPORT" => Some("5439".to_owned()),
+                    "PGSSLMODE" => Some("require".to_owned()),
+                    _ => None,
+                }
+            })
+            .unwrap(),
+            "Host=localhost;Port=5439;Database=tmp_db;Username=alice;SSL Mode=Require"
+        );
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice@localhost:5434/postgres?sslmode=disable",
+                "tmp_db",
+                |key| match key {
+                    "PGPORT" => Some("5439".to_owned()),
+                    "PGSSLMODE" => Some("verify-full".to_owned()),
+                    _ => None,
+                },
+            )
+            .unwrap(),
+            "Host=localhost;Port=5434;Database=tmp_db;Username=alice;SSL Mode=Disable"
+        );
+
+        // Unsupported certificate/SSL modes and overrides fail explicitly without leaking credentials.
+        let secret_user = "secret_pg_user_99";
+        let secret_pass = "secret_pg_pass_99";
+        for (bad, want) in [
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@h:5432/postgres?sslmode=verify-full"
+                ),
+                "verify-ca or verify-full",
+            ),
+            (
+                format!("postgres://{secret_user}:{secret_pass}@h:5432/postgres?sslmode=verify-ca"),
+                "verify-ca or verify-full",
+            ),
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@h:5432/postgres?sslmode=require&sslrootcert=/etc/ssl/ca.pem"
+                ),
+                "`sslrootcert`",
+            ),
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@h:5432/postgres?sslcert=/etc/ssl/client.crt"
+                ),
+                "`sslcert`",
+            ),
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@%2Fvar%2Frun%2Fpostgresql/postgres"
+                ),
+                "Unix socket",
+            ),
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@h:5432/postgres?host=/var/run/postgresql"
+                ),
+                "`host`",
+            ),
+        ] {
+            let err = npgsql_connection_string_with(&bad, "tmp_db", no_env).unwrap_err();
+            assert!(err.contains(want), "expected `{want}` in `{err}`");
+            assert!(
+                !err.contains(secret_user) && !err.contains(secret_pass),
+                "diagnostic leaked credentials: {err}"
+            );
+        }
+
+        let base_url = format!("postgres://{secret_user}:{secret_pass}@h/postgres");
+        for (var, val, want) in [
+            ("PGPORT", "not-a-port", "`PGPORT`"),
+            ("PGPORT", " 5439 ", "`PGPORT`"),
+            ("PGSSLMODE", "verify-full", "verify-ca or verify-full"),
+            ("PGSSLMODE", " require ", "`PGSSLMODE`"),
+            ("PGSSLROOTCERT", "/etc/ssl/ca.pem", "`PGSSLROOTCERT`"),
+            ("PGSSLCERT", "/etc/ssl/client.crt", "`PGSSLCERT`"),
+            ("PGSSLKEY", "/etc/ssl/client.key", "`PGSSLKEY`"),
+            ("PGHOSTADDR", "127.0.0.1", "`PGHOSTADDR`"),
+            ("PGOPTIONS", "-c search_path=alt", "`PGOPTIONS`"),
+        ] {
+            let err = npgsql_connection_string_with(&base_url, "tmp_db", |key| {
+                (key == var).then(|| val.to_owned())
+            })
+            .unwrap_err();
+            assert!(err.contains(want), "expected `{want}` in `{err}`");
+            assert!(
+                !err.contains(secret_user) && !err.contains(secret_pass),
+                "diagnostic leaked credentials: {err}"
+            );
+        }
+    }
+}
+
+/// Config key set once a finished C# import keeps broken unowned files for review.
+const UNOWNED_KEPT_KEY: &str = "upgrade.unowned_kept";
+
+/// Keeps broken files no Arr imported in Needs attention on installs imported from C#
+/// while the default was to delete them.
+// ponytail: remove before beta 1; every alpha install has run it by then.
+pub async fn keep_unowned_migrated(db: &Db, store: &mut ConfigStore) {
+    let stored = match db.config().await {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(reason = %error, "could not read the C# import state");
+            return;
+        }
+    };
+    let done = stored
+        .iter()
+        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
+    if !done || stored.iter().any(|(k, _)| k == UNOWNED_KEPT_KEY) {
+        return;
+    }
+    let mut next = store.settings().clone();
+    next.health.unowned_action = UnownedAction::ActionNeeded;
+    match store.save(next).await {
+        Ok(()) => tracing::info!("broken files not imported by an Arr now stay in Needs attention"),
+        Err(error @ crate::config::Error::Locked(_)) => {
+            tracing::warn!(reason = %error, "kept the configured action for broken unowned files");
+        }
+        Err(error) => {
+            tracing::warn!(reason = %error, "could not keep broken unowned files for review");
+            return;
+        }
+    }
+    if let Err(error) = db.write_config(&[(UNOWNED_KEPT_KEY, "true")], &[]).await {
+        tracing::warn!(reason = %error, "could not record the broken-file setting change");
+    }
+}
+
+/// Brings back files an earlier C# import skipped that a library symlink or STRM file
+/// still points at, now that the importer carries more over. Runs once, in the
+/// background; a run cut short, without a readable library or with provider errors
+/// runs again on the next start.
+// ponytail: remove before beta 1; every alpha install has run it by then. Files written
+// by a run that hit provider errors are left out of the import report.
+const SKIPPED_RETRIED_KEY: &str = "upgrade.skipped_retried.5";
+
+pub async fn retry_skipped(db: Db, config: PathBuf, settings: Settings, cancel: CancellationToken) {
+    // Archived migration state never authorizes network activity on startup.
+    let client = Arc::new(Client::new(Vec::new()));
+    let stored = match db.config().await {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(reason = %error, "could not read the C# import state");
+            return;
+        }
+    };
+    let done = stored
+        .iter()
+        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
+    if !done || stored.iter().any(|(k, _)| k == SKIPPED_RETRIED_KEY) {
+        return;
+    }
+    let report: String = stored
+        .iter()
+        .find(|(k, _)| k == REPORT_KEY)
+        .and_then(|(_, v)| serde_json::from_str(v).ok())
+        .unwrap_or_default();
+    let mut set = vec![(SKIPPED_RETRIED_KEY, "true".to_owned())];
+    if config.join("db.sqlite").is_file() {
+        match infinidysk_import::restore_nzb_downloads(&config, &db).await {
+            Ok(restored) => tracing::info!(restored, "restored missing C# NZB download links"),
+            Err(error) => {
+                tracing::warn!(reason = %error, "could not restore C# NZB download links");
+                return;
+            }
+        }
+        let roots: Vec<PathBuf> = settings
+            .imports
+            .library_dirs
+            .iter()
+            .map(|d| PathBuf::from(&d.path))
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
+        let mounts = [(PathBuf::from(&settings.mount.dir), "the mount")];
+        let resolver = match crate::library::PointerResolver::load(&db, &settings).await {
+            Ok(resolver) => resolver,
+            Err(reason) => {
+                tracing::warn!(%reason, "could not resolve library pointers for skipped imports");
+                return;
+            }
+        };
+        let walking = cancel.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            crate::maintenance::pointers::read_folders(
+                &roots,
+                Path::new(""),
+                &mounts,
+                &resolver,
+                &walking,
+                &|_| {},
+            )
+        })
+        .await;
+        let pointers = match read {
+            Ok(Ok(pointers)) => pointers,
+            Ok(Err(crate::maintenance::Stop::Reason(reason))) => {
+                tracing::warn!(%reason, "could not read the library to bring back files the C# import skipped");
+                return;
+            }
+            Ok(Err(_)) => return,
+            Err(error) => {
+                tracing::warn!(reason = %error, "could not read the library to bring back files the C# import skipped");
+                return;
+            }
+        };
+        let retried = tokio::select! {
+            () = cancel.cancelled() => return,
+            r = infinidysk_import::retry_files(&config, &db, &client, |id, path| {
+                pointers.keep(infinidysk_core::ItemId(id), path)
+            }) => r,
+        };
+        let imported = match retried {
+            Ok(imported) => imported,
+            Err(error) => {
+                tracing::warn!(reason = %error, "could not bring back files the C# import skipped");
+                return;
+            }
+        };
+        tracing::info!(
+            files = imported.files,
+            skipped = imported.skipped_count,
+            "brought back files the C# import skipped that the library links to"
+        );
+        if imported.provider_errors > 0 {
+            tracing::warn!(
+                errors = imported.provider_errors,
+                "providers failed while bringing back files the C# import skipped; \
+                 trying again on the next start"
+            );
+            return;
+        }
+        let text = format!("{report}\nFiles the library links to, retried:\n{imported}");
+        set.push((REPORT_KEY, serde_json::to_string(&text).unwrap_or_default()));
+    } else {
+        tracing::warn!(
+            reason = "the C# database is gone",
+            "could not bring back files the C# import skipped"
+        );
+    }
+    let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if let Err(error) = db.write_config(&set, &[]).await {
+        tracing::warn!(reason = %error, "could not record the retry of skipped C# files");
     }
 }

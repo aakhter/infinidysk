@@ -2,7 +2,7 @@
 use infinidysk_core::{Par2Proof, Segment, Segments};
 use infinidysk_health::par2::{Budget, Error, Outcome, Plan, Source};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_par2::repair::{Limits, RecoverySet};
+use infinidysk_par2::fork_repair::{Limits, RecoverySet};
 use infinidysk_testkit::{Article, LoopbackServer, post};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -44,6 +44,7 @@ fn setup(budget: Budget, remove: bool) -> (Plan, Vec<Article>, RecoverySet) {
         sources.push(Source {
             segments: ranges,
             proof: Par2Proof {
+                set_id: None,
                 file_length: file.length,
                 file_md5: file.hash,
                 md5_16k: file.hash_16k,
@@ -206,6 +207,7 @@ fn partial_or_untrusted_import_ranges_do_not_become_repair_bindings() {
         .map(|f| Source {
             segments: Segments::default(),
             proof: Par2Proof {
+                set_id: None,
                 file_length: f.length,
                 file_md5: f.hash,
                 md5_16k: f.hash_16k,
@@ -297,6 +299,7 @@ fn large_slices_reserve_for_actual_damage_and_cancel_errors_have_one_public_outc
             ..Segments::default()
         },
         proof: Par2Proof {
+            set_id: None,
             file_id: id,
             file_md5: [0; 16],
             md5_16k: [0; 16],
@@ -320,7 +323,7 @@ fn large_slices_reserve_for_actual_damage_and_cancel_errors_have_one_public_outc
         "one damaged large slice fits; eight is a policy ceiling, not a reservation"
     );
     assert!(matches!(
-        Error::from(infinidysk_par2::repair::Error::Cancelled),
+        Error::from(infinidysk_par2::fork_repair::Error::Cancelled),
         Error::Cancelled
     ));
 }
@@ -389,7 +392,7 @@ async fn complete_articles_roundtrip_through_the_durable_store_after_whole_file_
         .await
         .expect("atomic verified publication");
     let reader = Client::new([]);
-    assert!(reader.set_repairs(store.clone()));
+    assert!(reader.set_fork_repairs(store.clone()));
     for (id, bytes) in expected {
         assert_eq!(
             reader
@@ -461,7 +464,7 @@ async fn changed_healthy_bytes_in_a_mixed_article_cannot_be_published() {
     let next = Mutex::new(Some(provider(&changed_server, &downloads)));
     let weak = Arc::downgrade(&client);
     let completed = AtomicUsize::new(0);
-    client.set_sink(Box::new(move |_, _, _, _, _| {
+    client.set_revision_sink(Box::new(move |_, _, _, _, _| {
         // One BODY was a missing article. Switch after the final successful BODY
         // of the original verification, before mixed-article assembly reads.
         if completed.fetch_add(1, Ordering::SeqCst) + 1 == requests - 1 {
@@ -503,6 +506,7 @@ fn discovery_fixture(missing: &[usize]) -> DiscoveryFixture {
             anchors.push(Anchor {
                 ids: ids[3..5].to_vec(),
                 proof: Par2Proof {
+                    set_id: None,
                     file_length: file.length,
                     file_md5: file.hash,
                     md5_16k: file.hash_16k,

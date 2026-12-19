@@ -659,7 +659,7 @@ async fn warming_reports_the_exact_confirmed_missing_slice_for_health_repair() {
             "/unused",
         )
         .with_native_cache(Some(cache))
-        .with_report(Arc::new(move |id, index, fault| {
+        .with_report(Arc::new(move |id, _, index, fault| {
             reported.lock().unwrap().push((id, index, fault));
         })),
     );
@@ -783,11 +783,23 @@ async fn retained_verified_articles_warm_final_media_without_provider_or_wire_re
     let t = Temp::new();
     let (vfs, item, cache, corpus, server, client) = fixture(&t, false).await;
     let decoded = Arc::new(infinidysk_stream::Cache::new(true, 16_000_000));
-    for (article, data) in corpus.articles.iter().zip(corpus.data.chunks(256 * 1024)) {
+    for (index, (article, data)) in corpus
+        .articles
+        .iter()
+        .zip(corpus.data.chunks(256 * 1024))
+        .enumerate()
+    {
         decoded.insert_revision(
             &article.message_id,
             infinidysk_nntp::RepairRevision::Base,
-            bytes::Bytes::copy_from_slice(data),
+            &infinidysk_nntp::Body {
+                data: bytes::Bytes::copy_from_slice(data),
+                offset: index as u64 * (256 * 1024),
+                file_size: corpus.data.len() as u64,
+                part: Some(u32::try_from(index + 1).unwrap()),
+                total: Some(u32::try_from(corpus.articles.len()).unwrap()),
+                announced: data.len() as u64,
+            },
         );
     }
     client.replace([]);

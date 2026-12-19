@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -47,33 +48,29 @@ export function NativeCachePanel({
     });
   return (
     <>
-      <SettingsPanel title="Playback cache">
+      <SettingsPanel title={i18n.t("native_cache.playback_cache")}>
         <Toggle
           id="native-cache-enabled"
           label={
-            <>
-              Enable native cache{" "}
+            <>{i18n.t("native_cache.enable_native_cache")}{" "}
               <Locked locked={locked("native_cache.enabled")} />
             </>
           }
-          hint="Verified media is shared by FUSE, WebDAV and STRM. Storage changes require a restart."
+          hint={i18n.t("native_cache.verified_media_is_shared_by_fuse_webdav")}
           checked={value.enabled}
           disabled={locked("native_cache.enabled")}
           onChange={(enabled) => patch({ enabled })}
         />
         <Toggle
           id="native-prefer-v2-writes"
-          label={<>Write new blocks to v2 storage <Locked locked={locked("native_cache.prefer_native_writes")} /></>}
-          hint="New blocks use writable v2 folders after restart. Existing v1 blocks and compatible write settings are retained."
+          label={<>{i18n.t("native_cache.write_new_blocks_to_v2_storage")}{" "}<Locked locked={locked("native_cache.prefer_native_writes")} /></>}
+          hint={i18n.t("native_cache.new_blocks_use_writable_v2_folders_after")}
           checked={value.prefer_native_writes ?? false}
           disabled={locked("native_cache.prefer_native_writes")}
           onChange={(prefer_native_writes) => patch({ prefer_native_writes })}
         />
         {value.recovery_mode && (
-          <p role="status" className="text-sm text-warning-text">
-            Recovery mode is selected. Writes and eviction stay on hold after
-            restart.
-          </p>
+          <p role="status" className="text-sm text-warning-text">{i18n.t("native_cache.recovery_mode_is_selected_writes_and_eviction")}{" "}</p>
         )}
       </SettingsPanel>
       <OriginalCacheSettings
@@ -85,36 +82,27 @@ export function NativeCachePanel({
         className="group border-t pt-4"
         open={value.legacy ? undefined : true}
       >
-        <summary className="cursor-pointer p-4 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          Advanced cache settings
-          <span className="mt-1 block text-xs font-normal text-muted-foreground">
-            Buffer limits, new storage folders and recovery options.
-          </span>
+        <summary className="cursor-pointer p-4 text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{i18n.t("native_cache.advanced_cache_settings")}{" "}<span className="mt-1 block text-xs font-normal text-muted-foreground">{i18n.t("native_cache.buffer_limits_new_storage_folders_and_recovery")}{" "}</span>
         </summary>
         <div className="space-y-5 border-t p-4">
-          <SettingsPanel title="Storage layout and recovery">
-            <p className="text-sm text-muted-foreground">
-              Keeps verified media chunks for playback over FUSE, WebDAV and
-              STRM. Storage changes take effect after a restart. Use a separate,
-              empty folder for a new cache.
-            </p>
+          <SettingsPanel title={i18n.t("native_cache.storage_layout_and_recovery")}>
+            <p className="text-sm text-muted-foreground">{i18n.t("native_cache.keeps_verified_media_chunks_for_playback_over")}{" "}</p>
             <Toggle
               id="native-recovery-mode"
               label={
-                <>
-                  Recovery mode{" "}
+                <>{i18n.t("native_cache.recovery_mode")}{" "}
                   <Locked locked={locked("native_cache.recovery_mode")} />
                 </>
               }
-              hint="Requires a restart. Reconstructs coverage only from matching Rust recovery records and verified bytes. Payload writes and eviction stay off until you turn this off and restart. Existing older chunks without records cannot be reconstructed."
+              hint={i18n.t("native_cache.requires_a_restart_reconstructs_coverage_only_from")}
               checked={value.recovery_mode}
               disabled={locked("native_cache.recovery_mode")}
               onChange={(recovery_mode) => patch({ recovery_mode })}
             />
             <Field
               id="native-catalogue"
-              label="Local catalogue directory"
-              hint="Keep this on local storage, separate from media cache volumes."
+              label={i18n.t("native_cache.local_catalogue_directory")}
+              hint={i18n.t("native_cache.keep_this_on_local_storage_separate_from")}
             >
               <Input
                 id="native-catalogue"
@@ -161,16 +149,12 @@ export function NativeCachePanel({
                 </Field>
               ))}
             </div>
-            <p className="text-sm text-muted-foreground">
-              Disable the disk segment cache before enabling this cache. If
-              storage is unavailable or slow, playback uses the source.
-            </p>
+            <p className="text-sm text-muted-foreground">{i18n.t("native_cache.disable_the_disk_segment_cache_before_enabling")}{" "}</p>
             <div className="space-y-4">
               {value.folders.map((f, i) => (
                 <div key={f.id} className="space-y-3 rounded-lg border p-4">
                   <div className="flex items-center justify-between">
-                    <span className="text-sm font-medium">
-                      Cache folder {i + 1}
+                    <span className="text-sm font-medium">{i18n.t("native_cache.cache_folder")}{" "}{i + 1}
                     </span>
                     <Button
                       type="button"
@@ -182,11 +166,9 @@ export function NativeCachePanel({
                           folders: value.folders.filter((_, j) => j !== i),
                         })
                       }
-                    >
-                      Remove
-                    </Button>
+                    >{i18n.t("native_cache.remove")}{" "}</Button>
                   </div>
-                  <Field id={`native-folder-${f.id}-path`} label="Path">
+                  <Field id={`native-folder-${f.id}-path`} label={i18n.t("native_cache.path")}>
                     <Input
                       id={`native-folder-${f.id}-path`}
                       value={f.path}
@@ -195,7 +177,7 @@ export function NativeCachePanel({
                     />
                   </Field>
                   <div className="grid gap-3 sm:grid-cols-2">
-                    <Field label="Quota (GB)">
+                    <Field label={i18n.t("native_cache.quota_gb")}>
                       <Input
                         type="number"
                         min={1}
@@ -208,7 +190,7 @@ export function NativeCachePanel({
                         }
                       />
                     </Field>
-                    <Field label="Keep free (GB)">
+                    <Field label={i18n.t("native_cache.keep_free_gb")}>
                       <Input
                         type="number"
                         min={0}
@@ -221,7 +203,7 @@ export function NativeCachePanel({
                         }
                       />
                     </Field>
-                    <Field label="Placement priority">
+                    <Field label={i18n.t("native_cache.placement_priority")}>
                       <Input
                         type="number"
                         value={f.priority}
@@ -232,8 +214,8 @@ export function NativeCachePanel({
                       />
                     </Field>
                     <Field
-                      label="Maximum age (hours)"
-                      hint="Zero keeps files until space is needed."
+                      label={i18n.t("native_cache.maximum_age_hours")}
+                      hint={i18n.t("native_cache.zero_keeps_files_until_space_is_needed")}
                     >
                       <Input
                         type="number"
@@ -248,14 +230,14 @@ export function NativeCachePanel({
                   </div>
                   <Toggle
                     id={`native-folder-${f.id}-enabled`}
-                    label="Enabled"
+                    label={i18n.t("native_cache.enabled")}
                     checked={f.enabled}
                     disabled={locked("native_cache.folders")}
                     onChange={(enabled) => folder(i, { enabled })}
                   />
                   <Toggle
                     id={`native-folder-${f.id}-readonly`}
-                    label="Read only"
+                    label={i18n.t("native_cache.read_only")}
                     checked={f.read_only}
                     disabled={locked("native_cache.folders")}
                     onChange={(read_only) => folder(i, { read_only })}
@@ -285,9 +267,7 @@ export function NativeCachePanel({
                     ],
                   })
                 }
-              >
-                Add cache folder
-              </Button>
+              >{i18n.t("native_cache.add_cache_folder")}{" "}</Button>
             </div>
           </SettingsPanel>
           {!value.legacy && value.folders.length > 0 && <LegacyCacheImport />}
@@ -298,9 +278,7 @@ export function NativeCachePanel({
           <Link
             className="text-primary underline underline-offset-4"
             to="/native-cache"
-          >
-            View cache activity and cached files
-          </Link>
+          >{i18n.t("native_cache.view_cache_activity_and_cached_files")}{" "}</Link>
         </p>
       )}
     </>
@@ -373,66 +351,42 @@ export function NativeCacheBrowser({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Evict cached file?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Future playback will fetch this file from its Usenet source.
-              Active or pinned files stay protected.
-            </AlertDialogDescription>
+            <AlertDialogTitle>{i18n.t("native_cache.evict_cached_file")}</AlertDialogTitle>
+            <AlertDialogDescription>{i18n.t("native_cache.future_playback_will_fetch_this_file_from")}{" "}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{i18n.t("native_cache.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => {
                 if (evict) action.mutate({ entry: evict, operation: "evict" });
                 setEvict(null);
               }}
-            >
-              Evict
-            </AlertDialogAction>
+            >{i18n.t("native_cache.evict")}{" "}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      <SettingsPanel title="Cached files">
+      <SettingsPanel title={i18n.t("native_cache.cached_files")}>
         {status.error && <Failure error={status.error} />}
         {status.data?.reason && (
           <p className="text-sm text-destructive">{status.data.reason}</p>
         )}
         {!status.data?.available ? (
-          <p className="text-sm text-muted-foreground">
-            The final-media cache is inactive. Enable it, save settings, and
-            restart to use it.
-          </p>
+          <p className="text-sm text-muted-foreground">{i18n.t("native_cache.the_final_media_cache_is_inactive_enable")}{" "}</p>
         ) : (
           <>
             <p className="text-sm text-muted-foreground">
-              {status.data.stats?.files ?? 0} files ·{" "}
-              {bytes(status.data.stats?.bytes ?? 0)} verified bytes. Coverage is
-              a catalogue snapshot; reads verify stored bytes. Health checks
-              automatically pin a complete copy of a damaged source. Unpinning
-              that copy allows eviction.
-            </p>
+              {status.data.stats?.files ?? 0}{" "}{i18n.t("native_cache.files")}{" "}
+              {bytes(status.data.stats?.bytes ?? 0)}{" "}{i18n.t("native_cache.verified_bytes_coverage_is_a_catalogue_snapshot")}{" "}</p>
             {status.data.stats?.io && (
               <div className="space-y-1 rounded-lg border p-3 text-xs text-muted-foreground">
-                <p className="text-sm font-medium text-foreground">
-                  Storage I/O since restart
-                </p>
+                <p className="text-sm font-medium text-foreground">{i18n.t("native_cache.storage_i_o_since_restart")}{" "}</p>
                 <p>
-                  {bytes(status.data.stats.io.verified_read_bytes)} verified
-                  block reads · {bytes(status.data.stats.io.synced_write_bytes)}{" "}
-                  synced writes
-                </p>
+                  {bytes(status.data.stats.io.verified_read_bytes)}{" "}{i18n.t("native_cache.verified_block_reads")}{" "}{bytes(status.data.stats.io.synced_write_bytes)}{" "}{i18n.t("native_cache.synced_writes")}{" "}</p>
                 <p>
-                  {status.data.stats.io.active} running ·{" "}
-                  {status.data.stats.io.queued} queued ·{" "}
-                  {status.data.stats.io.available_buffer_blocks} buffer blocks
-                  available · {status.data.stats.io.failed} failed requests
-                </p>
-                <p>
-                  Tracks physical cache work, including work still running after
-                  a caller times out. Synced writes can precede catalogue
-                  publication. These totals are separate from bytes sent to
-                  players and provider traffic.
-                </p>
+                  {status.data.stats.io.active}{" "}{i18n.t("native_cache.running")}{" "}
+                  {status.data.stats.io.queued}{" "}{i18n.t("native_cache.queued")}{" "}
+                  {status.data.stats.io.available_buffer_blocks}{" "}{i18n.t("native_cache.buffer_blocks_available")}{" "}{status.data.stats.io.failed}{" "}{i18n.t("native_cache.failed_requests")}{" "}</p>
+                <p>{i18n.t("native_cache.tracks_physical_cache_work_including_work_still")}{" "}</p>
               </div>
             )}
             <NativeCacheTools />
@@ -442,9 +396,9 @@ export function NativeCacheBrowser({
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b text-left text-muted-foreground">
-                    <th className="p-2">File</th>
-                    <th className="p-2">Coverage</th>
-                    <th className="p-2">Actions</th>
+                    <th className="p-2">{i18n.t("native_cache.file")}</th>
+                    <th className="p-2">{i18n.t("native_cache.coverage")}</th>
+                    <th className="p-2">{i18n.t("native_cache.actions")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -465,9 +419,7 @@ export function NativeCacheBrowser({
                           variant="ghost"
                           size="sm"
                           onClick={() => setSelected(entry)}
-                        >
-                          Ranges
-                        </Button>
+                        >{i18n.t("native_cache.ranges")}{" "}</Button>
                         <Button
                           type="button"
                           variant="ghost"
@@ -488,9 +440,7 @@ export function NativeCacheBrowser({
                           size="sm"
                           disabled={entry.pinned || action.isPending}
                           onClick={() => setEvict(entry)}
-                        >
-                          Evict
-                        </Button>
+                        >{i18n.t("native_cache.evict")}{" "}</Button>
                       </td>
                     </tr>
                   ))}
@@ -504,24 +454,18 @@ export function NativeCacheBrowser({
                 size="sm"
                 disabled={offset === 0}
                 onClick={() => setOffset(Math.max(0, offset - 50))}
-              >
-                Previous
-              </Button>
+              >{i18n.t("native_cache.previous")}{" "}</Button>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 disabled={(entries.data?.length ?? 0) < 50}
                 onClick={() => setOffset(offset + 50)}
-              >
-                Next
-              </Button>
+              >{i18n.t("native_cache.next")}{" "}</Button>
             </div>
             {selected && (
               <div className="space-y-1 rounded-lg border p-3">
-                <p className="text-sm font-medium">
-                  Verified ranges (end exclusive)
-                </p>
+                <p className="text-sm font-medium">{i18n.t("native_cache.verified_ranges_end_exclusive")}{" "}</p>
                 {coverage.error && <Failure error={coverage.error} />}
                 <p className="break-words font-mono text-xs">
                   {coverage.data
@@ -624,14 +568,9 @@ function LegacyCacheImport() {
     }
   };
   return (
-    <SettingsPanel title="Import a 1.x native cache">
-      <p className="text-sm text-muted-foreground">
-        Import the C# installation first. Keep 1.x stopped while copying its
-        cache. Verified blocks are copied into the separate Rust cache; the old
-        cache remains available for rollback. The destination needs enough free
-        space. Source revisions that cannot be proven are skipped.
-      </p>
-      <Field id="legacy-native-metadata" label="1.x native metadata directory">
+    <SettingsPanel title={i18n.t("native_cache.import_a_1_x_native_cache")}>
+      <p className="text-sm text-muted-foreground">{i18n.t("native_cache.import_the_c_installation_first_keep_1")}{" "}</p>
+      <Field id="legacy-native-metadata" label={i18n.t("native_cache.1_x_native_metadata_directory")}>
         <Input
           id="legacy-native-metadata"
           value={path}
@@ -642,7 +581,7 @@ function LegacyCacheImport() {
       </Field>
       {folders.map((folder, index) => (
         <div key={index} className="grid gap-2 sm:grid-cols-2">
-          <Field id={`legacy-folder-${index}-id`} label="1.x folder ID">
+          <Field id={`legacy-folder-${index}-id`} label={i18n.t("native_cache.1_x_folder_id")}>
             <Input
               id={`legacy-folder-${index}-id`}
               value={folder.id}
@@ -658,7 +597,7 @@ function LegacyCacheImport() {
           </Field>
           <Field
             id={`legacy-folder-${index}-path`}
-            label="1.x cache folder path"
+            label={i18n.t("native_cache.1_x_cache_folder_path")}
           >
             <Input
               id={`legacy-folder-${index}-path`}
@@ -683,16 +622,12 @@ function LegacyCacheImport() {
           variant="outline"
           disabled={running || folders.length >= 32}
           onClick={() => setFolders([...folders, { id: "", path: "" }])}
-        >
-          Add source folder
-        </Button>
+        >{i18n.t("native_cache.add_source_folder")}{" "}</Button>
       )}
       {progress && (
         <p className="text-sm" role="status">
           {progress.complete ? "Import complete" : "Import progress saved"} ·{" "}
-          {bytes(progress.bytes)} processed · {progress.rejected} rejected
-          entries or blocks.
-        </p>
+          {bytes(progress.bytes)}{" "}{i18n.t("native_cache.processed")}{" "}{progress.rejected}{" "}{i18n.t("native_cache.rejected_entries_or_blocks")}{" "}</p>
       )}
       {failure && (
         <p className="text-sm text-destructive" role="alert">
@@ -719,9 +654,7 @@ function LegacyCacheImport() {
             onClick={() => {
               active.current = false;
             }}
-          >
-            Pause after this batch
-          </Button>
+          >{i18n.t("native_cache.pause_after_this_batch")}{" "}</Button>
         )}
         {progress && !running && (
           <Button
@@ -732,9 +665,7 @@ function LegacyCacheImport() {
               setProgress(null);
               setFailure(null);
             }}
-          >
-            Start another import
-          </Button>
+          >{i18n.t("native_cache.start_another_import")}{" "}</Button>
         )}
       </div>
     </SettingsPanel>

@@ -1,7 +1,7 @@
 //! Bounded filesystem slices over a durable directory queue. Only an entirely
 //! finished generation can replace the public index.
 use super::{Known, digest};
-use crate::library::{Found, classify_checked};
+use crate::library::{Found, classify};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use infinidysk_core::media;
 use infinidysk_db::{
@@ -152,7 +152,7 @@ impl Walker<'_> {
                         depth: directory.depth + 1,
                     });
                 }
-            } else if let Some(pointer) = classify_checked(&path, &metadata, known)? {
+            } else if let Some(pointer) = classify(&path, &metadata, known)? {
                 found.push(pointer);
             }
         }
@@ -436,11 +436,11 @@ mod tests {
         fs::write(&path, b"not-a-pointer").unwrap();
         let metadata = fs::metadata(&path).unwrap();
         assert!(
-            classify_checked(&path, &metadata, &Known::default())
+            classify(&path, &metadata, &Known::default())
                 .unwrap()
                 .is_none()
         );
         fs::remove_file(&path).unwrap();
-        assert!(classify_checked(&path, &metadata, &Known::default()).is_err());
+        assert!(classify(&path, &metadata, &Known::default()).is_err());
     }
 }

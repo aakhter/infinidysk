@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, body, type Schemas } from "./api/client";
+import { api, body, HttpError, type Schemas } from "./api/client";
+import i18n from "./i18n";
 
 export type Settings = Schemas["Settings"];
 
-export function useSettings() {
-  return useQuery({ queryKey: ["settings"], queryFn: () => body(api.GET("/api/v1/settings")) });
+/** `refetchInterval` reloads the settings while the page is open, for pages that must notice changes made elsewhere. */
+export function useSettings(refetchInterval?: number) {
+  return useQuery({ queryKey: ["settings"], queryFn: () => body(api.GET("/api/v1/settings")), refetchInterval });
 }
 
 export function useCatalog() {
@@ -15,17 +17,56 @@ export function useCatalog() {
   });
 }
 
-/** Saves the whole settings document; masked secrets sent back unchanged are kept. */
-export function useSaveSettings() {
+/** A save refused because the settings changed elsewhere. Its message is the page's own, translated. */
+export class StaleSettings extends HttpError {}
+
+/**
+ * Changes only the given settings, on top of the `revision` they were read at, so a stale
+ * page never reverts what someone else saved meanwhile. A conflict reloads the settings.
+ */
+export function usePatchSettings() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (settings: Settings) => body(api.PUT("/api/v1/settings", { body: settings })),
-    onSuccess: (view) => {
+    mutationFn: async ({ revision, changes }: { revision: string; changes: Partial<Settings> }) => {
+      try {
+        return await body(api.PATCH("/api/v1/settings", { body: { revision, changes } }));
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 409) throw error;
+        // Reloaded before the user is asked to retry, so the retry carries the new revision.
+        let fresh;
+        try {
+          fresh = await body(api.GET("/api/v1/settings"));
+        } catch {
+          throw new StaleSettings(409, i18n.t("settings.conflict.reload_failed"));
+        }
+        // Still the same revision: the server refused the change itself, such as a bucket that needs a passed test.
+        if (fresh.revision === revision) throw error;
+        client.setQueryData(["settings"], fresh);
+        throw new StaleSettings(409, i18n.t("settings.conflict.reloaded"));
+      }
+    },
+    onError: (_, { changes }) => {
+      // A bucket change commits after the settings are saved, so a failure may follow a save that went through.
+      if (changes.par2_bucket) {
+        void client.invalidateQueries({ queryKey: ["settings"] });
+        void client.invalidateQueries({ queryKey: ["par2"] });
+      }
+    },
+    onSuccess: (view, { changes }) => {
       client.setQueryData(["settings"], view);
       void client.invalidateQueries({queryKey:["plex-library"]});
       void client.invalidateQueries({queryKey:["plex-library-browser"]});
       void client.invalidateQueries({queryKey:["legacy-cache"]});
+      if (changes.par2_bucket) {
+        void client.invalidateQueries({ queryKey: ["par2"] });
+        void client.invalidateQueries({ queryKey: ["par2-jobs"] });
+      }
       void client.invalidateQueries({ queryKey: ["auth"] });
+      // Turning the version check off or on changes the offer the sidebar and System show.
+      if (changes.update) {
+        void client.invalidateQueries({ queryKey: ["status"] });
+        void client.invalidateQueries({ queryKey: ["update"] });
+      }
     },
   });
 }
@@ -78,7 +119,7 @@ export async function waitForRestart(
     }
   };
   for (;;) {
-    if (deadline != null && Date.now() >= deadline) throw new Error("infinidysk has not come back after 5 minutes; check its logs");
+    if (deadline != null && Date.now() >= deadline) throw new Error(i18n.t("settings.restart.timeout"));
     await new Promise((resolve) => setTimeout(resolve, pollMs));
     const status = await get(api.GET("/api/v1/status", { signal: AbortSignal.timeout(POLL_REQUEST_MS) }));
     if (status?.status === 401) return "signed-out";
@@ -95,7 +136,7 @@ export async function waitForRestart(
       const backups = await get(api.GET("/api/v1/backups", { signal: AbortSignal.timeout(POLL_REQUEST_MS) }));
       if (backups?.status === 401) return "signed-out";
       const mine = backups?.data?.attempt?.id === attempt ? backups.data.attempt : null;
-      if (mine?.state === "failed") throw new Error(mine.reason ?? "The restore failed.");
+      if (mine?.state === "failed") throw new Error(mine.reason ?? i18n.t("settings.restore_failed"));
       staging = mine?.state === "staging";
     }
     if (staging) deadline = null;
@@ -125,6 +166,19 @@ export function uuid(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/**
+ * Copies text that is still loading, such as a stored key. Safari refuses a clipboard write that starts after an
+ * await, so the write starts now, inside the click, and the text fills it in when it arrives. Without
+ * `ClipboardItem` (plain-HTTP LAN addresses, older browsers) it falls back to `copyText` once the text is in.
+ */
+export async function copyPending(text: Promise<string>): Promise<void> {
+  if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
+    const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
+    return navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+  }
+  return copyText(await text);
+}
+
 /** Copies `text`; `navigator.clipboard` is missing on plain-HTTP LAN addresses. */
 export async function copyText(text: string): Promise<void> {
   if (navigator.clipboard) return navigator.clipboard.writeText(text);
@@ -147,6 +201,6 @@ export async function copyText(text: string): Promise<void> {
     if (active instanceof HTMLElement) active.focus({ preventScroll: true });
   }
   if (copied) return;
-  window.prompt("Copy text", text);
-  throw new Error("Automatic copying was blocked by the browser");
+  window.prompt(i18n.t("settings.copy.prompt"), text);
+  throw new Error(i18n.t("settings.copy.blocked"));
 }

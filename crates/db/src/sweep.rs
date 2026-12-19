@@ -1,6 +1,6 @@
 //! One resumable imported-content sample sweep. The candidate snapshot and state
 //! change together; incomplete work never advances the durable cursor.
-use super::{Db, Error, Pool};
+use super::{Db, Error, Pool, on};
 use infinidysk_core::ItemId;
 use uuid::Uuid;
 

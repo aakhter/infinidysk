@@ -9,31 +9,38 @@ RUN npm run build
 # Native glibc build on the runtime's Ubuntu release.
 FROM ubuntu:26.04 AS rust
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
 WORKDIR /src
 COPY rust-toolchain.toml ./
+# cargo-chef is pinned for reproducibility; Dependabot does not track `cargo install`,
+# so bump this version manually when updating the Rust toolchain.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal --default-toolchain none \
     && rustup toolchain install \
-    && cargo install cargo-chef --locked
+    && cargo install cargo-chef --version 0.1.78 --locked
 
 FROM rust AS plan
 COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
-# Dependencies build in their own layer, reused until Cargo.lock or a manifest changes.
+# Dependencies build in their own layer, reused until Cargo.lock, a manifest or a vendored
+# crate changes. The recipe keeps the `[patch]` paths into vendor/ but not the crates there.
 FROM rust AS build
 COPY --from=plan /src/recipe.json ./
+COPY vendor/ vendor/
 RUN cargo chef cook --release --locked -p infinidysk --recipe-path recipe.json
 COPY . .
 COPY --from=ui /ui/dist ui/dist
 # The full commit hash, so the server can tell when `main` has moved on.
 ARG COMMIT=""
 ARG SOURCE_REPOSITORY="johoja12/infinidysk"
-RUN INFINIDYSK_COMMIT="$COMMIT" INFINIDYSK_SOURCE_REPOSITORY="$SOURCE_REPOSITORY" cargo build --release --locked -p infinidysk \
-    && cp target/release/infinidysk /usr/local/bin/infinidysk
+# The name of an unreleased build (`edge-<YYYYMMDD>.<HHMM>`), shown in the UI; empty for a release.
+ARG BUILD=""
+RUN INFINIDYSK_COMMIT="$COMMIT" INFINIDYSK_BUILD="$BUILD" INFINIDYSK_SOURCE_REPOSITORY="$SOURCE_REPOSITORY" cargo build --release --locked -p infinidysk \
+    && cp target/release/infinidysk /usr/local/bin/infinidysk \
+    && rm -rf target
 
 # Only the binary, for the release archives (`--target binary --output type=local,dest=<dir>`).
 FROM scratch AS binary
@@ -56,6 +63,8 @@ LABEL org.opencontainers.image.title="infinidysk" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="$COMMIT" \
       org.opencontainers.image.version="$VERSION"
+# Tells infinidysk it runs from this image, so it never offers to replace its own binary.
+ENV INFINIDYSK_CONTAINER=1
 VOLUME /config
 EXPOSE 3000
 # Healthy once the database, the FUSE mount (when /dev/fuse is there) and the import worker

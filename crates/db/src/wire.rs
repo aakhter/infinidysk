@@ -1,5 +1,5 @@
 //! Atomic forward-only daily wire credit; no stale read/modify/write counters.
-use super::{Db, Error, Pool};
+use super::{Db, Error, Pool, on};
 #[derive(Debug, sqlx::FromRow)]
 pub struct Usage {
     pub day: i64,

@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, type Schemas } from "../api/client";
@@ -44,20 +45,20 @@ export function NativeCacheRecovery({ folders }: { folders: Schemas["NativeCache
     finally { active.current = false; if (mounted.current) setRunning(null); }
   };
   return <section className="space-y-3 rounded-lg border p-3">
-    <h3 className="text-sm font-medium">Recover cache coverage</h3>
-    <p className="text-sm text-muted-foreground">Save settings and restart in recovery mode first. Payload writes, warming and eviction stay off. Incomplete recovery coverage stays uncertain for automatic repair. Recovery verifies recorded checksums against the current source and repair revision. It cannot infer missing records from file size. New copies start pinned until you review retention. This does not activate 1.x cache folders.</p>
-    {!status.data?.recovery_mode && <p className="text-sm text-muted-foreground">The running cache is not in recovery mode.</p>}
+    <h3 className="text-sm font-medium">{i18n.t("native_cache_recovery.recover_cache_coverage")}</h3>
+    <p className="text-sm text-muted-foreground">{i18n.t("native_cache_recovery.save_settings_and_restart_in_recovery_mode")}</p>
+    {!status.data?.recovery_mode && <p className="text-sm text-muted-foreground">{i18n.t("native_cache_recovery.the_running_cache_is_not_in_recovery")}</p>}
     <div className="flex flex-wrap gap-2">{folders.filter(folder => folder.enabled).map(value => <Button key={value.id} className="h-auto max-w-full whitespace-normal break-all text-left" type="button" size="sm" variant={folder === value.id ? "secondary" : "outline"} disabled={!status.data?.recovery_mode || running !== null || loading} onClick={() => { setFolder(value.id); setPage(null); setProgress({}); setFailure(null); }}>{value.path}</Button>)}</div>
     <div className="flex flex-wrap gap-2">
-      <Button type="button" size="sm" variant="outline" disabled={!folder || !status.data?.recovery_mode || loading || running !== null} onClick={() => { void inspect(); }}>Inspect recovery records</Button>
-      {page?.after && <Button type="button" size="sm" variant="outline" disabled={loading || running !== null} onClick={() => { void inspect(page.after ?? undefined); }}>Next sources</Button>}
-      {running !== null && <Button type="button" size="sm" variant="outline" onClick={() => { active.current = false; }}>Stop after this page</Button>}
+      <Button type="button" size="sm" variant="outline" disabled={!folder || !status.data?.recovery_mode || loading || running !== null} onClick={() => { void inspect(); }}>{i18n.t("native_cache_recovery.inspect_recovery_records")}</Button>
+      {page?.after && <Button type="button" size="sm" variant="outline" disabled={loading || running !== null} onClick={() => { void inspect(page.after ?? undefined); }}>{i18n.t("native_cache_recovery.next_sources")}</Button>}
+      {running !== null && <Button type="button" size="sm" variant="outline" onClick={() => { active.current = false; }}>{i18n.t("native_cache_recovery.stop_after_this_page")}</Button>}
     </div>
     {failure != null && <Failure error={failure} />}
-    {page && <p className="text-xs text-muted-foreground">{page.entries.length} sources on this page · {page.rejected} invalid records skipped. Recovery can be repeated after a restart; every page verifies its bytes again.</p>}
+    {page && <p className="text-xs text-muted-foreground">{page.entries.length}{" "}{i18n.t("native_cache_recovery.sources_on_this_page")}{" "}{page.rejected}{" "}{i18n.t("native_cache_recovery.invalid_records_skipped_recovery_can_be_repeated")}</p>}
     {page?.entries.map(source => <div key={source.key} className="space-y-2 rounded-md border p-3">
       <p className="break-all font-mono text-xs">{source.item} · {source.revision}</p>
-      <p className="text-xs text-muted-foreground">Source size {bytes(source.size_bytes)} · verified bytes processed {bytes(progress[source.key]?.processed ?? 0)}{progress[source.key]?.complete ? " · pass complete" : ""}</p>
+      <p className="text-xs text-muted-foreground">{i18n.t("native_cache_recovery.source_size")}{" "}{bytes(source.size_bytes)}{" "}{i18n.t("native_cache_recovery.verified_bytes_processed")}{" "}{bytes(progress[source.key]?.processed ?? 0)}{progress[source.key]?.complete ? " · pass complete" : ""}</p>
       <Button type="button" size="sm" variant="outline" disabled={running !== null || progress[source.key]?.complete} onClick={() => { void recover(source); }}>{running === source.key ? "Verifying…" : (progress[source.key]?.offset ?? 0) > 0 ? "Resume verification" : "Recover verified coverage"}</Button>
     </div>)}
   </section>;

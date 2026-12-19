@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, type Schemas } from "../api/client";
@@ -35,11 +36,8 @@ export function NativeCacheTools({
   });
   return (
     <div className="space-y-3 rounded-lg border p-3">
-      <h3 className="text-sm font-medium">Cache inspection</h3>
-      <p className="text-sm text-muted-foreground">
-        Storage checks inspect folder identity and free space. They do not fetch
-        media or adopt a missing volume.
-      </p>
+      <h3 className="text-sm font-medium">{i18n.t("native_cache_tools.cache_inspection")}</h3>
+      <p className="text-sm text-muted-foreground">{i18n.t("native_cache_tools.storage_checks_inspect_folder_identity_and_free")}{" "}</p>
       <div className="flex flex-wrap gap-2">
         <Button
           type="button"
@@ -109,30 +107,26 @@ export function NativeCacheTools({
             · {folder.read_only ? "Read only" : "Writable configuration"}
           </p>
           <p>
-            {bytes(folder.committed_bytes)} committed ·{" "}
+            {bytes(folder.committed_bytes)}{" "}{i18n.t("native_cache_tools.committed")}{" "}
             {folder.free_bytes == null
               ? "Free space unknown"
               : `${bytes(folder.free_bytes)} free`}{" "}
-            · {folder.invalid_blocks} invalid blocks
-          </p>
-          <p className="text-muted-foreground">
-            Quota {bytes(folder.quota_bytes)} · reserve{" "}
-            {bytes(folder.minimum_free_bytes)} · checked{" "}
+            · {folder.invalid_blocks}{" "}{i18n.t("native_cache_tools.invalid_blocks")}{" "}</p>
+          <p className="text-muted-foreground">{i18n.t("native_cache_tools.quota")}{" "}{bytes(folder.quota_bytes)}{" "}{i18n.t("native_cache_tools.reserve")}{" "}
+            {bytes(folder.minimum_free_bytes)}{" "}{i18n.t("native_cache_tools.checked")}{" "}
             {new Date(folder.checked_at_ms).toLocaleString()}
           </p>
         </div>
       ))}
       {history && showHistory && (
         <div className="space-y-2">
-          <h4 className="text-sm font-medium">Eviction history</h4>
+          <h4 className="text-sm font-medium">{i18n.t("native_cache_tools.eviction_history")}</h4>
           {evictions.error && <Failure error={evictions.error} />}
           {evictions.isPending ? (
-            <p className="text-sm text-muted-foreground">Loading history…</p>
+            <p className="text-sm text-muted-foreground">{i18n.t("native_cache_tools.loading_history")}</p>
           ) : (
             evictions.data?.length === 0 && (
-              <p className="text-sm text-muted-foreground">
-                No eviction records on this page.
-              </p>
+              <p className="text-sm text-muted-foreground">{i18n.t("native_cache_tools.no_eviction_records_on_this_page")}{" "}</p>
             )
           )}
           {evictions.data?.map((event) => (
@@ -156,9 +150,7 @@ export function NativeCacheTools({
               variant="outline"
               disabled={cursors.length === 1 || evictions.isFetching}
               onClick={() => setCursors((values) => values.slice(0, -1))}
-            >
-              Newer evictions
-            </Button>
+            >{i18n.t("native_cache_tools.newer_evictions")}{" "}</Button>
             <Button
               type="button"
               size="sm"
@@ -170,9 +162,7 @@ export function NativeCacheTools({
                 const last = evictions.data?.at(-1);
                 if (last) setCursors((values) => [...values, last.cursor]);
               }}
-            >
-              Older evictions
-            </Button>
+            >{i18n.t("native_cache_tools.older_evictions")}{" "}</Button>
             <Button
               type="button"
               size="sm"
@@ -182,9 +172,7 @@ export function NativeCacheTools({
                 if (cursors.length > 1) setCursors([undefined]);
                 else void evictions.refetch();
               }}
-            >
-              Latest evictions
-            </Button>
+            >{i18n.t("native_cache_tools.latest_evictions")}{" "}</Button>
           </div>
         </div>
       )}
@@ -217,11 +205,7 @@ export function NativeCacheProbe({ entry }: { entry: Entry }) {
   });
   return (
     <div className="space-y-2 pt-2">
-      <p className="text-sm text-muted-foreground">
-        Verify up to 16 stored blocks per click. Confirmed corruption removes
-        coverage. Unavailable storage keeps its cursor for a retry. This does
-        not download or reconstruct missing bytes.
-      </p>
+      <p className="text-sm text-muted-foreground">{i18n.t("native_cache_tools.verify_up_to_16_stored_blocks_per")}{" "}</p>
       <div className="flex flex-wrap gap-2">
         <Button
           type="button"
@@ -246,16 +230,13 @@ export function NativeCacheProbe({ entry }: { entry: Entry }) {
               setComplete(false);
               probe.reset();
             }}
-          >
-            Start new verification
-          </Button>
+          >{i18n.t("native_cache_tools.start_new_verification")}{" "}</Button>
         )}
       </div>
       {probe.error && <Failure error={probe.error} />}
       {probe.data && (
         <p className="text-sm" role="status">
-          {probe.data.verified} verified · {probe.data.invalidated} invalidated
-          · {probe.data.unavailable} unavailable in this batch.{" "}
+          {probe.data.verified}{" "}{i18n.t("native_cache_tools.verified")}{" "}{probe.data.invalidated}{" "}{i18n.t("native_cache_tools.invalidated")}{" "}{probe.data.unavailable}{" "}{i18n.t("native_cache_tools.unavailable_in_this_batch")}{" "}
           {complete
             ? "Verification pass complete."
             : "More blocks or a storage retry remain."}

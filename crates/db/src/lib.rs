@@ -8,31 +8,76 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use infinidysk_core::{BlobId, ItemId, ItemKind, name::fold};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+    SqliteConnectOptions, SqliteJournalMode, SqliteOpenHandles, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous,
 };
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast};
 use uuid::Uuid;
 
+mod arr;
+pub mod attempts;
 mod backup;
+pub mod catalogue;
+mod connect;
+mod files;
+mod fold;
+mod handoffs;
+mod health;
+mod history;
+mod import;
+pub mod library_scan;
+pub mod sweep;
+pub mod wire;
+pub use import::LegacyPathItem;
+mod items;
+mod pins;
+pub use pins::CachePin;
+pub mod legacy_repairs;
+mod library;
+mod maintenance;
+mod media_probe;
 pub mod metrics;
+mod queue;
+pub mod repair;
+pub mod repair_bucket;
+pub mod repair_jobs;
+pub mod replacements;
 pub mod transfer;
 
-pub use backup::{FileCheck, check_file, latest_sqlite_schema};
+pub use arr::{ArrOwner, OwnedFile, UnownedDelete};
+pub use backup::{FileCheck, check_file, latest_postgres_schema, latest_sqlite_schema};
+pub use connect::ConnectFailure;
+pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};
+pub use handoffs::Handoff;
+pub use health::{
+    ActionNeeded, ActionNeededList, Blocklisted, CheckVerdict, Finish, FirstCheck, Guarded,
+    HealthCheck, HealthFilter, HealthMetadata, HealthResult, HealthState, HealthStatus, Recheck,
+    RejectedRelease, Repair, StepWrite, Structural, UserAction, UserRequest,
+};
+pub use history::{HistoryEntry, HistoryQuery, JobStatus};
+pub use library::{Conversion, ConversionOwner};
+pub use maintenance::{UnlinkedRecord, UnreadMember, UnreadRoot};
+pub use media_probe::{Defect, MediaProbe, ProbeAttempt, ProbeOutcome};
+pub use metrics::latest_metrics_schema;
+pub use queue::QueueEntry;
 
 /// The SQLite migrations; [`check_file`] compares a backup's history with them.
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
 
+static POSTGRES_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
+
 /// Buffered change notices per subscriber before it lags.
 const CHANGES: usize = 256;
-/// Files per health state; `items_health_summary` covers it.
-const HEALTH_SUMMARY: &str = "SELECT health_state, CAST(COUNT(*) AS BIGINT) FROM items \
-                              WHERE kind <> $1 AND meta_blob IS NOT NULL GROUP BY health_state";
+/// Buffered listing changes per subscriber before it lags.
+const LISTING_EVENTS: usize = 32;
+/// Items one [`ListingChange::Items`] names; more become [`ListingChange::Tree`].
+const LISTING_ITEMS: usize = 64;
 /// Searches we may ask an Arr to run for one piece of media per [`SEARCH_WINDOW_MS`],
 /// shared by health repair and queue management.
 pub const SEARCH_LIMIT: i64 = 3;
@@ -99,47 +144,24 @@ async fn sqlite_compact(pool: &SqlitePool) -> Result<(), Error> {
     Ok(())
 }
 
-/// Which of an Arr instance's library files.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OwnedFile {
-    Id(i64),
-    Path(String),
-    /// Every file under this folder.
-    Under(String),
-}
-
-/// An Arr library file that is one of our items.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArrOwner {
-    pub item: ItemId,
-    /// Absent where the Arr sends none.
-    pub file_id: Option<i64>,
-    pub path: String,
-}
-
-/// `$head <$2 matches the file> $tail`, as one static SQL string.
-macro_rules! by_file {
-    ($which:expr, $head:literal, $tail:literal) => {
-        match $which {
-            OwnedFile::Id(_) => concat!($head, "file_id = $2", $tail),
-            OwnedFile::Path(_) => concat!($head, "path = $2", $tail),
-            OwnedFile::Under(_) => concat!($head, "substr(path, 1, length($2)) = $2", $tail),
-        }
-    };
-}
-
-fn under(folder: &str) -> String {
-    format!("{}/", folder.trim_end_matches('/'))
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Shows what the driver reported (e.g. `(code: 517) database is locked`,
     /// `pool timed out …`); a fixed text hid the cause from logs and run reports.
+    /// `From<sqlx::Error>` never puts a configuration error here (see [`Error::Settings`]).
+    /// Build this variant directly only for SQLite, whose settings hold no password.
     #[error(transparent)]
-    Sqlx(#[from] sqlx::Error),
+    Sqlx(sqlx::Error),
+    /// The driver refused its settings. Its text stays out: the driver builds it from
+    /// the settings, which hold the password.
+    #[error("the database driver refused its settings")]
+    Settings,
+    /// A PostgreSQL connection failed. Holds no driver text; see [`ConnectFailure`].
+    #[error("{0}")]
+    PostgresConnect(ConnectFailure),
+    /// `From<MigrateError>` never puts a configuration error here.
     #[error("database migration failed")]
-    Migrate(#[from] sqlx::migrate::MigrateError),
+    Migrate(#[source] sqlx::migrate::MigrateError),
     #[error(
         "the database was created by another build: one from an earlier pre-release must be \
          recreated (back it up first), one from a newer version needs that version"
@@ -147,6 +169,13 @@ pub enum Error {
     OtherSchema(#[source] sqlx::migrate::MigrateError),
     #[error("database url must start with sqlite: or postgres:")]
     UnsupportedUrl,
+    /// The parameter's name and value stay out: a mistyped `password` holds the password.
+    #[error(
+        "database url has a query parameter infinidysk does not support; use only sslmode, \
+         sslrootcert, sslcert, sslkey, statement-cache-capacity, host, hostaddr, port, \
+         dbname, user, password, application_name and options"
+    )]
+    UnsupportedUrlParameter,
     #[error("invalid item name {0:?}")]
     InvalidName(String),
     #[error("stored row is invalid: {0}")]
@@ -165,9 +194,50 @@ pub enum Error {
     Mismatch(&'static str),
     #[error("column {0} has a type the copy does not handle")]
     UnsupportedColumn(String),
+    #[error("repair descriptor failed validation")]
+    RepairDescriptor(#[from] infinidysk_core::repair::Error),
+    #[error("repair publication exceeds its {0} bound")]
+    RepairBounds(&'static str),
+    #[error("the repair queue is full")]
+    RepairQueueFull,
+    #[error("repair publication conflicts with an immutable reference")]
+    RepairConflict,
+    #[error("repair bucket reference has an invalid {0}")]
+    BucketReference(&'static str),
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        match error {
+            // A pool can open a connection at any query, so a login refused by SASLprep
+            // can surface here too.
+            sqlx::Error::Configuration(e) => match ConnectFailure::configuration(&e.to_string()) {
+                ConnectFailure::NotSaslprep => Self::PostgresConnect(ConnectFailure::NotSaslprep),
+                _ => Self::Settings,
+            },
+            error => Self::Sqlx(error),
+        }
+    }
+}
+
+impl From<sqlx::migrate::MigrateError> for Error {
+    fn from(error: sqlx::migrate::MigrateError) -> Self {
+        use sqlx::migrate::MigrateError;
+        match error {
+            // A configuration error keeps its text out, as in `From<sqlx::Error>`.
+            MigrateError::Execute(e @ sqlx::Error::Configuration(_))
+            | MigrateError::ExecuteMigration(e @ sqlx::Error::Configuration(_), _) => e.into(),
+            error => Self::Migrate(error),
+        }
+    }
 }
 
 impl Error {
+    /// A failed PostgreSQL connection attempt, as a fixed text.
+    fn postgres_connect(error: &sqlx::Error) -> Self {
+        Self::PostgresConnect(ConnectFailure::from(error))
+    }
+
     /// The target may differ from SQLite in a way only a full copy repairs.
     #[must_use]
     pub fn needs_full_copy(&self) -> bool {
@@ -179,6 +249,46 @@ impl Error {
             _ => false,
         }
     }
+}
+
+/// Opens a SQLite pool whose connections count their handles in the returned counter.
+async fn sqlite_pool(
+    pool: SqlitePoolOptions,
+    options: SqliteConnectOptions,
+) -> Result<(SqlitePool, SqliteOpenHandles), sqlx::Error> {
+    let handles = SqliteOpenHandles::new();
+    let pool = pool.connect_lazy_with(options.open_handles(&handles));
+    // As `connect_with` does: one connection proves the database opens.
+    if let Err(error) = pool.acquire().await {
+        close_sqlite(&pool, &handles).await;
+        return Err(error);
+    }
+    Ok((pool, handles))
+}
+
+/// Closes a SQLite pool and waits until no connection holds the database files open.
+///
+/// `close` alone can return while a connection still closes its handle on its own
+/// thread: one whose connect was abandoned (its query's task stopped, or the acquire
+/// timed out), or one dropped without `close`. Whoever moves the files next would take
+/// the WAL file along.
+async fn close_sqlite(pool: &SqlitePool, handles: &SqliteOpenHandles) {
+    pool.close().await;
+    handles.closed().await;
+}
+
+/// Applies migrations and backfills; returns whether a repair patch exists.
+async fn prepared(pool: &Pool) -> Result<bool, Error> {
+    migrated(match pool {
+        Pool::Sqlite(pool) => SQLITE_MIGRATOR.run(pool).await,
+        Pool::Postgres(pool) => POSTGRES_MIGRATOR.run(pool).await,
+    })?;
+    fold::backfill(pool).await?;
+    let repair_query = "SELECT EXISTS (SELECT 1 FROM repair_patches)";
+    Ok(match pool {
+        Pool::Sqlite(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
+        Pool::Postgres(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
+    })
 }
 
 /// A migration history this build does not know is another build's schema.
@@ -195,16 +305,31 @@ fn migrated(result: Result<(), sqlx::migrate::MigrateError>) -> Result<(), Error
 #[derive(Clone, Debug)]
 pub struct Db {
     pool: Pool,
+    /// The SQLite pool's open handles; [`Db::close`] waits for them. Stays empty on
+    /// PostgreSQL.
+    sqlite_handles: SqliteOpenHandles,
     changes: broadcast::Sender<Change>,
+    listings: broadcast::Sender<ListingChange>,
     // ponytail: serializes reservations within this process; one process owns the
     // database. Multiple writers would need a row lock per media.
     searches: Arc<Mutex<()>>,
+    /// Serializes the replacement cap the same way.
+    replacements: Arc<Mutex<()>>,
     /// See [`Db::set_nzb_retention_days`].
     nzb_retention_ms: Arc<AtomicI64>,
     /// See [`Db::write_permit`].
     writes: Arc<RwLock<()>>,
+    /// Held shared from a history commit until its listing changes are sent; see
+    /// [`Db::announced_refreshes`].
+    announcing: Arc<RwLock<()>>,
     /// See [`Db::blob_epoch`].
     blob_epoch: Arc<AtomicU64>,
+    /// See [`Db::repair_epoch`].
+    repair_epoch: Arc<AtomicU64>,
+    /// See [`Db::legacy_epoch`].
+    legacy_epoch: Arc<AtomicU64>,
+    repair_commits: Arc<RwLock<()>>,
+    repair_present: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -221,7 +346,66 @@ pub enum Change {
     Health,
 }
 
+/// A committed write that changed what a directory listing shows.
+#[derive(Clone, Debug)]
+pub enum ListingChange {
+    /// `/nzbs`.
+    Nzbs,
+    /// `/completed-symlinks`.
+    Completed,
+    /// `/content`, `/completed-symlinks` and `/.ids`, not `/nzbs`.
+    Tree,
+    /// Items by path, with the id of each file.
+    Items(Arc<[(String, Option<ItemId>)]>),
+    /// A completed link or folder an app deleted hid or shows again, by its `/content`
+    /// path.
+    Link(String),
+}
+
 /// Runs `$body` with `$pool` bound to the native pool of whichever backend is active.
+/// Reserves, on transaction `$tx`, one search on Arr `$instance` for every `$kind` media
+/// id in `$ids` (a set) at `$now`, as [`Db::reserve_searches`] describes; evaluates to
+/// whether it did. The caller holds the `searches` lock.
+macro_rules! reserve_in {
+    ($tx:expr, $instance:expr, $kind:expr, $ids:expr, $now:expr, $reservation:expr) => {{
+        sqlx::query("DELETE FROM search_reservations WHERE at_ms <= $1")
+            .bind($now.saturating_sub($crate::SEARCH_WINDOW_MS))
+            .execute(&mut *$tx)
+            .await?;
+        let mut room = true;
+        for &id in $ids {
+            let used: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM search_reservations \
+                 WHERE instance_id = $1 AND kind = $2 AND media_id = $3",
+            )
+            .bind($instance)
+            .bind($kind)
+            .bind(id)
+            .fetch_one(&mut *$tx)
+            .await?;
+            room &= used < $crate::SEARCH_LIMIT;
+        }
+        if room {
+            for &id in $ids {
+                sqlx::query(
+                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms, reservation_id) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind($instance)
+                .bind($kind)
+                .bind(id)
+                .bind($now)
+                .bind($reservation)
+                .execute(&mut *$tx)
+                .await?;
+            }
+        }
+        room
+    }};
+}
+
+pub(crate) use reserve_in;
+
 macro_rules! on {
     ($db:expr, $pool:ident => $body:expr) => {
         match &$db.pool {
@@ -231,12 +415,7 @@ macro_rules! on {
     };
 }
 
-pub mod attempts;
-pub mod catalogue;
-pub mod library_scan;
-pub mod repair;
-pub mod sweep;
-pub mod wire;
+pub(crate) use on;
 
 /// A file or directory in the virtual tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,410 +502,6 @@ impl TryFrom<ItemRow> for Item {
     }
 }
 
-/// Where an item is in the health state machine. Stored as `SMALLINT`; values must never
-/// change.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(i16)]
-pub enum HealthState {
-    #[default]
-    Unchecked = 0,
-    Healthy = 1,
-    /// Confirmed damage small enough to play through.
-    Degraded = 2,
-    /// One confirmed miss, awaiting the confirming re-check.
-    Suspect = 3,
-    Repairing = 4,
-    /// An Arr is replacing it; not served.
-    Hidden = 5,
-    ActionNeeded = 6,
-    /// Not media (subtitles, NFOs, images…); never checked.
-    Ignored = 7,
-}
-
-impl HealthState {
-    pub const ALL: [Self; 8] = [
-        Self::Unchecked,
-        Self::Healthy,
-        Self::Degraded,
-        Self::Suspect,
-        Self::Repairing,
-        Self::Hidden,
-        Self::ActionNeeded,
-        Self::Ignored,
-    ];
-}
-
-impl TryFrom<i16> for HealthState {
-    type Error = Error;
-
-    fn try_from(v: i16) -> Result<Self, Error> {
-        Self::ALL
-            .into_iter()
-            .find(|s| *s as i16 == v)
-            .ok_or(Error::Corrupt("unknown health state"))
-    }
-}
-
-/// Why an item is due before its schedule. Stored as `SMALLINT`; ordered by urgency.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(i16)]
-pub enum Recheck {
-    #[default]
-    None = 0,
-    User = 1,
-    Playback = 2,
-}
-
-/// An item's health bookkeeping besides its state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HealthStatus {
-    pub state: HealthState,
-    /// Unix milliseconds.
-    pub last_check: Option<i64>,
-    /// Unix milliseconds; also when a repair or reconciliation step is next due.
-    pub next_check: Option<i64>,
-    pub repair_attempts: i16,
-    /// Unix milliseconds.
-    pub hidden_until: Option<i64>,
-    pub recheck: Recheck,
-    /// Captured request generation; prevents completing work from consuming a newer request.
-    pub recheck_generation: i64,
-    /// Unix milliseconds of the first confirmed article miss; stored only while `suspect`.
-    pub suspect_since: Option<i64>,
-}
-
-#[derive(sqlx::FromRow)]
-struct HealthWorkRow {
-    #[sqlx(flatten)]
-    item: ItemRow,
-    last_health_check: Option<i64>,
-    next_health_check: Option<i64>,
-    repair_attempts: i16,
-    hidden_until: Option<i64>,
-    recheck_requested: i16,
-    recheck_generation: i64,
-    suspect_since: Option<i64>,
-}
-
-impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
-    type Error = Error;
-
-    fn try_from(r: HealthWorkRow) -> Result<Self, Error> {
-        let item = Item::try_from(r.item)?;
-        let status = HealthStatus {
-            state: item.health_state,
-            last_check: r.last_health_check,
-            next_check: r.next_health_check,
-            repair_attempts: r.repair_attempts,
-            hidden_until: r.hidden_until,
-            recheck: match r.recheck_requested {
-                0 => Recheck::None,
-                1 => Recheck::User,
-                2 => Recheck::Playback,
-                _ => return Err(Error::Corrupt("unknown recheck reason")),
-            },
-            recheck_generation: r.recheck_generation,
-            suspect_since: r.suspect_since,
-        };
-        Ok((item, status))
-    }
-}
-
-/// A download waiting to be imported.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QueueEntry {
-    pub id: JobId,
-    pub created_at: i64,
-    /// The NZB's name as submitted.
-    pub file_name: String,
-    pub job_name: String,
-    pub category: String,
-    pub priority: i16,
-    pub post_processing: i16,
-    pub nzb_blob: BlobId,
-    pub nzb_size: u64,
-    pub total_bytes: u64,
-    /// Held until resumed; separate from `retry_at`.
-    pub paused: bool,
-    /// Unix milliseconds before which the job is not retried.
-    pub retry_at: Option<i64>,
-    /// Attempts that ended in a transient error.
-    pub attempts: u32,
-    /// Attempts cancelled for making no progress.
-    pub stuck_count: u32,
-    /// Why the last attempt was retried.
-    pub last_error: Option<String>,
-    /// Hex SHA-256 of the NZB's message-ids; a submission matching it returns this job.
-    pub content_hash: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-struct QueueRow {
-    id: Uuid,
-    created_at: i64,
-    file_name: String,
-    job_name: String,
-    category: String,
-    priority: i16,
-    post_processing: i16,
-    nzb_blob: Uuid,
-    nzb_size: i64,
-    total_bytes: i64,
-    paused: bool,
-    retry_at: Option<i64>,
-    attempts: i32,
-    stuck_count: i32,
-    last_error: Option<String>,
-    content_hash: Option<String>,
-}
-
-impl From<QueueRow> for QueueEntry {
-    fn from(r: QueueRow) -> Self {
-        Self {
-            id: JobId(r.id),
-            created_at: r.created_at,
-            file_name: r.file_name,
-            job_name: r.job_name,
-            category: r.category,
-            priority: r.priority,
-            post_processing: r.post_processing,
-            nzb_blob: BlobId(r.nzb_blob),
-            nzb_size: r.nzb_size.cast_unsigned(),
-            total_bytes: r.total_bytes.cast_unsigned(),
-            paused: r.paused,
-            retry_at: r.retry_at,
-            attempts: r.attempts.try_into().unwrap_or(0),
-            stuck_count: r.stuck_count.try_into().unwrap_or(0),
-            last_error: r.last_error,
-            content_hash: r.content_hash,
-        }
-    }
-}
-
-/// Stored as `SMALLINT`; values must never change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(i16)]
-pub enum JobStatus {
-    Completed = 1,
-    Failed = 2,
-}
-
-/// A finished download.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HistoryEntry {
-    pub id: JobId,
-    pub created_at: i64,
-    pub file_name: String,
-    pub job_name: String,
-    pub category: String,
-    pub status: JobStatus,
-    pub total_bytes: u64,
-    pub download_seconds: i32,
-    pub fail_message: Option<String>,
-    /// The job's directory under `/content`, while it exists.
-    pub download_dir: Option<ItemId>,
-    pub nzb_blob: Option<BlobId>,
-    /// The SAB `storage` path fixed when the job was handed off; `None` derives it from
-    /// the mount.
-    pub storage: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-struct HistoryRow {
-    id: Uuid,
-    created_at: i64,
-    file_name: String,
-    job_name: String,
-    category: String,
-    status: i16,
-    total_bytes: i64,
-    download_seconds: i32,
-    fail_message: Option<String>,
-    download_dir: Option<Uuid>,
-    nzb_blob: Option<Uuid>,
-    storage: Option<String>,
-}
-
-impl TryFrom<HistoryRow> for HistoryEntry {
-    type Error = Error;
-
-    fn try_from(r: HistoryRow) -> Result<Self, Error> {
-        Ok(Self {
-            id: JobId(r.id),
-            created_at: r.created_at,
-            file_name: r.file_name,
-            job_name: r.job_name,
-            category: r.category,
-            status: match r.status {
-                1 => JobStatus::Completed,
-                2 => JobStatus::Failed,
-                _ => return Err(Error::Corrupt("unknown job status")),
-            },
-            total_bytes: r.total_bytes.cast_unsigned(),
-            download_seconds: r.download_seconds,
-            fail_message: r.fail_message,
-            download_dir: r.download_dir.map(ItemId),
-            nzb_blob: r.nzb_blob.map(BlobId),
-            storage: r.storage,
-        })
-    }
-}
-
-#[derive(sqlx::FromRow)]
-struct HistoryListRow {
-    #[sqlx(flatten)]
-    entry: HistoryRow,
-    dir_path: Option<String>,
-}
-
-/// Filters and page for [`Db::history_page`]; `None` matches anything.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HistoryQuery<'a> {
-    /// Only these jobs.
-    pub ids: Option<&'a [JobId]>,
-    pub category: Option<&'a str>,
-    /// Case-insensitive substring of the job or file name.
-    pub search: Option<&'a str>,
-    /// As reported: a completed job whose folder is gone counts as failed.
-    pub status: Option<JobStatus>,
-    /// Leaves out jobs stored as failed that were created before this (Unix ms).
-    pub failed_since: Option<i64>,
-    pub offset: usize,
-    /// `None` means all.
-    pub limit: Option<usize>,
-}
-
-/// Filters for [`Db::health_checks`]; `None` matches anything.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct HealthFilter<'a> {
-    /// Case-insensitive substring of the checked path.
-    pub search: Option<&'a str>,
-    pub result: Option<HealthResult>,
-}
-
-/// `FROM … WHERE …` of [`Db::history_page`], then `$extra`; binds `$1`-`$4`.
-macro_rules! history_filter {
-    ($extra:literal) => {
-        concat!(
-            "FROM history h LEFT JOIN items i ON i.id = h.download_dir \
-             WHERE ($1 IS NULL OR h.category = $1) \
-             AND ($2 IS NULL OR LOWER(h.job_name) LIKE $2 ESCAPE '\\' \
-                  OR LOWER(h.file_name) LIKE $2 ESCAPE '\\') \
-             AND ($3 IS NULL \
-                  OR (CASE WHEN h.status = 1 AND i.id IS NOT NULL THEN 1 ELSE 2 END) = $3) \
-             AND ($4 IS NULL OR h.created_at >= $4 OR h.status <> 2)",
-            $extra
-        )
-    };
-}
-
-macro_rules! select_queue {
-    ($filter:literal) => {
-        concat!(
-            "SELECT id, created_at, file_name, job_name, category, priority, post_processing, \
-             nzb_blob, nzb_size, total_bytes, paused, retry_at, attempts, stuck_count, \
-             last_error, content_hash FROM queue ",
-            $filter
-        )
-    };
-}
-
-/// A file written outside the tree for an Arr to import (a STRM or a copied subtitle).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Handoff {
-    pub path: String,
-    /// The item it points at or copies.
-    pub item: ItemId,
-    /// The job it was handed off with; absent for files carried over from C#.
-    pub job: Option<JobId>,
-    /// Set for copies, which hold the item's bytes.
-    pub size: Option<u64>,
-}
-
-#[derive(sqlx::FromRow)]
-struct HandoffRow {
-    path: String,
-    item_id: Uuid,
-    job_id: Option<Uuid>,
-    size: Option<i64>,
-}
-
-impl From<HandoffRow> for Handoff {
-    fn from(r: HandoffRow) -> Self {
-        Self {
-            path: r.path,
-            item: ItemId(r.item_id),
-            job: r.job_id.map(JobId),
-            size: r.size.map(i64::cast_unsigned),
-        }
-    }
-}
-
-/// A library pointer being converted to another name, as journalled.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Conversion {
-    pub source: String,
-    pub target: String,
-    pub item: ItemId,
-    /// Step reached, as the converter numbers them.
-    pub state: i16,
-    pub from_link: bool,
-    pub to_link: bool,
-    pub original: String,
-    pub written: String,
-    /// The converter's JSON.
-    pub owners: String,
-    pub reason: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-struct ConversionRow {
-    source: String,
-    target: String,
-    item_id: Uuid,
-    state: i16,
-    from_link: bool,
-    to_link: bool,
-    original: String,
-    written: String,
-    owners: String,
-    reason: Option<String>,
-}
-
-impl From<ConversionRow> for Conversion {
-    fn from(r: ConversionRow) -> Self {
-        Self {
-            source: r.source,
-            target: r.target,
-            item: ItemId(r.item_id),
-            state: r.state,
-            from_link: r.from_link,
-            to_link: r.to_link,
-            original: r.original,
-            written: r.written,
-            owners: r.owners,
-            reason: r.reason,
-        }
-    }
-}
-
-/// Records handoff row `$f` on executor `$tx`; `$conflict` follows `ON CONFLICT (path)`.
-macro_rules! insert_handoff {
-    ($tx:expr, $f:expr, $conflict:literal) => {
-        sqlx::query(concat!(
-            "INSERT INTO handoff_files (path, item_id, job_id, size) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (path) ",
-            $conflict
-        ))
-        .bind(&$f.path)
-        .bind($f.item.0)
-        .bind($f.job.map(|j| j.0))
-        .bind($f.size.map(u64::cast_signed))
-        .execute(&mut *$tx)
-        .await?;
-    };
-}
-
 /// Inserts `$blobs` then `$items` (parents before children) on executor `$tx`.
 macro_rules! insert_rows {
     ($tx:expr, $items:expr, $blobs:expr) => {
@@ -740,8 +515,8 @@ macro_rules! insert_rows {
         for item in $items {
             sqlx::query(
                 "INSERT INTO items (id, parent_id, name, path, kind, size, meta_blob, nzb_blob, \
-                 created_at, release_date, health_state, encrypted) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                 created_at, release_date, health_state, encrypted, name_folded, path_folded) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(item.id.0)
             .bind(item.parent.map(|p| p.0))
@@ -755,61 +530,14 @@ macro_rules! insert_rows {
             .bind(item.release_date)
             .bind(item.health_state as i16)
             .bind(i16::from(item.encrypted))
+            .bind(fold(&item.name))
+            .bind(fold(&item.path))
             .execute(&mut *$tx)
             .await?;
         }
     };
 }
-
-/// Inserts the history row `$h` with its output `$items` and `$blobs` on executor `$tx`,
-/// stamping the job onto its download directory, and marks its Arrs for a refresh.
-macro_rules! insert_history {
-    ($tx:expr, $h:expr, $items:expr, $blobs:expr) => {
-        insert_rows!($tx, $items, $blobs);
-        insert_history_row!($tx, $h);
-        sqlx::query(
-            "INSERT INTO arr_refresh (category, generation) VALUES ($1, 1) \
-             ON CONFLICT (category) DO UPDATE SET generation = arr_refresh.generation + 1",
-        )
-        .bind($h.category.to_lowercase())
-        .execute(&mut *$tx)
-        .await?;
-    };
-}
-
-/// Inserts the history row `$h` on executor `$tx`, stamping the job onto its download
-/// directory.
-macro_rules! insert_history_row {
-    ($tx:expr, $h:expr) => {
-        sqlx::query(
-            "INSERT INTO history (id, created_at, file_name, job_name, category, status, \
-             total_bytes, download_seconds, fail_message, download_dir, nzb_blob, storage) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-        )
-        .bind($h.id.0)
-        .bind($h.created_at)
-        .bind(&$h.file_name)
-        .bind(&$h.job_name)
-        .bind(&$h.category)
-        .bind($h.status as i16)
-        .bind($h.total_bytes.cast_signed())
-        .bind($h.download_seconds)
-        .bind(&$h.fail_message)
-        .bind($h.download_dir.map(|d| d.0))
-        .bind($h.nzb_blob.map(|b| b.0))
-        .bind(&$h.storage)
-        .execute(&mut *$tx)
-        .await?;
-        if let Some(dir) = $h.download_dir {
-            sqlx::query("UPDATE items SET job_id = $2, job_name = $3 WHERE id = $1")
-                .bind(dir.0)
-                .bind($h.id.0)
-                .bind(&$h.job_name)
-                .execute(&mut *$tx)
-                .await?;
-        }
-    };
-}
+pub(crate) use insert_rows;
 
 macro_rules! item_columns {
     () => {
@@ -817,80 +545,14 @@ macro_rules! item_columns {
          health_state, encrypted"
     };
 }
+pub(crate) use item_columns;
 
 macro_rules! select_items {
     ($filter:literal) => {
         concat!("SELECT ", item_columns!(), " FROM items ", $filter)
     };
 }
-
-macro_rules! select_health {
-    ($filter:literal) => {
-        concat!(
-            "SELECT ",
-            item_columns!(),
-            ", last_health_check, next_health_check, repair_attempts, hidden_until, \
-             recheck_requested, recheck_generation, suspect_since FROM items ",
-            $filter
-        )
-    };
-}
-
-/// The newest health check of item `$id`.
-macro_rules! latest_check {
-    ($id:literal) => {
-        concat!(
-            "(SELECT x.id FROM health_checks x WHERE x.item_id = ",
-            $id,
-            " ORDER BY x.created_at DESC, x.id DESC LIMIT 1)"
-        )
-    };
-}
-
-/// `FROM … WHERE …` of [`Db::files`]; `bind_file_filter!` binds `$1`-`$13`.
-// `kind = 1` is `ItemKind::Directory`. The latest check is only looked up when `$11` or
-// `$12` filters on it, and then from the matching checks: most files are healthy, so the
-// filter is usually far more selective than the rest.
-macro_rules! file_filter {
-    () => {
-        concat!(
-            "FROM items i WHERE i.path LIKE '/content/%' \
-             AND ($1 IS NULL OR i.parent_id = $1) \
-             AND (NOT $2 OR i.kind <> 1) \
-             AND ($3 IS NULL OR i.kind = $3) \
-             AND ($4 IS NULL OR LOWER(i.path) LIKE $4 ESCAPE '\\') \
-             AND ($5 IS NULL OR i.path LIKE $5 ESCAPE '\\') \
-             AND ($6 IS NULL OR i.size >= $6) AND ($7 IS NULL OR i.size <= $7) \
-             AND ($8 IS NULL OR i.created_at >= $8) AND ($9 IS NULL OR i.created_at < $9) \
-             AND (($10 IS NULL AND i.health_state <> 5) OR i.health_state = $10) \
-             AND ($13 IS NULL OR i.encrypted = $13) \
-             AND (($11 IS NULL AND $12 IS NULL) OR i.id IN (SELECT h.item_id \
-             FROM health_checks h WHERE ($11 IS NULL OR h.result = $11) \
-             AND ($12 IS NULL OR h.repair = $12) AND h.id = ",
-            latest_check!("h.item_id"),
-            "))"
-        )
-    };
-}
-
-macro_rules! bind_file_filter {
-    ($query:expr, $q:expr, $search:expr, $category:expr) => {
-        $query
-            .bind($q.parent.map(|p| p.0))
-            .bind($q.files_only)
-            .bind($q.kind.map(|k| k as i16))
-            .bind($search.as_deref())
-            .bind($category.as_deref())
-            .bind($q.min_size.map(u64::cast_signed))
-            .bind($q.max_size.map(u64::cast_signed))
-            .bind($q.added_after)
-            .bind($q.added_before)
-            .bind($q.state.map(|s| s as i16))
-            .bind($q.result.map(|r| r as i16))
-            .bind($q.repair.map(|r| r as i16))
-            .bind($q.encrypted.map(i16::from))
-    };
-}
+pub(crate) use select_items;
 
 /// Blob ids in the subtree rooted at `$1`.
 const SUBTREE_BLOBS: &str = "WITH RECURSIVE sub (id) AS ( \
@@ -898,43 +560,17 @@ const SUBTREE_BLOBS: &str = "WITH RECURSIVE sub (id) AS ( \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
     SELECT meta_blob, nzb_blob FROM items WHERE id IN (SELECT id FROM sub)";
 
+/// Locks item `$1` and its subtree (PostgreSQL). A child insert's foreign-key check
+/// share-locks its parent row, so this holds new files and owners out. Rows lock in id
+/// order, so two overlapping deletes cannot deadlock on each other.
+const LOCK_SUBTREE: &str = "WITH RECURSIVE sub (id) AS ( \
+        SELECT id FROM items WHERE id = $1 \
+        UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+    SELECT id FROM items WHERE id IN (SELECT id FROM sub) ORDER BY id FOR UPDATE";
+
 /// `(parent, nzb)` of folder `$1` when nothing but `$2` is left in it.
 const EMPTY_DIR: &str = "SELECT parent_id, nzb_blob FROM items d WHERE id = $1 AND kind = 1 \
     AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent_id = d.id AND c.id <> $2)";
-
-/// Ids of every item in a download that history still lists.
-macro_rules! in_history {
-    () => {
-        "(WITH RECURSIVE kept (id) AS ( \
-            SELECT download_dir FROM history WHERE download_dir IS NOT NULL \
-            UNION ALL SELECT i.id FROM items i JOIN kept ON i.parent_id = kept.id) \
-         SELECT id FROM kept)"
-    };
-}
-
-/// `1` when file `$1` is under `/content`, created before `$2`, in no download history
-/// lists.
-const STILL_OUTSIDE_HISTORY: &str = "WITH RECURSIVE up (id, parent_id) AS ( \
-        SELECT id, parent_id FROM items WHERE id = $1 \
-        UNION ALL SELECT p.id, p.parent_id FROM items p JOIN up ON p.id = up.parent_id) \
-    SELECT 1 FROM items WHERE id = $1 AND kind <> 1 AND path LIKE '/content/%' \
-    AND created_at < $2 \
-    AND NOT EXISTS (SELECT 1 FROM history h JOIN up ON h.download_dir = up.id)";
-
-/// `1` when a file is anywhere below item `$1`.
-const HOLDS_FILES: &str = "WITH RECURSIVE sub (id) AS ( \
-        SELECT id FROM items WHERE parent_id = $1 \
-        UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-    SELECT 1 FROM items WHERE id IN (SELECT id FROM sub) AND kind <> 1 LIMIT 1";
-
-/// Empty folders below `/content/<category>` created before `$1` in no download history
-/// lists.
-const EMPTY_DIRS_OUTSIDE_HISTORY: &str = concat!(
-    "SELECT id FROM items d WHERE kind = 1 AND path LIKE '/content/%/%' AND created_at < $1 \
-     AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent_id = d.id) AND id NOT IN ",
-    in_history!(),
-    " LIMIT 500"
-);
 
 /// Nothing references the blob `$id`.
 macro_rules! unreferenced {
@@ -950,7 +586,9 @@ macro_rules! unreferenced {
             ") \
              AND NOT EXISTS (SELECT 1 FROM history WHERE nzb_blob = ",
             $id,
-            ")"
+            ") AND NOT EXISTS (SELECT 1 FROM repair_jobs WHERE nzb_blob = ",
+            $id,
+            " AND state IN (0, 1, 4))"
         )
     };
 }
@@ -991,23 +629,37 @@ macro_rules! release_nzb {
         }
     };
 }
+pub(crate) use release_nzb;
 
 /// Deletes item `$id` (a `Uuid`), its subtree, the job folders this leaves empty, and the
 /// blobs nothing references anymore, in `$tx`. Evaluates to how many of `$id` and the
-/// folders above it went.
+/// folders above it went. With `climb = false`, folders above `$id` stay, even empty.
+///
+/// `$tx` must be started with [`Db::begin_write`]: this macro reads before deleting, so a
+/// deferred SQLite transaction can fail with `SQLITE_BUSY_SNAPSHOT` (517) when another
+/// writer commits in between.
 macro_rules! delete_subtree {
-    ($db:expr, $tx:ident, $id:expr) => {{
+    ($db:expr, $tx:ident, $id:expr) => {
+        delete_subtree!($db, $tx, $id, climb = true)
+    };
+    ($db:expr, $tx:ident, $id:expr, climb = $climb:expr) => {{
         let id: Uuid = $id;
+        let climb: bool = $climb;
         let refs: Vec<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(SUBTREE_BLOBS)
             .bind(id)
             .fetch_all(&mut *$tx)
             .await?;
-        let mut parent: Option<Uuid> =
+        #[cfg(test)]
+        $crate::pause_after_subtree_read().await;
+        let mut parent: Option<Uuid> = if climb {
             sqlx::query_scalar("SELECT parent_id FROM items WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&mut *$tx)
                 .await?
-                .flatten();
+                .flatten()
+        } else {
+            None
+        };
         let mut removed = sqlx::query("DELETE FROM items WHERE id = $1")
             .bind(id)
             .execute(&mut *$tx)
@@ -1057,12 +709,66 @@ macro_rules! delete_subtree {
         removed
     }};
 }
+pub(crate) use delete_subtree;
+
+/// The query parameters the PostgreSQL driver reads, with its aliases.
+const POSTGRES_PARAMETERS: [&str; 18] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
+];
+
+/// Refuses a `postgres:` URL with a query parameter the driver does not read. The driver
+/// logs such a parameter's name and value as a warning, and a mistyped `password` would
+/// put the password in the log. Every caller that hands a URL to the driver checks first.
+/// Other URLs pass unchanged.
+pub fn check_postgres_url(url: &str) -> Result<(), Error> {
+    if !(url.starts_with("postgres:") || url.starts_with("postgresql:")) {
+        return Ok(());
+    }
+    // As the URL parser reads it: the query runs from the first `?` to the fragment,
+    // pairs split on `&`, and names decode `+` and percent escapes.
+    let before_fragment = url.split('#').next().unwrap_or_default();
+    let Some((_, query)) = before_fragment.split_once('?') else {
+        return Ok(());
+    };
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+        let name = name.replace('+', " ");
+        let name = percent_encoding::percent_decode_str(&name).decode_utf8_lossy();
+        let known = POSTGRES_PARAMETERS.contains(&&*name)
+            || (name.starts_with("options[") && name.ends_with(']'));
+        if !known {
+            return Err(Error::UnsupportedUrlParameter);
+        }
+    }
+    Ok(())
+}
 
 impl Db {
     /// Opens `sqlite:<path>` (created if missing) or `postgres://…` and applies migrations.
     pub async fn connect(url: &str) -> Result<Self, Error> {
+        check_postgres_url(url)?;
+        let mut sqlite_handles = SqliteOpenHandles::new();
         let pool = if url.starts_with("sqlite:") {
-            let options = SqliteConnectOptions::from_str(url)?
+            // A SQLite URL holds no password, so its driver text stays.
+            let options = SqliteConnectOptions::from_str(url)
+                .map_err(Error::Sqlx)?
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal)
@@ -1070,28 +776,52 @@ impl Db {
                 .foreign_keys(true);
             // No server can drop an idle in-process connection, so skip the checkout
             // ping: it nearly doubled single-lookup latency in measurements.
-            Pool::Sqlite(
-                SqlitePoolOptions::new()
-                    .test_before_acquire(false)
-                    .connect_with(options)
-                    .await?,
-            )
+            let (pool, handles) =
+                sqlite_pool(SqlitePoolOptions::new().test_before_acquire(false), options).await?;
+            sqlite_handles = handles;
+            Pool::Sqlite(pool)
         } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
-            Pool::Postgres(PgPoolOptions::new().connect(url).await?)
+            let options = PgConnectOptions::from_str(url)
+                .map_err(|_| Error::PostgresConnect(ConnectFailure::InvalidUrl))?;
+            // The pool returns connect errors without logging them. With `min_connections`
+            // set, sqlx's maintenance task would log raw connect errors (at debug), which
+            // can hold a character of the password.
+            Pool::Postgres(
+                PgPoolOptions::new()
+                    .connect_with(options)
+                    .await
+                    .map_err(|e| Error::postgres_connect(&e))?,
+            )
         } else {
             return Err(Error::UnsupportedUrl);
         };
-        migrated(match &pool {
-            Pool::Sqlite(pool) => SQLITE_MIGRATOR.run(pool).await,
-            Pool::Postgres(pool) => sqlx::migrate!("./migrations/postgres").run(pool).await,
-        })?;
+        let repair_present = match prepared(&pool).await {
+            Ok(present) => present,
+            Err(error) => {
+                // Closed before the caller moves the files: a dropped pool closes its
+                // connections later, on their own threads.
+                match &pool {
+                    Pool::Sqlite(pool) => close_sqlite(pool, &sqlite_handles).await,
+                    Pool::Postgres(pool) => pool.close().await,
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             pool,
+            sqlite_handles,
             changes: broadcast::channel(CHANGES).0,
+            listings: broadcast::channel(LISTING_EVENTS).0,
             searches: Arc::default(),
+            replacements: Arc::default(),
             nzb_retention_ms: Arc::new(AtomicI64::new(30 * DAY_MS)),
             writes: Arc::default(),
+            announcing: Arc::default(),
             blob_epoch: Arc::default(),
+            repair_epoch: Arc::default(),
+            legacy_epoch: Arc::default(),
+            repair_commits: Arc::default(),
+            repair_present: Arc::new(AtomicBool::new(repair_present)),
         })
     }
 
@@ -1100,6 +830,11 @@ impl Db {
     /// lock is write-preferring, so a nested permit deadlocks behind a waiting pause.
     pub async fn write_permit(&self) -> OwnedRwLockReadGuard<()> {
         Arc::clone(&self.writes).read_owned().await
+    }
+
+    /// Clones share publication/maintenance admission; independent owners do not.
+    pub fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.writes, &other.writes)
     }
 
     /// Waits for every [`Db::write_permit`] to drop and holds new ones back until the
@@ -1160,38 +895,6 @@ impl Db {
         }
     }
 
-    /// Forgets finished jobs older than `before` (Unix milliseconds) like
-    /// [`Db::delete_history`], in bounded batches; their downloads stay. Returns how many.
-    pub async fn prune_history(&self, before: i64) -> Result<u64, Error> {
-        const BATCH: u16 = 500;
-        let mut pruned = 0;
-        loop {
-            let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
-                "SELECT id FROM history WHERE created_at < $1 ORDER BY created_at LIMIT $2",
-            )
-            .bind(before)
-            .bind(i64::from(BATCH))
-            .fetch_all(pool)
-            .await?);
-            let ids: Vec<JobId> = ids.into_iter().map(JobId).collect();
-            pruned += self.delete_history(&ids).await?;
-            if ids.len() < usize::from(BATCH) {
-                return Ok(pruned);
-            }
-        }
-    }
-
-    /// Stored NZBs with this content hash, to reuse for an identical submission.
-    pub async fn nzbs_with_content(&self, hash: &str) -> Result<Vec<BlobId>, Error> {
-        let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
-            "SELECT id FROM blobs WHERE content_hash = $1",
-        )
-        .bind(hash)
-        .fetch_all(pool)
-        .await?);
-        Ok(ids.into_iter().map(BlobId).collect())
-    }
-
     /// Changes from now on. A lagging receiver gets `Lagged` and should assume everything
     /// changed.
     #[must_use]
@@ -1205,8 +908,70 @@ impl Db {
         let _ = self.changes.send(change);
     }
 
+    /// Listing changes from now on. A lagging receiver gets `Lagged` and should assume
+    /// every listing changed.
+    #[must_use]
+    pub fn subscribe_listings(&self) -> broadcast::Receiver<ListingChange> {
+        self.listings.subscribe()
+    }
+
+    /// Whether anyone receives [`Self::subscribe_listings`].
+    #[must_use]
+    pub fn listings_heard(&self) -> bool {
+        self.listings.receiver_count() != 0
+    }
+
+    /// Announces a listing change; `make` runs only when someone listens.
+    pub fn listing_changed(&self, make: impl FnOnce() -> ListingChange) {
+        if self.listings_heard() {
+            let _ = self.listings.send(make());
+        }
+    }
+
+    /// Marks `legacy_paths` as changed after a committed import or item deletion.
+    pub(crate) fn legacy_paths_changed(&self) {
+        self.legacy_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Announces that `items` appeared, went or changed visibility.
+    pub fn items_changed<'a, I>(&self, items: I)
+    where
+        I: IntoIterator<Item = &'a Item>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let items = items.into_iter();
+        if items.len() != 0 {
+            self.listing_changed(|| {
+                if items.len() > LISTING_ITEMS {
+                    return ListingChange::Tree;
+                }
+                ListingChange::Items(
+                    items
+                        .map(|item| {
+                            let file = (item.kind != ItemKind::Directory).then_some(item.id);
+                            (item.path.clone(), file)
+                        })
+                        .collect(),
+                )
+            });
+        }
+    }
+
+    /// Closes the pool. On SQLite, returns once no connection holds the files open.
     pub async fn close(&self) {
-        on!(self, pool => pool.close().await);
+        match &self.pool {
+            Pool::Sqlite(pool) => close_sqlite(pool, &self.sqlite_handles).await,
+            Pool::Postgres(pool) => pool.close().await,
+        }
+    }
+
+    /// Starts a transaction whose reads all see one snapshot. A deferred SQLite one takes
+    /// it at the first read; Postgres needs repeatable read for it.
+    const fn begin_read(&self) -> &'static str {
+        match self.pool {
+            Pool::Sqlite(_) => "BEGIN",
+            Pool::Postgres(_) => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        }
     }
 
     /// Starts a transaction that reads, then writes. A deferred SQLite one fails with
@@ -1216,143 +981,6 @@ impl Db {
             Pool::Sqlite(_) => "BEGIN IMMEDIATE",
             Pool::Postgres(_) => "BEGIN",
         }
-    }
-
-    pub async fn item_labels(&self, ids: &[Uuid]) -> Result<Vec<(Uuid, String)>, Error> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = &ids[..ids.len().min(2000)];
-        let placeholders = (1..=ids.len())
-            .map(|i| format!("${i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("SELECT id,name FROM items WHERE id IN ({placeholders})");
-        Ok(on!(self,pool=>{
-            // Only generated numeric placeholders enter SQL; all IDs are bound.
-            let mut query=sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()));
-            for id in ids {query=query.bind(*id);}
-            query.fetch_all(pool).await?
-        }))
-    }
-    /// Bounded metadata-only lookup for catalogue joins; no blob payloads are loaded.
-    pub async fn items_by_ids(&self, ids: &[Uuid]) -> Result<Vec<Item>, Error> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        if ids.len() > 1000 {
-            return Err(Error::Corrupt("catalogue item batch exceeds 1000"));
-        }
-        let placeholders = (1..=ids.len())
-            .map(|i| format!("${i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("{} WHERE id IN ({placeholders})", select_items!(""));
-        let rows: Vec<ItemRow> = on!(self,pool=>{
-            // Only generated numeric placeholders enter SQL; identifiers remain bound.
-            let mut query=sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()));
-            for id in ids { query=query.bind(*id); }
-            query.fetch_all(pool).await?
-        });
-        rows.into_iter().map(Item::try_from).collect()
-    }
-    pub async fn item(&self, id: ItemId) -> Result<Option<Item>, Error> {
-        let sql = select_items!("WHERE id = $1");
-        let row: Option<ItemRow> =
-            on!(self, pool => sqlx::query_as(sql).bind(id.0).fetch_optional(pool).await?);
-        row.map(Item::try_from).transpose()
-    }
-
-    pub async fn item_by_path(&self, path: &str) -> Result<Option<Item>, Error> {
-        let sql = select_items!("WHERE path = $1");
-        let row: Option<ItemRow> =
-            on!(self, pool => sqlx::query_as(sql).bind(path).fetch_optional(pool).await?);
-        row.map(Item::try_from).transpose()
-    }
-
-    /// Children of `parent`, ordered by name.
-    pub async fn children(&self, parent: ItemId) -> Result<Vec<Item>, Error> {
-        let sql = select_items!("WHERE parent_id = $1 ORDER BY name");
-        let rows: Vec<ItemRow> =
-            on!(self, pool => sqlx::query_as(sql).bind(parent.0).fetch_all(pool).await?);
-        rows.into_iter().map(Item::try_from).collect()
-    }
-
-    /// Children still visible as completed-download pointers; source items stay intact.
-    pub async fn completed_link_children(&self, parent: ItemId) -> Result<Vec<Item>, Error> {
-        let sql = select_items!(
-            "WHERE parent_id=$1 AND id NOT IN (SELECT item_id FROM completed_link_removals) ORDER BY name"
-        );
-        let rows: Vec<ItemRow> =
-            on!(self,pool=>sqlx::query_as(sql).bind(parent.0).fetch_all(pool).await?);
-        rows.into_iter().map(Item::try_from).collect()
-    }
-    pub async fn completed_link_removed(&self, item: ItemId) -> Result<bool, Error> {
-        let found: Option<i32> = on!(self,pool=>sqlx::query_scalar("SELECT 1 FROM completed_link_removals WHERE item_id=$1").bind(item.0).fetch_optional(pool).await?);
-        Ok(found.is_some())
-    }
-    /// Idempotently remove one download's pointer subtree, never its source content.
-    pub async fn remove_completed_links(&self, item: ItemId) -> Result<(), Error> {
-        on!(self,pool=>sqlx::query("WITH RECURSIVE sub(id) AS (SELECT id FROM items WHERE id=$1 UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id=sub.id) INSERT INTO completed_link_removals(item_id,removed_at) SELECT id,$2 FROM sub WHERE 1=1 ON CONFLICT(item_id) DO NOTHING")
-            .bind(item.0).bind(now_ms()).execute(pool).await?.rows_affected());
-        Ok(())
-    }
-    /// Names of the children of `parent`, in no particular order.
-    pub async fn child_names(&self, parent: ItemId) -> Result<Vec<String>, Error> {
-        let sql = "SELECT name FROM items WHERE parent_id = $1";
-        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(parent.0).fetch_all(pool).await?))
-    }
-
-    /// Files (not directories) with ids in `start..end`, ordered by id.
-    pub async fn files_in_id_range(
-        &self,
-        start: ItemId,
-        end: Option<ItemId>,
-    ) -> Result<Vec<Item>, Error> {
-        let sql =
-            select_items!("WHERE id >= $1 AND ($2 IS NULL OR id < $2) AND kind <> $3 ORDER BY id");
-        let rows: Vec<ItemRow> = on!(self, pool => sqlx::query_as(sql)
-            .bind(start.0)
-            .bind(end.map(|e| e.0))
-            .bind(ItemKind::Directory as i16)
-            .fetch_all(pool)
-            .await?);
-        rows.into_iter().map(Item::try_from).collect()
-    }
-
-    /// Children of `parent` that are the directory of a completed download, by name.
-    pub async fn completed_dirs(&self, parent: ItemId) -> Result<Vec<Item>, Error> {
-        let sql = select_items!(
-            "WHERE parent_id = $1 AND id IN (SELECT download_dir FROM history WHERE status = $2) AND id NOT IN (SELECT item_id FROM completed_link_removals) ORDER BY name"
-        );
-        let rows: Vec<ItemRow> = on!(self, pool => sqlx::query_as(sql)
-            .bind(parent.0)
-            .bind(JobStatus::Completed as i16)
-            .fetch_all(pool)
-            .await?);
-        rows.into_iter().map(Item::try_from).collect()
-    }
-
-    /// Whether `id` is the directory of a completed download.
-    pub async fn is_completed_dir(&self, id: ItemId) -> Result<bool, Error> {
-        let found: Option<i32> = on!(self, pool => sqlx::query_scalar(
-            "SELECT 1 FROM history WHERE download_dir = $1 AND status = $2 LIMIT 1",
-        )
-        .bind(id.0)
-        .bind(JobStatus::Completed as i16)
-        .fetch_optional(pool)
-        .await?);
-        Ok(found.is_some())
-    }
-
-    /// Inserts `blobs` then `items` (parents before children) in one transaction.
-    pub async fn insert(&self, items: &[Item], blobs: &[(BlobId, &[u8])]) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            insert_rows!(tx, items, blobs);
-            tx.commit().await?;
-        });
-        Ok(())
     }
 
     /// Reads the root folder's row: the database answers and holds our schema.
@@ -1381,1070 +1009,38 @@ impl Db {
         Ok(used.is_none())
     }
 
-    pub async fn item_ids(&self) -> Result<Vec<ItemId>, Error> {
-        let ids: Vec<Uuid> =
-            on!(self, pool => sqlx::query_scalar("SELECT id FROM items").fetch_all(pool).await?);
-        Ok(ids.into_iter().map(ItemId).collect())
-    }
-
-    pub async fn blob_ids(&self) -> Result<Vec<BlobId>, Error> {
-        let ids: Vec<Uuid> =
-            on!(self, pool => sqlx::query_scalar("SELECT id FROM blobs").fetch_all(pool).await?);
-        Ok(ids.into_iter().map(BlobId).collect())
-    }
-
-    pub async fn missing_nzb_links(&self) -> Result<(Vec<ItemId>, Vec<JobId>), Error> {
-        let items: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
-            "SELECT id FROM items WHERE nzb_blob IS NULL"
-        ).fetch_all(pool).await?);
-        let history: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
-            "SELECT id FROM history WHERE nzb_blob IS NULL"
-        ).fetch_all(pool).await?);
-        Ok((
-            items.into_iter().map(ItemId).collect(),
-            history.into_iter().map(JobId).collect(),
-        ))
-    }
-
-    /// Restores missing legacy NZB links without replacing current links or recreating rows.
-    pub async fn restore_nzb_links(
-        &self,
-        items: &[(ItemId, BlobId)],
-        history: &[(JobId, BlobId)],
-    ) -> Result<u64, Error> {
-        let mut restored = 0;
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for &(id, blob) in items {
-                restored += sqlx::query(
-                    "UPDATE items SET nzb_blob = $2 WHERE id = $1 AND nzb_blob IS NULL \
-                     AND EXISTS (SELECT 1 FROM blobs WHERE id = $2)",
-                ).bind(id.0).bind(blob.0).execute(&mut *tx).await?.rows_affected();
+    /// Announces the output of a job that went to history; a download directory that
+    /// already existed now shows in `/completed-symlinks`.
+    fn history_listed(&self, history: &HistoryEntry, items: &[Item]) {
+        if items.is_empty() {
+            if history.download_dir.is_some() {
+                self.listing_changed(|| ListingChange::Completed);
             }
-            for &(id, blob) in history {
-                restored += sqlx::query(
-                    "UPDATE history SET nzb_blob = $2 WHERE id = $1 AND nzb_blob IS NULL \
-                     AND EXISTS (SELECT 1 FROM blobs WHERE id = $2)",
-                ).bind(id.0).bind(blob.0).execute(&mut *tx).await?.rows_affected();
-            }
-            tx.commit().await?;
-        });
-        if restored != 0 {
-            self.notify(Change::History);
-        }
-        Ok(restored)
-    }
-
-    /// Writes `blobs`, then items carried over from another install with their health
-    /// bookkeeping (parents before children), in one transaction.
-    pub async fn import_items(
-        &self,
-        items: &[(Item, HealthStatus)],
-        blobs: &[(BlobId, &[u8])],
-    ) -> Result<(), Error> {
-        self.import_items_with_sources(items, blobs, &[]).await
-    }
-
-    /// Atomically carry source provenance with the imported metadata it identifies.
-    pub async fn import_items_with_sources(
-        &self,
-        items: &[(Item, HealthStatus)],
-        blobs: &[(BlobId, &[u8])],
-        sources: &[(ItemId, String)],
-    ) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            insert_rows!(tx, &[] as &[Item], blobs);
-            for (item, h) in items {
-                sqlx::query(
-                    "INSERT INTO items (id, parent_id, name, path, kind, size, meta_blob, \
-                     nzb_blob, created_at, release_date, health_state, last_health_check, \
-                     next_health_check, encrypted) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-                )
-                .bind(item.id.0)
-                .bind(item.parent.map(|p| p.0))
-                .bind(&item.name)
-                .bind(&item.path)
-                .bind(item.kind as i16)
-                .bind(item.size.map(u64::cast_signed))
-                .bind(item.meta_blob.map(|b| b.0))
-                .bind(item.nzb_blob.map(|b| b.0))
-                .bind(item.created_at)
-                .bind(item.release_date)
-                .bind(h.state as i16)
-                .bind(h.last_check)
-                .bind(h.next_check)
-                .bind(i16::from(item.encrypted))
-                .execute(&mut *tx)
-                .await?;
-            }
-            for (item, provenance) in sources {
-                sqlx::query("INSERT INTO import_sources(item_id, provenance) VALUES($1,$2)")
-                    .bind(item.0).bind(provenance).execute(&mut *tx).await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
-    }
-
-    pub async fn regrab_intent(&self, item: ItemId) -> Result<Option<RegrabIntent>, Error> {
-        let sql = "SELECT scope,payload,revision,created_at,updated_at,terminal FROM regrab_intents WHERE item_id=$1";
-        let row: Option<(String, String, i64, i64, i64, i16)> =
-            on!(self,pool=>sqlx::query_as(sql).bind(item.0).fetch_optional(pool).await?);
-        Ok(row.map(
-            |(scope, payload, revision, created_at, updated_at, terminal)| RegrabIntent {
-                scope,
-                payload,
-                revision,
-                created_at,
-                updated_at,
-                terminal: terminal != 0,
-            },
-        ))
-    }
-    /// One coordinator wins admission. Existing intent identity is never overwritten.
-    pub async fn prepare_regrab(
-        &self,
-        item: ItemId,
-        scope: &str,
-        payload: &str,
-    ) -> Result<RegrabIntent, Error> {
-        let now = now_ms();
-        let sql = "INSERT INTO regrab_intents(item_id,scope,payload,created_at,updated_at) VALUES($1,$2,$3,$4,$4) ON CONFLICT(item_id) DO NOTHING";
-        on!(self,pool=>sqlx::query(sql).bind(item.0).bind(scope).bind(payload).bind(now).execute(pool).await?.rows_affected());
-        self.regrab_intent(item)
-            .await?
-            .ok_or(Error::Sqlx(sqlx::Error::RowNotFound))
-    }
-    pub async fn checkpoint_regrab(
-        &self,
-        item: ItemId,
-        scope: &str,
-        revision: i64,
-        payload: &str,
-        terminal: bool,
-    ) -> Result<bool, Error> {
-        let sql = "UPDATE regrab_intents SET payload=$4,revision=revision+1,updated_at=$5,terminal=$6 WHERE item_id=$1 AND scope=$2 AND revision=$3";
-        Ok(
-            on!(self,pool=>sqlx::query(sql).bind(item.0).bind(scope).bind(revision).bind(payload).bind(now_ms()).bind(i16::from(terminal)).execute(pool).await?.rows_affected())
-                == 1,
-        )
-    }
-    /// Oldest-observed intents first. The detached observer checkpoints every result,
-    /// including failures, so an unavailable Arr cannot starve later records.
-    pub async fn regrab_intents(
-        &self,
-        before: i64,
-        terminal: bool,
-        limit: u32,
-    ) -> Result<Vec<(ItemId, RegrabIntent)>, Error> {
-        let sql = "SELECT item_id,scope,payload,revision,created_at,updated_at,terminal FROM regrab_intents WHERE updated_at<=$1 AND ($2 OR terminal=0) ORDER BY updated_at,item_id LIMIT $3";
-        let rows: Vec<(Uuid, String, String, i64, i64, i64, i16)> = on!(self,pool=>sqlx::query_as(sql).bind(before).bind(terminal).bind(i64::from(limit.clamp(1,100))).fetch_all(pool).await?);
-        Ok(rows
-            .into_iter()
-            .map(
-                |(id, scope, payload, revision, created_at, updated_at, terminal)| {
-                    (
-                        ItemId(id),
-                        RegrabIntent {
-                            scope,
-                            payload,
-                            revision,
-                            created_at,
-                            updated_at,
-                            terminal: terminal != 0,
-                        },
-                    )
-                },
-            )
-            .collect())
-    }
-    pub async fn regrab_page(
-        &self,
-        before: i64,
-        after: ItemId,
-        limit: u32,
-    ) -> Result<Vec<(ItemId, RegrabIntent)>, Error> {
-        let sql = "SELECT item_id,scope,payload,revision,created_at,updated_at,terminal FROM regrab_intents WHERE updated_at<$1 OR (updated_at=$1 AND item_id>$2) ORDER BY updated_at DESC,item_id LIMIT $3";
-        let rows: Vec<(Uuid, String, String, i64, i64, i64, i16)> = on!(self,pool=>sqlx::query_as(sql).bind(before).bind(after.0).bind(i64::from(limit.clamp(1,100))).fetch_all(pool).await?);
-        Ok(rows
-            .into_iter()
-            .map(
-                |(id, scope, payload, revision, created_at, updated_at, terminal)| {
-                    (
-                        ItemId(id),
-                        RegrabIntent {
-                            scope,
-                            payload,
-                            revision,
-                            created_at,
-                            updated_at,
-                            terminal: terminal != 0,
-                        },
-                    )
-                },
-            )
-            .collect())
-    }
-    pub async fn prune_regrab_intents(&self, before: i64) -> Result<(), Error> {
-        on!(self,pool=>sqlx::query("DELETE FROM regrab_intents WHERE terminal=1 AND updated_at<$1").bind(before).execute(pool).await?.rows_affected());
-        Ok(())
-    }
-
-    /// Captures derived legacy evidence only while both provenance and exact current
-    /// metadata bytes remain unchanged. It never rewrites the source or media blob.
-    pub async fn capture_import_source(
-        &self,
-        item: ItemId,
-        meta: BlobId,
-        size: u64,
-        raw: &[u8],
-        expected: &str,
-        derived: &str,
-    ) -> Result<bool, Error> {
-        let sql = "UPDATE import_sources SET provenance=$5 WHERE item_id=$1 AND provenance=$4 AND EXISTS(SELECT 1 FROM items JOIN blobs ON blobs.id=items.meta_blob WHERE items.id=$1 AND items.meta_blob=$2 AND blobs.data=$3 AND items.size=$6 AND items.health_state<>$7)";
-        Ok(
-            on!(self,pool=>sqlx::query(sql).bind(item.0).bind(meta.0).bind(raw).bind(expected).bind(derived).bind(i64::try_from(size).map_err(|_|Error::Corrupt("source size exceeds bound"))?).bind(HealthState::Hidden as i16).execute(pool).await?.rows_affected())
-                == 1,
-        )
-    }
-    pub async fn import_source(&self, item: ItemId) -> Result<Option<String>, Error> {
-        let sql = "SELECT provenance FROM import_sources WHERE item_id=$1";
-        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(item.0).fetch_optional(pool).await?))
-    }
-
-    /// Only a reader-held repair can be advanced on last close; other backoffs stay intact.
-    pub async fn hold_repair_for_reader(&self, item: ItemId) -> Result<(), Error> {
-        let sql =
-            "INSERT INTO health_reader_holds(item_id) VALUES($1) ON CONFLICT(item_id) DO NOTHING";
-        on!(self, pool => sqlx::query(sql).bind(item.0).execute(pool).await?.rows_affected());
-        Ok(())
-    }
-
-    pub async fn reader_held_repairs(&self) -> Result<Vec<ItemId>, Error> {
-        let sql = "SELECT item_id FROM health_reader_holds ORDER BY item_id LIMIT 1000";
-        let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(sql).fetch_all(pool).await?);
-        Ok(ids.into_iter().map(ItemId).collect())
-    }
-
-    pub async fn release_reader_repair(&self, item: ItemId) -> Result<bool, Error> {
-        let changed = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let held = sqlx::query("DELETE FROM health_reader_holds WHERE item_id=$1")
-                .bind(item.0).execute(&mut *tx).await?.rows_affected() > 0;
-            let changed = if held {
-                sqlx::query("UPDATE items SET next_health_check=$2 WHERE id=$1 AND health_state=4")
-                    .bind(item.0).bind(now_ms()).execute(&mut *tx).await?.rows_affected() > 0
-            } else { false };
-            tx.commit().await?;
-            changed
-        });
-        if changed {
-            self.notify(Change::Health);
-        }
-        Ok(changed)
-    }
-
-    /// Records finished jobs carried over from another install, in one transaction.
-    /// Unlike [`Db::add_history`], no Arr hears about them: they finished long ago.
-    pub async fn import_history(&self, entries: &[HistoryEntry]) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for h in entries {
-                insert_history_row!(tx, h);
-            }
-            tx.commit().await?;
-        });
-        self.notify(Change::History);
-        Ok(())
-    }
-
-    /// Stamps download directories carried over without a job, as `(path, job)`, with
-    /// that job and their own name, in one transaction. Directories that already have a
-    /// job, and jobs another directory has, are left alone. Returns how many changed.
-    pub async fn stamp_jobs(&self, dirs: &[(String, JobId)]) -> Result<u64, Error> {
-        let sql = "UPDATE items SET job_id = $2, job_name = name WHERE path = $1 \
-                   AND job_id IS NULL AND NOT EXISTS (SELECT 1 FROM items WHERE job_id = $2)";
-        let mut stamped = 0;
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for (path, job) in dirs {
-                let done = sqlx::query(sql).bind(path).bind(job.0).execute(&mut *tx).await?;
-                stamped += done.rows_affected();
-            }
-            tx.commit().await?;
-        });
-        Ok(stamped)
-    }
-
-    /// Records files written outside the tree for an Arr to import; an existing path is
-    /// left alone.
-    pub async fn record_handoffs(&self, files: &[Handoff]) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for f in files {
-                insert_handoff!(tx, f, "DO NOTHING");
-            }
-            tx.commit().await?;
-        });
-        Ok(())
-    }
-
-    /// The item a handoff file at `path` points at.
-    pub async fn handoff_item(&self, path: &str) -> Result<Option<ItemId>, Error> {
-        let id: Option<Uuid> = on!(self, pool => sqlx::query_scalar(
-            "SELECT item_id FROM handoff_files WHERE path = $1",
-        )
-        .bind(path)
-        .fetch_optional(pool)
-        .await?);
-        Ok(id.map(ItemId))
-    }
-
-    /// Handoff files whose item, or whose job's history row, is gone.
-    pub async fn stale_handoffs(&self) -> Result<Vec<Handoff>, Error> {
-        let rows: Vec<HandoffRow> = on!(self, pool => sqlx::query_as(
-            "SELECT path, item_id, job_id, size FROM handoff_files f \
-             WHERE NOT EXISTS (SELECT 1 FROM items WHERE id = f.item_id) \
-             OR (job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM history WHERE id = f.job_id))",
-        )
-        .fetch_all(pool)
-        .await?);
-        Ok(rows.into_iter().map(Handoff::from).collect())
-    }
-
-    pub async fn forget_handoffs(&self, paths: &[String]) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for path in paths {
-                sqlx::query("DELETE FROM handoff_files WHERE path = $1")
-                    .bind(path)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
-    }
-
-    /// Queues the job with its NZB blob. A stored blob with the job's `nzb_blob` id is
-    /// reused (and kept from expiring), so pass an existing id only for identical content.
-    pub async fn enqueue(&self, job: &QueueEntry, nzb: &[u8]) -> Result<(), Error> {
-        self.enqueue_bound(job, nzb, None).await?;
-        Ok(())
-    }
-    /// Creates the acceptance receipt and queue/blob rows in one transaction.
-    /// A repeated intent returns its original receipt without creating a job.
-    pub async fn enqueue_migration(
-        &self,
-        job: &QueueEntry,
-        nzb: &[u8],
-        receipt: &MigrationSubmission,
-    ) -> Result<MigrationSubmission, Error> {
-        if receipt.job_id != job.id.0 {
-            return Err(Error::Corrupt("migration receipt job identity differs"));
-        }
-        self.enqueue_bound(job, nzb, Some(receipt))
-            .await?
-            .ok_or(Error::Corrupt("migration receipt missing after admission"))
-    }
-    /// Readback is authoritative even when its queue/history rows have expired.
-    pub async fn migration_submission(
-        &self,
-        intent: &str,
-    ) -> Result<Option<MigrationSubmission>, Error> {
-        Ok(
-            on!(self, pool => sqlx::query_as("SELECT intent,scope,payload_sha256,job_id,created_at FROM migration_submissions WHERE intent=$1").bind(intent).fetch_optional(pool).await?),
-        )
-    }
-    async fn enqueue_bound(
-        &self,
-        job: &QueueEntry,
-        nzb: &[u8],
-        receipt: Option<&MigrationSubmission>,
-    ) -> Result<Option<MigrationSubmission>, Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            if let Some(receipt) = receipt {
-                let inserted=sqlx::query("INSERT INTO migration_submissions(intent,scope,payload_sha256,job_id,created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(intent) DO NOTHING")
-                    .bind(&receipt.intent).bind(&receipt.scope).bind(&receipt.payload_sha256).bind(receipt.job_id).bind(receipt.created_at).execute(&mut *tx).await?.rows_affected();
-                if inserted == 0 {
-                    let existing=sqlx::query_as("SELECT intent,scope,payload_sha256,job_id,created_at FROM migration_submissions WHERE intent=$1").bind(&receipt.intent).fetch_one(&mut *tx).await?;
-                    tx.commit().await?;
-                    return Ok(Some(existing));
-                }
-            }
-            let reused = sqlx::query("UPDATE blobs SET unreferenced_at = NULL WHERE id = $1")
-                .bind(job.nzb_blob.0)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            if reused == 0 {
-                sqlx::query("INSERT INTO blobs (id, data, content_hash) VALUES ($1, $2, $3)")
-                    .bind(job.nzb_blob.0)
-                    .bind(nzb)
-                    .bind(&job.content_hash)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            sqlx::query(
-                "INSERT INTO queue (id, created_at, sort_order, file_name, job_name, category, \
-                 priority, post_processing, nzb_blob, nzb_size, total_bytes, paused, retry_at, \
-                 attempts, stuck_count, last_error, content_hash) \
-                 VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
-            )
-            .bind(job.id.0)
-            .bind(job.created_at)
-            .bind(&job.file_name)
-            .bind(&job.job_name)
-            .bind(&job.category)
-            .bind(job.priority)
-            .bind(job.post_processing)
-            .bind(job.nzb_blob.0)
-            .bind(job.nzb_size.cast_signed())
-            .bind(job.total_bytes.cast_signed())
-            .bind(job.paused)
-            .bind(job.retry_at)
-            .bind(i32::try_from(job.attempts).unwrap_or(i32::MAX))
-            .bind(i32::try_from(job.stuck_count).unwrap_or(i32::MAX))
-            .bind(&job.last_error)
-            .bind(&job.content_hash)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-        });
-        self.notify(Change::Queue);
-        Ok(receipt.cloned())
-    }
-
-    pub async fn queue_contains(&self, id: JobId) -> Result<bool, Error> {
-        Ok(
-            on!(self,pool=>sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM queue WHERE id=$1)").bind(id.0).fetch_one(pool).await?),
-        )
-    }
-    /// The oldest queued job with this content hash.
-    pub async fn job_with_content(&self, hash: &str) -> Result<Option<JobId>, Error> {
-        let id: Option<Uuid> = on!(self, pool => sqlx::query_scalar(
-            "SELECT id FROM queue WHERE content_hash = $1 ORDER BY sort_order, id LIMIT 1",
-        )
-        .bind(hash)
-        .fetch_optional(pool)
-        .await?);
-        Ok(id.map(JobId))
-    }
-
-    /// Queued jobs without a content hash, with their NZB blob.
-    pub async fn unhashed_jobs(&self) -> Result<Vec<(JobId, BlobId)>, Error> {
-        let rows: Vec<(Uuid, Uuid)> = on!(self, pool => sqlx::query_as(
-            "SELECT id, nzb_blob FROM queue WHERE content_hash IS NULL",
-        )
-        .fetch_all(pool)
-        .await?);
-        Ok(rows
-            .into_iter()
-            .map(|(id, blob)| (JobId(id), BlobId(blob)))
-            .collect())
-    }
-
-    pub async fn set_content_hash(&self, id: JobId, hash: &str) -> Result<(), Error> {
-        on!(self, pool => {
-            sqlx::query("UPDATE queue SET content_hash = $2 WHERE id = $1")
-                .bind(id.0)
-                .bind(hash)
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// Up to `limit` jobs neither paused nor waiting to retry at `now` (Unix milliseconds),
-    /// in processing order.
-    pub async fn next_jobs(&self, now: i64, limit: usize) -> Result<Vec<QueueEntry>, Error> {
-        let sql = select_queue!(
-            "WHERE NOT paused AND (retry_at IS NULL OR retry_at <= $1) \
-             ORDER BY priority DESC, sort_order, id LIMIT $2"
-        );
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows: Vec<QueueRow> = on!(self, pool => sqlx::query_as(sql)
-            .bind(now)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?);
-        Ok(rows.into_iter().map(QueueEntry::from).collect())
-    }
-
-    /// Queued jobs in processing order.
-    pub async fn queue(&self) -> Result<Vec<QueueEntry>, Error> {
-        let sql = select_queue!("ORDER BY priority DESC, sort_order");
-        let rows: Vec<QueueRow> = on!(self, pool => sqlx::query_as(sql).fetch_all(pool).await?);
-        Ok(rows.into_iter().map(QueueEntry::from).collect())
-    }
-
-    /// Drops a queued job and its NZB; `false` when it was not queued.
-    pub async fn remove_job(&self, id: JobId) -> Result<bool, Error> {
-        let removed = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let blob: Option<Uuid> = sqlx::query_scalar("DELETE FROM queue WHERE id = $1 RETURNING nzb_blob")
-                .bind(id.0)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if let Some(blob) = blob {
-                release_nzb!(self, tx, blob);
-            }
-            tx.commit().await?;
-            blob.is_some()
-        });
-        if removed {
-            self.notify(Change::Queue);
-        }
-        Ok(removed)
-    }
-
-    /// Counts a failed attempt and holds the job until `at` (Unix milliseconds).
-    pub async fn retry_job(&self, id: JobId, at: i64, error: &str) -> Result<(), Error> {
-        on!(self, pool => {
-            sqlx::query(
-                "UPDATE queue SET retry_at = $2, last_error = $3, \
-                 attempts = CASE WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END \
-                 WHERE id = $1",
-            )
-            .bind(id.0)
-            .bind(at)
-            .bind(error)
-            .execute(pool)
-            .await?;
-        });
-        self.notify(Change::Queue);
-        Ok(())
-    }
-
-    /// Counts a stalled attempt and moves the job behind every other job of its priority.
-    pub async fn requeue_stuck(&self, id: JobId, error: &str) -> Result<(), Error> {
-        on!(self, pool => {
-            sqlx::query(
-                "UPDATE queue SET last_error = $2, retry_at = NULL, \
-                 stuck_count = CASE WHEN stuck_count < 2147483647 THEN stuck_count + 1 ELSE stuck_count END, \
-                 sort_order = (SELECT MAX(q.sort_order) + 1 FROM queue q) \
-                 WHERE id = $1",
-            )
-            .bind(id.0)
-            .bind(error)
-            .execute(pool)
-            .await?;
-        });
-        self.notify(Change::Queue);
-        Ok(())
-    }
-
-    /// Holds or releases queued jobs; returns how many exist.
-    pub async fn pause_jobs(&self, ids: &[JobId], paused: bool) -> Result<u64, Error> {
-        let changed = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let mut changed = 0;
-            for id in ids {
-                changed += sqlx::query("UPDATE queue SET paused = $2 WHERE id = $1")
-                    .bind(id.0)
-                    .bind(paused)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-            }
-            tx.commit().await?;
-            changed
-        });
-        self.notify(Change::Queue);
-        Ok(changed)
-    }
-
-    /// Moves a queued job to history, inserting its output, the first health `checks` of
-    /// its files and the files it was handed off with in the same transaction. `false`,
-    /// writing nothing, when the job is no longer queued (it was removed meanwhile).
-    pub async fn finish_job(
-        &self,
-        history: &HistoryEntry,
-        items: &[Item],
-        blobs: &[(BlobId, &[u8])],
-        checks: &[(ItemId, FirstCheck)],
-        handoffs: &[Handoff],
-    ) -> Result<bool, Error> {
-        let finished = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let queued: Option<Uuid> = sqlx::query_scalar("DELETE FROM queue WHERE id = $1 RETURNING nzb_blob")
-                .bind(history.id.0)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if let Some(blob) = queued {
-                insert_history!(tx, history, items, blobs);
-                for (id, check) in checks {
-                    let at = check.status.last_check.unwrap_or(history.created_at);
-                    sqlx::query(
-                        "UPDATE items SET health_state = $2, last_health_check = $3, \
-                         next_health_check = $4 WHERE id = $1",
-                    )
-                    .bind(id.0)
-                    .bind(check.status.state as i16)
-                    .bind(at)
-                    .bind(check.status.next_check)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "INSERT INTO health_checks (id, created_at, item_id, path, result, \
-                         repair, message) SELECT $1, $2, id, path, $3, $4, $5 FROM items \
-                         WHERE id = $6",
-                    )
-                    .bind(Uuid::now_v7())
-                    .bind(at)
-                    .bind(check.result as i16)
-                    .bind(Repair::None as i16)
-                    .bind(check.message.as_deref())
-                    .bind(id.0)
-                    .execute(&mut *tx)
-                    .await?;
-                    if check.defect.is_some() || check.analyze {
-                        let defect = check.defect.as_ref();
-                        sqlx::query(
-                            "INSERT INTO media_probes (item_id, requested_at, defect_offset, \
-                             defect_size, defect_seen_at, defect_source, structural_hold) \
-                             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                        )
-                        .bind(id.0)
-                        .bind(check.analyze.then_some(at))
-                        .bind(defect.map(|d| d.offset.cast_signed()))
-                        .bind(defect.map(|d| d.size.cast_signed()))
-                        .bind(defect.map(|d| d.seen_at))
-                        .bind(defect.map(|d| d.source))
-                        .bind(i16::from(defect.is_some()))
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                }
-                // A path left by an earlier job holds this job's file now.
-                for f in handoffs {
-                    insert_handoff!(tx, f, "DO UPDATE SET item_id = excluded.item_id, \
-                        job_id = excluded.job_id, size = excluded.size");
-                }
-                // Usually history keeps it; a no-op then.
-                release_nzb!(self, tx, blob);
-                tx.commit().await?;
-            }
-            queued.is_some()
-        });
-        if finished {
-            self.notify(Change::Queue);
-            self.notify(Change::History);
-            if !checks.is_empty() {
-                self.notify(Change::Health);
-            }
-        }
-        Ok(finished)
-    }
-
-    /// Records a finished job that was never queued here (imported or seeded), with its
-    /// output.
-    pub async fn add_history(
-        &self,
-        history: &HistoryEntry,
-        items: &[Item],
-        blobs: &[(BlobId, &[u8])],
-    ) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            insert_history!(tx, history, items, blobs);
-            tx.commit().await?;
-        });
-        self.notify(Change::History);
-        Ok(())
-    }
-
-    pub async fn history_entry(&self, id: JobId) -> Result<Option<HistoryEntry>, Error> {
-        let row: Option<HistoryRow> = on!(self, pool => sqlx::query_as(
-            "SELECT id, created_at, file_name, job_name, category, status, total_bytes, \
-             download_seconds, fail_message, download_dir, nzb_blob, storage FROM history \
-             WHERE id = $1",
-        )
-        .bind(id.0)
-        .fetch_optional(pool)
-        .await?);
-        row.map(HistoryEntry::try_from).transpose()
-    }
-
-    /// Every finished job, newest first, with the path of its download directory while it
-    /// exists.
-    pub async fn history(&self) -> Result<Vec<(HistoryEntry, Option<String>)>, Error> {
-        Ok(self.history_page(&HistoryQuery::default()).await?.0)
-    }
-
-    /// One page of finished jobs matching `q`, newest first, with the path of each
-    /// download directory while it exists, and how many match in total.
-    pub async fn history_page(
-        &self,
-        q: &HistoryQuery<'_>,
-    ) -> Result<(Vec<(HistoryEntry, Option<String>)>, u64), Error> {
-        macro_rules! select {
-            ($extra:literal) => {
-                concat!(
-                    "SELECT h.id, h.created_at, h.file_name, h.job_name, h.category, h.status, \
-                     h.total_bytes, h.download_seconds, h.fail_message, h.download_dir, \
-                     h.nzb_blob, h.storage, i.path AS dir_path ",
-                    history_filter!($extra)
-                )
-            };
-        }
-        // ponytail: `LOWER` folds ASCII only on SQLite; release names are ASCII.
-        let search = q
-            .search
-            .map(|s| format!("%{}%", like_escape(&s.to_lowercase())));
-        let status = q.status.map(|s| s as i16);
-        let limit = q.limit.unwrap_or(usize::MAX);
-        let (rows, total) = if let Some(ids) = q.ids {
-            // ponytail: one lookup per id; clients ask for the few jobs they track.
-            let mut rows: Vec<HistoryListRow> = Vec::with_capacity(ids.len());
-            on!(self, pool => for id in ids {
-                rows.extend(
-                    sqlx::query_as(select!(" AND h.id = $5"))
-                        .bind(q.category)
-                        .bind(search.as_deref())
-                        .bind(status)
-                        .bind(q.failed_since)
-                        .bind(id.0)
-                        .fetch_optional(pool)
-                        .await?,
-                );
-            });
-            rows.sort_by(|a, b| {
-                (b.entry.created_at, a.entry.id).cmp(&(a.entry.created_at, b.entry.id))
-            });
-            let total = rows.len() as u64;
-            let rows = rows.into_iter().skip(q.offset).take(limit).collect();
-            (rows, total)
         } else {
-            let page = select!(" ORDER BY h.created_at DESC, h.id LIMIT $5 OFFSET $6");
-            let count = concat!("SELECT COUNT(*) ", history_filter!(""));
-            let (rows, total): (Vec<HistoryListRow>, i64) = on!(self, pool => {
-                let rows = sqlx::query_as(page)
-                    .bind(q.category)
-                    .bind(search.as_deref())
-                    .bind(status)
-                    .bind(q.failed_since)
-                    .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-                    .bind(i64::try_from(q.offset).unwrap_or(i64::MAX))
-                    .fetch_all(pool)
-                    .await?;
-                let total = sqlx::query_scalar(count)
-                    .bind(q.category)
-                    .bind(search.as_deref())
-                    .bind(status)
-                    .bind(q.failed_since)
-                    .fetch_one(pool)
-                    .await?;
-                (rows, total)
-            });
-            (rows, total.cast_unsigned())
-        };
-        let rows = rows
-            .into_iter()
-            .map(|r| Ok((HistoryEntry::try_from(r.entry)?, r.dir_path)))
-            .collect::<Result<_, Error>>()?;
-        Ok((rows, total))
-    }
-
-    /// Ids of every finished job, or only of those that failed.
-    pub async fn history_ids(&self, failed_only: bool) -> Result<Vec<JobId>, Error> {
-        let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
-            "SELECT id FROM history WHERE status = 2 OR NOT $1",
-        )
-        .bind(failed_only)
-        .fetch_all(pool)
-        .await?);
-        Ok(ids.into_iter().map(JobId).collect())
-    }
-
-    /// Forgets finished jobs; their downloads stay. Returns how many were removed.
-    pub async fn delete_history(&self, ids: &[JobId]) -> Result<u64, Error> {
-        let removed = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let mut removed = 0;
-            for id in ids {
-                let blob: Option<Option<Uuid>> =
-                    sqlx::query_scalar("DELETE FROM history WHERE id = $1 RETURNING nzb_blob")
-                        .bind(id.0)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                if let Some(blob) = blob {
-                    removed += 1;
-                    if let Some(blob) = blob {
-                        release_nzb!(self, tx, blob);
-                    }
-                }
-            }
-            tx.commit().await?;
-            removed
-        });
-        if removed > 0 {
-            self.notify(Change::History);
+            self.items_changed(items);
         }
-        Ok(removed)
     }
 
-    /// Deletes `id`, its subtree, the job folders this leaves empty, and the blobs nothing
-    /// references anymore.
-    pub async fn delete_item(&self, id: ItemId) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            delete_subtree!(self, tx, id.0);
-            tx.commit().await?;
-        });
-        // A job whose download directory is gone reports as failed.
-        self.notify(Change::History);
-        Ok(())
-    }
-
-    /// Retire only the exact imported file checked by the caller, never a subtree or
-    /// a new generation at its old ID. Caller holds VFS reader/publication admission.
-    /// Evidence and the retirement receipt commit with deletion, and outlive it.
-    pub async fn retire_legacy_source(
-        &self,
-        evidence: &str,
-        item: &Item,
-        raw: &[u8],
-        provenance: &str,
-        proof: &str,
-    ) -> Result<bool, Error> {
-        let Some(meta) = item.meta_blob else {
-            return Ok(false);
-        };
-        if item.kind == ItemKind::Directory || !item.path.starts_with("/content/") {
-            return Ok(false);
-        }
-        let deleted = on!(self,pool=>{
-            let mut tx=pool.begin().await?;
-            // Take the writer/row lock before reading predicates on both backends.
-            sqlx::query("UPDATE items SET id=id WHERE id=$1").bind(item.id.0).execute(&mut *tx).await?;
-            sqlx::query("UPDATE blobs SET id=id WHERE id=$1").bind(meta.0).execute(&mut *tx).await?;
-            sqlx::query("UPDATE import_sources SET item_id=item_id WHERE item_id=$1").bind(item.id.0).execute(&mut *tx).await?;
-            let sql="SELECT EXISTS(SELECT 1 FROM items i JOIN blobs b ON b.id=i.meta_blob JOIN import_sources s ON s.item_id=i.id JOIN legacy_repair_holds h ON h.item_id=i.id WHERE h.evidence_id=$1 AND h.kind='arr-request' AND h.resolved_at IS NOT NULL AND h.retired_at IS NULL AND i.id=$2 AND i.meta_blob=$3 AND b.data=$4 AND s.provenance=$5 AND i.size=$6 AND i.path=$7 AND i.created_at=$8 AND i.kind=$9 AND i.health_state=$10 AND NOT EXISTS(SELECT 1 FROM items child WHERE child.parent_id=i.id) AND NOT EXISTS(SELECT 1 FROM legacy_repair_holds unresolved WHERE unresolved.resolved_at IS NULL AND (unresolved.item_id=i.id OR unresolved.item_id IS NULL)) AND NOT EXISTS(SELECT 1 FROM regrab_intents r WHERE r.item_id=i.id AND r.terminal=0))";
-            let matches:bool=sqlx::query_scalar(sql).bind(evidence).bind(item.id.0).bind(meta.0).bind(raw).bind(provenance).bind(item.size.map(u64::cast_signed)).bind(&item.path).bind(item.created_at).bind(item.kind as i16).bind(item.health_state as i16).fetch_one(&mut *tx).await?;
-            if matches {
-                sqlx::query("UPDATE legacy_repair_holds SET retired_at=$2,retirement_proof=$3 WHERE evidence_id=$1").bind(evidence).bind(now_ms()).bind(proof).execute(&mut *tx).await?;
-                delete_subtree!(self,tx,item.id.0);
-                tx.commit().await?;
-            }
-            matches
-        });
-        if deleted {
-            self.notify(Change::History);
-        }
-        Ok(deleted)
-    }
-
-    /// Files under `/content` created before `before` that no download in history holds,
-    /// in path order: what the unlinked-file cleanup may remove.
-    pub async fn files_outside_history(&self, before: i64) -> Result<Vec<Item>, Error> {
-        const SQL: &str = concat!(
-            select_items!(
-                "WHERE kind <> 1 AND path LIKE '/content/%' AND created_at < $1 AND id NOT IN "
-            ),
-            in_history!(),
-            " ORDER BY path"
-        );
-        let rows: Vec<ItemRow> =
-            on!(self, pool => sqlx::query_as(SQL).bind(before).fetch_all(pool).await?);
-        rows.into_iter().map(Item::try_from).collect()
-    }
-
-    /// Deletes file `id` like [`Db::delete_item`] if it still is one of
-    /// [`Db::files_outside_history`] for `before`, checked in the same transaction.
-    /// Returns whether it went.
-    pub async fn delete_unlinked(&self, id: ItemId, before: i64) -> Result<bool, Error> {
-        let deleted = on!(self, pool => {
-            let still: Option<i32> = sqlx::query_scalar(STILL_OUTSIDE_HISTORY)
-                .bind(id.0)
-                .bind(before)
-                .fetch_optional(pool)
-                .await?;
-            if still.is_none() {
-                return Ok(false);
-            }
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            let still: Option<i32> = sqlx::query_scalar(STILL_OUTSIDE_HISTORY)
-                .bind(id.0)
-                .bind(before)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if still.is_some() {
-                delete_subtree!(self, tx, id.0);
-                tx.commit().await?;
-            }
-            still.is_some()
-        });
-        if deleted {
-            self.notify(Change::History);
-        }
-        Ok(deleted)
-    }
-
-    /// Deletes folder `id` like [`Db::delete_item`] if no file is below it, checked in the
-    /// same transaction. Returns whether it went.
-    pub async fn delete_without_files(&self, id: ItemId) -> Result<bool, Error> {
-        let deleted = on!(self, pool => {
-            let holds: Option<i32> = sqlx::query_scalar(HOLDS_FILES)
-                .bind(id.0)
-                .fetch_optional(pool)
-                .await?;
-            if holds.is_some() {
-                return Ok(false);
-            }
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            let holds: Option<i32> = sqlx::query_scalar(HOLDS_FILES)
-                .bind(id.0)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if holds.is_none() {
-                delete_subtree!(self, tx, id.0);
-                tx.commit().await?;
-            }
-            holds.is_none()
-        });
-        if deleted {
-            self.notify(Change::History);
-        }
-        Ok(deleted)
-    }
-
-    /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns it, checked in the
-    /// same transaction. Returns whether it went.
-    pub async fn delete_unowned(&self, id: ItemId) -> Result<bool, Error> {
-        // An owner insert's foreign-key check share-locks the item row; SQLite has one writer.
-        // READ COMMITTED lets the check below see an owner committed while the lock waited.
-        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
-        const LOCK: &str = "SELECT 1 FROM items WHERE id = $1 FOR UPDATE";
-        const UNOWNED: &str = "SELECT 1 FROM items WHERE id = $1 \
-                               AND NOT EXISTS (SELECT 1 FROM arr_owners WHERE item_id = $1)";
-        let postgres = matches!(self.pool, Pool::Postgres(_));
-        let deleted = on!(self, pool => {
-            let unowned: Option<i32> = sqlx::query_scalar(UNOWNED)
-                .bind(id.0)
-                .fetch_optional(pool)
-                .await?;
-            if unowned.is_none() {
-                return Ok(false);
-            }
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            if postgres {
-                sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK).bind(id.0).execute(&mut *tx).await?;
-            }
-            let unowned: Option<i32> = sqlx::query_scalar(UNOWNED)
-                .bind(id.0)
-                .fetch_optional(&mut *tx)
-                .await?;
-            if unowned.is_some() {
-                delete_subtree!(self, tx, id.0);
-                tx.commit().await?;
-            }
-            unowned.is_some()
-        });
-        if deleted {
-            self.notify(Change::History);
-        }
-        Ok(deleted)
-    }
-
-    /// Deletes one batch of the empty folders below `/content/<category>` created before
-    /// `before` that no download in history holds, and the folders that leaves empty up to
-    /// their job folder. Returns how many folders went; 0 once none is left.
-    pub async fn delete_empty_dirs(&self, before: i64) -> Result<u64, Error> {
-        let removed = on!(self, pool => {
-            let any: Vec<Uuid> = sqlx::query_scalar(EMPTY_DIRS_OUTSIDE_HISTORY)
-                .bind(before)
-                .fetch_all(pool)
-                .await?;
-            if any.is_empty() {
-                return Ok(0);
-            }
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            let dirs: Vec<Uuid> = sqlx::query_scalar(EMPTY_DIRS_OUTSIDE_HISTORY)
-                .bind(before)
-                .fetch_all(&mut *tx)
-                .await?;
-            let mut removed = 0;
-            for &dir in &dirs {
-                removed += delete_subtree!(self, tx, dir);
-            }
-            tx.commit().await?;
-            removed
-        });
-        if removed > 0 {
-            self.notify(Change::History);
-        }
-        Ok(removed)
-    }
-
-    pub async fn blob(&self, id: BlobId) -> Result<Option<Vec<u8>>, Error> {
-        Ok(
-            on!(self, pool => sqlx::query_scalar("SELECT data FROM blobs WHERE id = $1")
-            .bind(id.0)
-            .fetch_optional(pool)
-            .await?),
-        )
-    }
-
-    /// Read a compressed blob only when it fits the caller's metadata allowance.
-    /// Oversized/missing blobs return None without materializing their payload.
-    pub async fn blob_limited(&self, id: BlobId, maximum: u64) -> Result<Option<Vec<u8>>, Error> {
-        let maximum =
-            i64::try_from(maximum).map_err(|_| Error::Corrupt("invalid blob read allowance"))?;
-        Ok(
-            on!(self,pool=>sqlx::query_scalar("SELECT data FROM blobs WHERE id=$1 AND LENGTH(data)<=$2").bind(id.0).bind(maximum).fetch_optional(pool).await?),
-        )
-    }
-
-    /// Replaces a blob's bytes, e.g. after health checks record missing segments.
-    pub async fn update_blob(&self, id: BlobId, data: &[u8]) -> Result<(), Error> {
-        on!(self, pool => {
-            sqlx::query("UPDATE blobs SET data = $2 WHERE id = $1")
-                .bind(id.0)
-                .bind(data)
-                .execute(pool)
-                .await?;
-        });
-        self.blob_epoch.fetch_add(1, Ordering::Release);
-        Ok(())
-    }
-
-    /// An in-flight check cannot overwrite a newer playback report or a replacement.
-    pub async fn update_metadata_if_current(
-        &self,
-        item: ItemId,
-        id: BlobId,
-        previous: &[u8],
-        data: &[u8],
-    ) -> Result<bool, Error> {
-        let sql = "UPDATE blobs SET data=$4 WHERE id=$2 AND data=$3 AND EXISTS(SELECT 1 FROM items WHERE id=$1 AND meta_blob=$2)";
-        let changed = on!(self,pool=>sqlx::query(sql).bind(item.0).bind(id.0).bind(previous).bind(data).execute(pool).await?.rows_affected())
-            == 1;
-        if changed {
-            self.blob_epoch.fetch_add(1, Ordering::Release);
-        }
-        Ok(changed)
-    }
-    pub async fn metadata_is_current(
-        &self,
-        item: ItemId,
-        id: BlobId,
-        data: &[u8],
-    ) -> Result<bool, Error> {
-        let sql = "SELECT EXISTS(SELECT 1 FROM items i JOIN blobs b ON b.id=i.meta_blob WHERE i.id=$1 AND i.meta_blob=$2 AND b.data=$3)";
-        Ok(
-            on!(self,pool=>sqlx::query_scalar(sql).bind(item.0).bind(id.0).bind(data).fetch_one(pool).await?),
-        )
-    }
-
-    /// Changes after every [`Db::update_blob`] in this process, so a blob read under one
-    /// epoch may be cached under it. Blobs are otherwise immutable.
+    /// Changes after blob updates or repair publication in this process. Cached metadata
+    /// and health observations must be refreshed when their epoch changes.
     pub fn blob_epoch(&self) -> u64 {
         self.blob_epoch.load(Ordering::Acquire)
+    }
+
+    /// Changes after repair patches are published or evicted in this process.
+    pub fn repair_epoch(&self) -> u64 {
+        self.repair_epoch.load(Ordering::Acquire)
+    }
+
+    /// Changes after `legacy_paths` rows are imported or items are deleted in this process.
+    pub fn legacy_epoch(&self) -> u64 {
+        self.legacy_epoch.load(Ordering::Acquire)
+    }
+
+    /// Keep an observed repair catalog stable, or decline while a writer is pending.
+    pub fn repair_observation(&self, epoch: u64) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let stable = self.repair_commits.try_read().ok()?;
+        (epoch == self.repair_epoch()).then_some(stable)
     }
 
     /// Every stored config entry as `(key, value)`.
@@ -2458,8 +1054,39 @@ impl Db {
 
     /// Upserts `set` and deletes `remove` in one transaction.
     pub async fn write_config(&self, set: &[(&str, &str)], remove: &[&str]) -> Result<(), Error> {
+        self.config_write(set, remove, false).await
+    }
+
+    /// [`write_config`](Self::write_config), durable once it returns. Other SQLite
+    /// commits use `synchronous=NORMAL`, which a power loss can roll back; this one
+    /// syncs the WAL. PostgreSQL commits it with `synchronous_commit` on.
+    pub async fn write_config_durable(
+        &self,
+        set: &[(&str, &str)],
+        remove: &[&str],
+    ) -> Result<(), Error> {
+        self.config_write(set, remove, true).await
+    }
+
+    async fn config_write(
+        &self,
+        set: &[(&str, &str)],
+        remove: &[&str],
+        durable: bool,
+    ) -> Result<(), Error> {
+        let postgres = matches!(self.pool, Pool::Postgres(_));
         on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            // Never return a connection with a changed durability setting to the pool,
+            // including when this future is cancelled before COMMIT.
+            let mut conn = pool.acquire().await?;
+            if durable && !postgres {
+                conn.close_on_drop();
+                sqlx::query("PRAGMA synchronous = FULL").execute(&mut *conn).await?;
+            }
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            if durable && postgres {
+                sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?;
+            }
             for (key, value) in set {
                 sqlx::query(
                     "INSERT INTO config (key, value) VALUES ($1, $2) \
@@ -2476,6 +1103,43 @@ impl Db {
             tx.commit().await?;
         });
         Ok(())
+    }
+
+    /// Reads and updates `key` in `config` inside one write transaction (`BEGIN IMMEDIATE`
+    /// on SQLite, `FOR UPDATE` on PostgreSQL) when the row still exists. Returns `false`
+    /// without inserting when `key` is absent or `update` declines to write.
+    pub async fn update_config_entry(
+        &self,
+        key: &str,
+        update: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<bool, Error> {
+        let sql = if self.is_postgres() {
+            "SELECT value FROM config WHERE key = $1 FOR UPDATE"
+        } else {
+            "SELECT value FROM config WHERE key = $1"
+        };
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let current: Option<String> = sqlx::query_scalar(sql)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(current) = current else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            let Some(next) = update(&current) else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            sqlx::query("UPDATE config SET value = $2 WHERE key = $1")
+                .bind(key)
+                .bind(&next)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(true)
+        })
     }
 
     /// The admin login as `(username, password_hash)`.
@@ -2510,357 +1174,6 @@ impl Db {
         Ok(())
     }
 
-    /// Up to `limit` items with health work due at `now`, most urgent first: playback
-    /// reports, explicit user requests, pending repairs, unchecked imports, then routine work.
-    /// Requests retain their first admission time; stable IDs break ties.
-    /// Without `routine` only rechecks and pending repairs are returned.
-    // ponytail: never-checked rows are not in the `next_health_check` index; a scan is
-    // fine at library scale and polls are rare.
-    pub async fn due_health_work(
-        &self,
-        now: i64,
-        routine: bool,
-        limit: i64,
-    ) -> Result<Vec<(Item, HealthStatus)>, Error> {
-        // 4 = repairing, 5 = hidden, 7 = ignored.
-        let sql = select_health!(
-            "WHERE kind <> $1 AND meta_blob IS NOT NULL AND ( \
-                (recheck_requested <> 0 AND health_state NOT IN (4, 5)) \
-                OR (COALESCE(next_health_check, 0) <= $2 \
-                    AND (health_state IN (4, 5) OR (($3 OR EXISTS (SELECT 1 FROM urgent_health u WHERE u.item_id=items.id)) AND health_state <> 7)))) \
-             ORDER BY CASE WHEN recheck_requested = 2 OR EXISTS (SELECT 1 FROM urgent_health u WHERE u.item_id=items.id) THEN 0 WHEN recheck_requested = 1 THEN 1 \
-                WHEN health_state IN (4, 5) THEN 2 WHEN health_state = 0 THEN 3 ELSE 4 END, \
-                COALESCE(health_requested_at, next_health_check, 0), COALESCE(release_date, created_at) DESC, id \
-             LIMIT $4"
-        );
-        let rows: Vec<HealthWorkRow> = on!(self, pool => sqlx::query_as(sql)
-            .bind(ItemKind::Directory as i16)
-            .bind(now)
-            .bind(routine)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?);
-        rows.into_iter().map(TryInto::try_into).collect()
-    }
-
-    /// Maintenance gets a bounded slot even under a stream of explicit requests.
-    pub async fn due_routine_health(
-        &self,
-        now: i64,
-        routine: bool,
-    ) -> Result<Option<(Item, HealthStatus)>, Error> {
-        let sql = select_health!(
-            "WHERE kind<>1 AND meta_blob IS NOT NULL AND $1 AND recheck_requested=0 AND health_state NOT IN(4,5,7) AND COALESCE(next_health_check,0)<=$2 AND NOT EXISTS(SELECT 1 FROM urgent_health u WHERE u.item_id=items.id) ORDER BY COALESCE(next_health_check,0),id LIMIT 1"
-        );
-        let row: Option<HealthWorkRow> =
-            on!(self,pool=>sqlx::query_as(sql).bind(routine).bind(now).fetch_optional(pool).await?);
-        row.map(TryInto::try_into).transpose()
-    }
-
-    /// `id` with its health bookkeeping.
-    pub async fn health(&self, id: ItemId) -> Result<Option<(Item, HealthStatus)>, Error> {
-        let sql = select_health!("WHERE id = $1");
-        let row: Option<HealthWorkRow> =
-            on!(self, pool => sqlx::query_as(sql).bind(id.0).fetch_optional(pool).await?);
-        row.map(TryInto::try_into).transpose()
-    }
-
-    /// Stores `status`. The recheck request is cleared only while it is still `handled`, so
-    /// one that arrived meanwhile survives.
-    pub async fn set_health(
-        &self,
-        id: ItemId,
-        status: &HealthStatus,
-        handled: Recheck,
-    ) -> Result<(), Error> {
-        let sql = "UPDATE items SET health_state = $2, last_health_check = $3, \
-                   next_health_check = $4, repair_attempts = $5, hidden_until = $6, \
-                   health_requested_at = CASE WHEN recheck_requested = $7 AND recheck_generation = $9 THEN NULL \
-                   WHEN recheck_requested = $7 THEN $10 ELSE health_requested_at END, \
-                   recheck_requested = CASE WHEN recheck_requested = $7 AND recheck_generation = $9 THEN 0 \
-                   ELSE recheck_requested END, suspect_since = $8 WHERE id = $1";
-        let suspect_since = status
-            .suspect_since
-            .filter(|_| status.state == HealthState::Suspect);
-        on!(self, pool => sqlx::query(sql)
-            .bind(id.0)
-            .bind(status.state as i16)
-            .bind(status.last_check)
-            .bind(status.next_check)
-            .bind(status.repair_attempts)
-            .bind(status.hidden_until)
-            .bind(handled as i16)
-            .bind(suspect_since)
-            .bind(status.recheck_generation)
-            .bind(now_ms())
-            .execute(pool)
-            .await?
-            .rows_affected());
-        if matches!(
-            status.state,
-            HealthState::Healthy | HealthState::Degraded | HealthState::Ignored
-        ) {
-            let sql = "DELETE FROM urgent_health WHERE item_id=$1 AND EXISTS(SELECT 1 FROM items WHERE id=$1 AND recheck_requested=0)";
-            on!(self, pool => sqlx::query(sql).bind(id.0).execute(pool).await?.rows_affected());
-        }
-        self.notify(Change::Health);
-        Ok(())
-    }
-
-    /// Moves failed work back without consuming requests that arrived during the attempt.
-    pub async fn postpone_health(
-        &self,
-        id: ItemId,
-        next_check: i64,
-        generation: i64,
-    ) -> Result<(), Error> {
-        let sql = "UPDATE items SET next_health_check = $2, \
-                   health_requested_at = CASE WHEN recheck_generation = $3 THEN NULL ELSE $4 END, \
-                   recheck_requested = CASE WHEN recheck_generation = $3 THEN 0 ELSE recheck_requested END WHERE id = $1";
-        on!(self, pool => sqlx::query(sql)
-            .bind(id.0)
-            .bind(next_check)
-            .bind(generation)
-            .bind(now_ms())
-            .execute(pool)
-            .await?
-            .rows_affected());
-        self.notify(Change::Health);
-        Ok(())
-    }
-
-    /// Asks for a check of `id` ahead of its schedule; a more urgent pending reason wins.
-    pub async fn request_recheck(&self, id: ItemId, reason: Recheck) -> Result<(), Error> {
-        if reason == Recheck::None {
-            return Ok(());
-        }
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            if reason == Recheck::Playback {
-                sqlx::query("INSERT INTO urgent_health(item_id) SELECT id FROM items WHERE id=$1 ON CONFLICT(item_id) DO NOTHING")
-                    .bind(id.0).execute(&mut *tx).await?;
-            }
-            sqlx::query("UPDATE items SET \
-                health_requested_at = CASE WHEN recheck_requested = 0 THEN $3 ELSE health_requested_at END, \
-                recheck_requested = CASE WHEN recheck_requested < $2 THEN $2 ELSE recheck_requested END, \
-                recheck_generation = recheck_generation + 1 WHERE id = $1")
-                .bind(id.0).bind(reason as i16).bind(now_ms()).execute(&mut *tx).await?;
-            tx.commit().await?;
-        });
-        Ok(())
-    }
-
-    pub async fn health_is_urgent(&self, id: ItemId) -> Result<bool, Error> {
-        let sql = "SELECT EXISTS(SELECT 1 FROM urgent_health WHERE item_id=$1)";
-        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(id.0).fetch_one(pool).await?))
-    }
-
-    /// Files per health state.
-    pub async fn health_summary(&self) -> Result<Vec<(HealthState, u64)>, Error> {
-        let rows: Vec<(i16, i64)> = on!(self, pool => sqlx::query_as(HEALTH_SUMMARY)
-            .bind(ItemKind::Directory as i16)
-            .fetch_all(pool)
-            .await?);
-        rows.into_iter()
-            .map(|(s, n)| Ok((HealthState::try_from(s)?, n.cast_unsigned())))
-            .collect()
-    }
-
-    /// Remembers a release we asked an Arr to replace until `expires_at`, by name and
-    /// article ids.
-    pub async fn reject_release(
-        &self,
-        name: &str,
-        message_ids: &[&str],
-        expires_at: i64,
-    ) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let id = Uuid::now_v7();
-            sqlx::query("INSERT INTO rejected_releases (id, name, expires_at) VALUES ($1, $2, $3)")
-                .bind(id)
-                .bind(name)
-                .bind(expires_at)
-                .execute(&mut *tx)
-                .await?;
-            for message_id in message_ids {
-                sqlx::query(
-                    "INSERT INTO rejected_articles (message_id, release_id) VALUES ($1, $2) \
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(*message_id)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
-    }
-
-    /// Whether a release named `name` or carrying any of `message_ids` was rejected and
-    /// has not expired at `now`.
-    pub async fn is_rejected(
-        &self,
-        name: &str,
-        message_ids: &[&str],
-        now: i64,
-    ) -> Result<bool, Error> {
-        let by_name: Option<i32> = on!(self, pool => sqlx::query_scalar(
-            "SELECT 1 FROM rejected_releases WHERE name = $1 AND expires_at > $2 LIMIT 1",
-        )
-        .bind(name)
-        .bind(now)
-        .fetch_optional(pool)
-        .await?);
-        if by_name.is_some() {
-            return Ok(true);
-        }
-        for message_id in message_ids {
-            let hit: Option<i32> = on!(self, pool => sqlx::query_scalar(
-                "SELECT 1 FROM rejected_articles a JOIN rejected_releases r ON r.id = a.release_id \
-                 WHERE a.message_id = $1 AND r.expires_at > $2 LIMIT 1",
-            )
-            .bind(*message_id)
-            .bind(now)
-            .fetch_optional(pool)
-            .await?);
-            if hit.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Rejected releases not expired at `now`, newest first.
-    pub async fn rejected_releases(&self, now: i64) -> Result<Vec<RejectedRelease>, Error> {
-        let rows: Vec<(Uuid, String, i64)> = on!(self, pool => sqlx::query_as(
-            "SELECT id, name, expires_at FROM rejected_releases WHERE expires_at > $1 \
-             ORDER BY id DESC",
-        )
-        .bind(now)
-        .fetch_all(pool)
-        .await?);
-        Ok(rows
-            .into_iter()
-            .map(|(id, name, expires_at)| RejectedRelease {
-                name,
-                // The id is a v7 UUID, stamped when the release was rejected.
-                rejected_at: id.get_timestamp().map_or(0, |t| {
-                    let (secs, nanos) = t.to_unix();
-                    i64::try_from(secs).unwrap_or(i64::MAX).saturating_mul(1000)
-                        + i64::from(nanos / 1_000_000)
-                }),
-                expires_at,
-            })
-            .collect())
-    }
-
-    /// Forgets rejected releases expired at `now`.
-    pub async fn prune_rejected_releases(&self, now: i64) -> Result<(), Error> {
-        on!(self, pool => sqlx::query("DELETE FROM rejected_releases WHERE expires_at <= $1")
-            .bind(now)
-            .execute(pool)
-            .await?
-            .rows_affected());
-        Ok(())
-    }
-
-    pub async fn record_health_check(&self, check: &HealthCheck) -> Result<(), Error> {
-        let sql = "INSERT INTO health_checks (id, created_at, item_id, path, result, repair, message) \
-                   VALUES ($1, $2, $3, $4, $5, $6, $7)";
-        on!(self, pool => sqlx::query(sql)
-            .bind(Uuid::now_v7())
-            .bind(check.created_at)
-            .bind(check.item_id.0)
-            .bind(&check.path)
-            .bind(check.result as i16)
-            .bind(check.repair as i16)
-            .bind(check.message.as_deref())
-            .execute(pool)
-            .await?
-            .rows_affected());
-        self.notify(Change::Health);
-        Ok(())
-    }
-
-    /// The newest `limit` health check results matching `filter`, newest first, each with
-    /// whether its item is still in the library.
-    pub async fn health_checks(
-        &self,
-        filter: HealthFilter<'_>,
-        limit: i64,
-    ) -> Result<Vec<(HealthCheck, bool)>, Error> {
-        type Row = (i64, Uuid, String, i16, i16, Option<String>, bool);
-        let sql = "SELECT c.created_at, c.item_id, c.path, c.result, c.repair, c.message, \
-                   i.id IS NOT NULL FROM health_checks c LEFT JOIN items i ON i.id = c.item_id \
-                   WHERE ($1 IS NULL OR LOWER(c.path) LIKE $1 ESCAPE '\\') \
-                   AND ($2 IS NULL OR c.result = $2) \
-                   ORDER BY c.created_at DESC, c.id DESC LIMIT $3";
-        // ponytail: `LOWER` folds ASCII only on SQLite; release names are ASCII.
-        let search = filter
-            .search
-            .map(|s| format!("%{}%", like_escape(&s.to_lowercase())));
-        let result = filter.result.map(|r| r as i16);
-        let rows: Vec<Row> = on!(self, pool => sqlx::query_as(sql)
-            .bind(search.as_deref())
-            .bind(result)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?);
-        rows.into_iter()
-            .map(
-                |(created_at, item, path, result, repair, message, exists)| {
-                    let check = HealthCheck {
-                        created_at,
-                        item_id: ItemId(item),
-                        path,
-                        result: health_result(result)?,
-                        repair: repair_action(repair)?,
-                        message,
-                    };
-                    Ok((check, exists))
-                },
-            )
-            .collect()
-    }
-
-    /// Forgets health check results older than `before`.
-    pub async fn prune_health_checks(&self, before: i64) -> Result<(), Error> {
-        on!(self, pool => sqlx::query("DELETE FROM health_checks WHERE created_at < $1")
-            .bind(before)
-            .execute(pool)
-            .await?
-            .rows_affected());
-        Ok(())
-    }
-
-    /// The job, as `(id, name)`, that created the download directory at `dir_path`; it
-    /// outlives the job's history row.
-    pub async fn job_at(&self, dir_path: &str) -> Result<Option<(JobId, String)>, Error> {
-        let sql = "SELECT job_id, job_name FROM items \
-                   WHERE path = $1 AND job_id IS NOT NULL AND job_name IS NOT NULL";
-        let row: Option<(Uuid, String)> =
-            on!(self, pool => sqlx::query_as(sql).bind(dir_path).fetch_optional(pool).await?);
-        Ok(row.map(|(id, name)| (JobId(id), name)))
-    }
-
-    /// Lowercased categories with finished jobs their Arrs have not been told about, with
-    /// the generation to pass to [`Self::refreshed`].
-    pub async fn pending_refreshes(&self) -> Result<Vec<(String, i64)>, Error> {
-        let sql = "SELECT category, generation FROM arr_refresh ORDER BY category";
-        Ok(on!(self, pool => sqlx::query_as(sql).fetch_all(pool).await?))
-    }
-
-    /// Marks `category` told, unless a job finished in it since `generation` was read.
-    pub async fn refreshed(&self, category: &str, generation: i64) -> Result<(), Error> {
-        let sql = "DELETE FROM arr_refresh WHERE category = $1 AND generation = $2";
-        on!(self, pool => {
-            sqlx::query(sql).bind(category).bind(generation).execute(pool).await?;
-        });
-        Ok(())
-    }
-
     /// Reserves one search on Arr `instance` for every `kind` media id in `ids` at `now`:
     /// all of them, or none when any already had [`SEARCH_LIMIT`] searches within
     /// [`SEARCH_WINDOW_MS`]. A reservation is never given back.
@@ -2872,554 +1185,14 @@ impl Db {
         now: i64,
     ) -> Result<bool, Error> {
         let ids: std::collections::BTreeSet<i64> = ids.iter().copied().collect();
-        let since = now.saturating_sub(SEARCH_WINDOW_MS);
         let _serial = self.searches.lock().await;
-        on!(self, pool => {
+        let reserved = on!(self, pool => {
             let mut tx = pool.begin().await?;
-            sqlx::query("DELETE FROM search_reservations WHERE at_ms <= $1")
-                .bind(since)
-                .execute(&mut *tx)
-                .await?;
-            for &id in &ids {
-                let used: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM search_reservations \
-                     WHERE instance_id = $1 AND kind = $2 AND media_id = $3",
-                )
-                .bind(instance)
-                .bind(kind)
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-                if used >= SEARCH_LIMIT {
-                    tx.commit().await?;
-                    return Ok(false);
-                }
-            }
-            for &id in &ids {
-                sqlx::query(
-                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms) \
-                     VALUES ($1, $2, $3, $4)",
-                )
-                .bind(instance)
-                .bind(kind)
-                .bind(id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
+            let reserved = reserve_in!(tx, instance, kind, &ids, now, None::<Uuid>);
             tx.commit().await?;
+            reserved
         });
-        Ok(true)
-    }
-
-    /// The path of the download directory job `job` created, while it exists.
-    pub async fn job_dir(&self, job: JobId) -> Result<Option<String>, Error> {
-        let sql = "SELECT path FROM items WHERE job_id = $1";
-        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(job.0).fetch_optional(pool).await?))
-    }
-
-    /// Records that Arr `instance` imported `item` as its library file `file_id` at `path`.
-    pub async fn record_owner(
-        &self,
-        instance: Uuid,
-        item: ItemId,
-        file_id: Option<i64>,
-        path: &str,
-        job: Option<JobId>,
-    ) -> Result<(), Error> {
-        let sql = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id) \
-                   VALUES ($1, $2, $3, $4, $5) ON CONFLICT (instance_id, item_id) DO UPDATE \
-                   SET file_id = excluded.file_id, path = excluded.path, job_id = excluded.job_id";
-        on!(self, pool => {
-            sqlx::query(sql)
-                .bind(instance)
-                .bind(item.0)
-                .bind(file_id)
-                .bind(path)
-                .bind(job.map(|j| j.0))
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// Forgets the files of Arr `instance` matching `which`; returns their items no Arr
-    /// owns anymore.
-    pub async fn forget_owners(
-        &self,
-        instance: Uuid,
-        which: &OwnedFile,
-    ) -> Result<Vec<ItemId>, Error> {
-        let sql = by_file!(
-            which,
-            "DELETE FROM arr_owners WHERE instance_id = $1 AND ",
-            " RETURNING item_id"
-        );
-        let unowned = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let query = sqlx::query_scalar(sql).bind(instance);
-            let items: Vec<Uuid> = match which {
-                OwnedFile::Id(id) => query.bind(*id),
-                OwnedFile::Path(p) => query.bind(p.as_str()),
-                OwnedFile::Under(p) => query.bind(under(p)),
-            }
-            .fetch_all(&mut *tx)
-            .await?;
-            let mut unowned = Vec::new();
-            for item in items {
-                let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_owners WHERE item_id = $1")
-                    .bind(item)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                if left == 0 {
-                    unowned.push(ItemId(item));
-                }
-            }
-            tx.commit().await?;
-            unowned
-        });
-        Ok(unowned)
-    }
-
-    /// Moves the files of Arr `instance` matching `which` to `path`.
-    pub async fn rename_owner(
-        &self,
-        instance: Uuid,
-        which: &OwnedFile,
-        path: &str,
-    ) -> Result<(), Error> {
-        let sql = by_file!(
-            which,
-            "UPDATE arr_owners SET path = $3 WHERE instance_id = $1 AND ",
-            ""
-        );
-        on!(self, pool => {
-            let query = sqlx::query(sql).bind(instance);
-            match which {
-                OwnedFile::Id(id) => query.bind(*id),
-                OwnedFile::Path(p) => query.bind(p.as_str()),
-                OwnedFile::Under(p) => query.bind(under(p)),
-            }
-            .bind(path)
-            .execute(pool)
-            .await?;
-        });
-        Ok(())
-    }
-
-    /// The Arr instances that own `item`.
-    pub async fn owner_instances(&self, item: ItemId) -> Result<Vec<Uuid>, Error> {
-        let sql = "SELECT instance_id FROM arr_owners WHERE item_id = $1";
-        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(item.0).fetch_all(pool).await?))
-    }
-
-    /// The download each Arr instance recorded for `item`, where it sent one.
-    pub async fn owner_jobs(&self, item: ItemId) -> Result<Vec<(Uuid, JobId)>, Error> {
-        let sql = "SELECT instance_id, job_id FROM arr_owners \
-                   WHERE item_id = $1 AND job_id IS NOT NULL";
-        let rows: Vec<(Uuid, Uuid)> =
-            on!(self, pool => sqlx::query_as(sql).bind(item.0).fetch_all(pool).await?);
-        Ok(rows.into_iter().map(|(i, j)| (i, JobId(j))).collect())
-    }
-
-    /// The id of Arr `instance`'s file that is `item`, where it sent one.
-    pub async fn owner_file(&self, instance: Uuid, item: ItemId) -> Result<Option<i64>, Error> {
-        let sql = "SELECT file_id FROM arr_owners WHERE instance_id = $1 AND item_id = $2";
-        let id: Option<Option<i64>> = on!(self, pool => sqlx::query_scalar(sql)
-            .bind(instance)
-            .bind(item.0)
-            .fetch_optional(pool)
-            .await?);
-        Ok(id.flatten())
-    }
-
-    /// Every file Arr `instance` owns.
-    pub async fn owners(&self, instance: Uuid) -> Result<Vec<ArrOwner>, Error> {
-        let sql = "SELECT item_id, file_id, path FROM arr_owners WHERE instance_id = $1";
-        let rows: Vec<(Uuid, Option<i64>, String)> =
-            on!(self, pool => sqlx::query_as(sql).bind(instance).fetch_all(pool).await?);
-        Ok(rows
-            .into_iter()
-            .map(|(item, file_id, path)| ArrOwner {
-                item: ItemId(item),
-                file_id,
-                path,
-            })
-            .collect())
-    }
-
-    /// Forgets exactly `owner` of Arr `instance`, unless it changed since it was read.
-    /// Returns its item when no Arr owns it anymore.
-    pub async fn forget_owner(
-        &self,
-        instance: Uuid,
-        owner: &ArrOwner,
-    ) -> Result<Option<ItemId>, Error> {
-        let sql = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
-                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
-        let unowned = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let gone = sqlx::query(sql)
-                .bind(instance)
-                .bind(owner.item.0)
-                .bind(owner.file_id)
-                .bind(&owner.path)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-            let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_owners WHERE item_id = $1")
-                .bind(owner.item.0)
-                .fetch_one(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            gone > 0 && left == 0
-        });
-        Ok(unowned.then_some(owner.item))
-    }
-
-    /// Gives `owner` of Arr `instance` library file id `file_id`, unless it changed since
-    /// it was read.
-    pub async fn refile_owner(
-        &self,
-        instance: Uuid,
-        owner: &ArrOwner,
-        file_id: i64,
-    ) -> Result<(), Error> {
-        let sql = "UPDATE arr_owners SET file_id = $5 WHERE instance_id = $1 AND item_id = $2 \
-                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
-        on!(self, pool => {
-            sqlx::query(sql)
-                .bind(instance)
-                .bind(owner.item.0)
-                .bind(owner.file_id)
-                .bind(&owner.path)
-                .bind(file_id)
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// Every Arr file that is `item`, with its instance.
-    pub async fn item_owners(&self, item: ItemId) -> Result<Vec<(Uuid, ArrOwner)>, Error> {
-        let sql = "SELECT instance_id, file_id, path FROM arr_owners WHERE item_id = $1";
-        let rows: Vec<(Uuid, Option<i64>, String)> =
-            on!(self, pool => sqlx::query_as(sql).bind(item.0).fetch_all(pool).await?);
-        Ok(rows
-            .into_iter()
-            .map(|(instance, file_id, path)| {
-                (
-                    instance,
-                    ArrOwner {
-                        item,
-                        file_id,
-                        path,
-                    },
-                )
-            })
-            .collect())
-    }
-
-    /// Moves Arr `instance`'s file that is `item` from `from` to `to`, waiting for a new
-    /// file id when `pending`. Does nothing when it is no longer at `from`.
-    pub async fn move_owner(
-        &self,
-        instance: Uuid,
-        item: ItemId,
-        from: &str,
-        to: &str,
-        pending: bool,
-    ) -> Result<(), Error> {
-        let sql = "UPDATE arr_owners SET path = $4, remap_pending = $5 \
-                   WHERE instance_id = $1 AND item_id = $2 AND path = $3";
-        on!(self, pool => {
-            sqlx::query(sql)
-                .bind(instance)
-                .bind(item.0)
-                .bind(from)
-                .bind(to)
-                .bind(pending)
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// Gives Arr `instance`'s file that is `item` the id its rescan gave it.
-    pub async fn settle_owner(
-        &self,
-        instance: Uuid,
-        item: ItemId,
-        file_id: i64,
-    ) -> Result<(), Error> {
-        let sql = "UPDATE arr_owners SET file_id = $3, remap_pending = FALSE \
-                   WHERE instance_id = $1 AND item_id = $2";
-        on!(self, pool => {
-            sqlx::query(sql)
-                .bind(instance)
-                .bind(item.0)
-                .bind(file_id)
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// How many Arr files wait for a new file id, of `instance` or of any.
-    pub async fn remap_pending(&self, instance: Option<Uuid>) -> Result<u64, Error> {
-        let sql = "SELECT COUNT(*) FROM arr_owners WHERE remap_pending \
-                   AND ($1 IS NULL OR instance_id = $1)";
-        let n: i64 =
-            on!(self, pool => sqlx::query_scalar(sql).bind(instance).fetch_one(pool).await?);
-        Ok(n.cast_unsigned())
-    }
-
-    /// Whether an Arr file that is `item` waits for a new file id.
-    pub async fn item_remap_pending(&self, item: ItemId) -> Result<bool, Error> {
-        let sql = "SELECT 1 FROM arr_owners WHERE item_id = $1 AND remap_pending LIMIT 1";
-        let found: Option<i32> =
-            on!(self, pool => sqlx::query_scalar(sql).bind(item.0).fetch_optional(pool).await?);
-        Ok(found.is_some())
-    }
-
-    /// Records or updates a library conversion journal row.
-    pub async fn put_conversion(&self, c: &Conversion) -> Result<(), Error> {
-        let sql = "INSERT INTO library_files (source, target, item_id, state, from_link, \
-                   to_link, original, written, owners, reason, updated_at) \
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-                   ON CONFLICT (source) DO UPDATE SET target = excluded.target, \
-                   item_id = excluded.item_id, state = excluded.state, \
-                   from_link = excluded.from_link, to_link = excluded.to_link, \
-                   original = excluded.original, written = excluded.written, \
-                   owners = excluded.owners, reason = excluded.reason, \
-                   updated_at = excluded.updated_at";
-        on!(self, pool => {
-            sqlx::query(sql)
-                .bind(&c.source)
-                .bind(&c.target)
-                .bind(c.item.0)
-                .bind(c.state)
-                .bind(c.from_link)
-                .bind(c.to_link)
-                .bind(&c.original)
-                .bind(&c.written)
-                .bind(&c.owners)
-                .bind(&c.reason)
-                .bind(now_ms())
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// Every library conversion journal row, oldest change first.
-    pub async fn conversions(&self) -> Result<Vec<Conversion>, Error> {
-        let sql = "SELECT source, target, item_id, state, from_link, to_link, original, \
-                   written, owners, reason FROM library_files ORDER BY updated_at, source";
-        let rows: Vec<ConversionRow> =
-            on!(self, pool => sqlx::query_as(sql).fetch_all(pool).await?);
-        Ok(rows.into_iter().map(Conversion::from).collect())
-    }
-
-    pub async fn forget_conversion(&self, source: &str) -> Result<(), Error> {
-        on!(self, pool => {
-            sqlx::query("DELETE FROM library_files WHERE source = $1")
-                .bind(source)
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// Forgets the journal rows in `state`.
-    pub async fn forget_conversions(&self, state: i16) -> Result<(), Error> {
-        on!(self, pool => {
-            sqlx::query("DELETE FROM library_files WHERE state = $1")
-                .bind(state)
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// Stores a webhook delivery from Arr `instance` until it is applied.
-    pub async fn push_arr_event(&self, instance: Uuid, body: &[u8]) -> Result<(), Error> {
-        let sql = "INSERT INTO arr_events (id, instance_id, body) VALUES ($1, $2, $3)";
-        on!(self, pool => {
-            sqlx::query(sql)
-                .bind(Uuid::now_v7())
-                .bind(instance)
-                .bind(body)
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// The oldest stored delivery as `(id, instance, body)`.
-    pub async fn next_arr_event(&self) -> Result<Option<(Uuid, Uuid, Vec<u8>)>, Error> {
-        let sql = "SELECT id, instance_id, body FROM arr_events ORDER BY id LIMIT 1";
-        Ok(on!(self, pool => sqlx::query_as(sql).fetch_optional(pool).await?))
-    }
-
-    pub async fn drop_arr_event(&self, id: Uuid) -> Result<(), Error> {
-        on!(self, pool => {
-            sqlx::query("DELETE FROM arr_events WHERE id = $1")
-                .bind(id)
-                .execute(pool)
-                .await?;
-        });
-        Ok(())
-    }
-
-    /// One page of items under `/content` matching `q`, directories first, and how many
-    /// match in total.
-    pub async fn files(&self, q: &FileQuery<'_>) -> Result<(Vec<FileRow>, u64), Error> {
-        // The page is chosen first, so only its rows look up their latest check.
-        macro_rules! sql {
-            ($order:literal) => {
-                concat!(
-                    "SELECT i.*, h.created_at AS h_created_at, h.result AS h_result, \
-                     h.repair AS h_repair, h.message AS h_message FROM (\
-                     SELECT i.id, i.parent_id, i.name, i.path, i.kind, i.size, i.meta_blob, \
-                     i.nzb_blob, i.created_at, i.release_date, i.health_state, i.encrypted, \
-                     i.last_health_check, i.next_health_check ",
-                    file_filter!(),
-                    " ORDER BY CASE WHEN i.kind = 1 THEN 0 ELSE 1 END, ",
-                    $order,
-                    " LIMIT $14 OFFSET $15) i LEFT JOIN health_checks h ON h.id = ",
-                    latest_check!("i.id"),
-                    " ORDER BY CASE WHEN i.kind = 1 THEN 0 ELSE 1 END, ",
-                    $order
-                )
-            };
-        }
-        let sql = match (q.sort, q.descending) {
-            (FileSort::Name, false) => sql!("LOWER(i.name), i.id"),
-            (FileSort::Name, true) => sql!("LOWER(i.name) DESC, i.id DESC"),
-            (FileSort::Size, false) => sql!("COALESCE(i.size, 0), i.id"),
-            (FileSort::Size, true) => sql!("COALESCE(i.size, 0) DESC, i.id DESC"),
-            (FileSort::Added, false) => sql!("i.created_at, i.id"),
-            (FileSort::Added, true) => sql!("i.created_at DESC, i.id DESC"),
-        };
-        let search = q
-            .search
-            .map(|s| format!("%{}%", like_escape(&s.to_lowercase())));
-        let category = q.category.map(|c| format!("/content/{}/%", like_escape(c)));
-        let count_sql = concat!("SELECT COUNT(*) ", file_filter!());
-        let (rows, total): (Vec<FileRowRaw>, i64) = on!(self, pool => {
-            let rows = bind_file_filter!(sqlx::query_as(sql), q, search, category)
-                .bind(q.limit)
-                .bind(q.offset)
-                .fetch_all(pool)
-                .await?;
-            let total = bind_file_filter!(sqlx::query_scalar(count_sql), q, search, category)
-                .fetch_one(pool)
-                .await?;
-            (rows, total)
-        });
-        let rows = rows
-            .into_iter()
-            .map(FileRow::try_from)
-            .collect::<Result<_, _>>()?;
-        Ok((rows, total.cast_unsigned()))
-    }
-
-    /// The newest `limit` health checks of `item`, newest first.
-    pub async fn item_checks(&self, item: ItemId, limit: i64) -> Result<Vec<HealthCheck>, Error> {
-        type Row = (i64, String, i16, i16, Option<String>);
-        let sql = "SELECT created_at, path, result, repair, message FROM health_checks \
-                   WHERE item_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2";
-        let rows: Vec<Row> =
-            on!(self, pool => sqlx::query_as(sql).bind(item.0).bind(limit).fetch_all(pool).await?);
-        rows.into_iter()
-            .map(|(created_at, path, result, repair, message)| {
-                Ok(HealthCheck {
-                    created_at,
-                    item_id: item,
-                    path,
-                    result: health_result(result)?,
-                    repair: repair_action(repair)?,
-                    message,
-                })
-            })
-            .collect()
-    }
-
-    /// Latest retained health check per item, including items removed after recovery.
-    pub async fn latest_item_checks(&self, ids: &[Uuid]) -> Result<Vec<HealthCheck>, Error> {
-        type Row = (Uuid, i64, String, i16, i16, Option<String>);
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = &ids[..ids.len().min(2000)];
-        let placeholders = (1..=ids.len())
-            .map(|i| format!("${i}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT h.item_id,h.created_at,h.path,h.result,h.repair,h.message FROM health_checks h \
-             WHERE h.item_id IN ({placeholders}) AND h.id=(SELECT c.id FROM health_checks c \
-             WHERE c.item_id=h.item_id ORDER BY c.created_at DESC,c.id DESC LIMIT 1)"
-        );
-        let rows: Vec<Row> = on!(self, pool => {
-            let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()));
-            for id in ids { query = query.bind(*id); }
-            query.fetch_all(pool).await?
-        });
-        rows.into_iter()
-            .map(|(item_id, created_at, path, result, repair, message)| {
-                Ok(HealthCheck {
-                    item_id: ItemId(item_id),
-                    created_at,
-                    path,
-                    result: health_result(result)?,
-                    repair: repair_action(repair)?,
-                    message,
-                })
-            })
-            .collect()
-    }
-
-    /// What deleting `id` removes: its subtree's files, directories and file bytes.
-    pub async fn subtree_stats(&self, id: ItemId) -> Result<SubtreeStats, Error> {
-        let sql = "WITH RECURSIVE sub (id) AS ( \
-                SELECT id FROM items WHERE id = $1 \
-                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-            SELECT CAST(COALESCE(SUM(CASE WHEN kind = $2 THEN 0 ELSE 1 END), 0) AS BIGINT), \
-                CAST(COALESCE(SUM(CASE WHEN kind = $2 THEN 1 ELSE 0 END), 0) AS BIGINT), \
-                CAST(COALESCE(SUM(size), 0) AS BIGINT) \
-            FROM items WHERE id IN (SELECT id FROM sub)";
-        let (files, directories, bytes): (i64, i64, i64) = on!(self, pool => sqlx::query_as(sql)
-            .bind(id.0)
-            .bind(ItemKind::Directory as i16)
-            .fetch_one(pool)
-            .await?);
-        Ok(SubtreeStats {
-            files: files.cast_unsigned(),
-            directories: directories.cast_unsigned(),
-            bytes: bytes.cast_unsigned(),
-        })
-    }
-
-    /// Files in the library: count, total and largest size, and how many were added since
-    /// `added_since` (Unix milliseconds).
-    pub async fn catalogue(&self, added_since: i64) -> Result<Catalogue, Error> {
-        let sql = "SELECT CAST(COUNT(*) AS BIGINT), CAST(COALESCE(SUM(size), 0) AS BIGINT), \
-                CAST(COALESCE(MAX(size), 0) AS BIGINT), \
-                CAST(COALESCE(SUM(CASE WHEN created_at >= $2 THEN 1 ELSE 0 END), 0) AS BIGINT) \
-            FROM items WHERE kind <> $1";
-        let (files, bytes, largest, added): (i64, i64, i64, i64) = on!(self, pool => sqlx::query_as(sql)
-            .bind(ItemKind::Directory as i16)
-            .bind(added_since)
-            .fetch_one(pool)
-            .await?);
-        Ok(Catalogue {
-            files: files.cast_unsigned(),
-            bytes: bytes.cast_unsigned(),
-            largest: largest.cast_unsigned(),
-            added: added.cast_unsigned(),
-        })
+        Ok(reserved)
     }
 }
 
@@ -3433,103 +1206,6 @@ fn like_escape(s: &str) -> String {
         out.push(c);
     }
     out
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FileSort {
-    #[default]
-    Name,
-    Size,
-    Added,
-}
-
-/// Filters, order and page for [`Db::files`]; `None` matches anything.
-#[derive(Clone, Debug, Default)]
-pub struct FileQuery<'a> {
-    pub parent: Option<ItemId>,
-    pub files_only: bool,
-    pub kind: Option<ItemKind>,
-    /// Case-insensitive substring of the path.
-    pub search: Option<&'a str>,
-    pub category: Option<&'a str>,
-    pub min_size: Option<u64>,
-    pub max_size: Option<u64>,
-    /// Unix milliseconds, inclusive.
-    pub added_after: Option<i64>,
-    /// Unix milliseconds, exclusive.
-    pub added_before: Option<i64>,
-    /// Hidden items only match when asked for by state.
-    pub state: Option<HealthState>,
-    /// Matches the latest check.
-    pub result: Option<HealthResult>,
-    /// Matches the latest check.
-    pub repair: Option<Repair>,
-    pub encrypted: Option<bool>,
-    pub sort: FileSort,
-    pub descending: bool,
-    pub limit: i64,
-    pub offset: i64,
-}
-
-/// An item with its health schedule and latest check.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileRow {
-    pub item: Item,
-    pub last_health_check: Option<i64>,
-    pub next_health_check: Option<i64>,
-    pub health: Option<HealthCheck>,
-}
-
-#[derive(sqlx::FromRow)]
-struct FileRowRaw {
-    #[sqlx(flatten)]
-    item: ItemRow,
-    last_health_check: Option<i64>,
-    next_health_check: Option<i64>,
-    h_created_at: Option<i64>,
-    h_result: Option<i16>,
-    h_repair: Option<i16>,
-    h_message: Option<String>,
-}
-
-impl TryFrom<FileRowRaw> for FileRow {
-    type Error = Error;
-
-    fn try_from(r: FileRowRaw) -> Result<Self, Error> {
-        let item = Item::try_from(r.item)?;
-        let health = match (r.h_created_at, r.h_result, r.h_repair) {
-            (Some(created_at), Some(result), Some(repair)) => Some(HealthCheck {
-                created_at,
-                item_id: item.id,
-                path: item.path.clone(),
-                result: health_result(result)?,
-                repair: repair_action(repair)?,
-                message: r.h_message,
-            }),
-            _ => None,
-        };
-        Ok(Self {
-            item,
-            last_health_check: r.last_health_check,
-            next_health_check: r.next_health_check,
-            health,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SubtreeStats {
-    pub files: u64,
-    pub directories: u64,
-    pub bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Catalogue {
-    pub files: u64,
-    pub bytes: u64,
-    pub largest: u64,
-    pub added: u64,
 }
 
 fn health_result(v: i16) -> Result<HealthResult, Error> {
@@ -3554,306 +1230,8 @@ fn repair_action(v: i16) -> Result<Repair, Error> {
     }
 }
 
-/// A check's outcome. Stored as `SMALLINT`; values must never change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(i16)]
-pub enum HealthResult {
-    Healthy = 0,
-    /// Confirmed missing or corrupt beyond what playback tolerates.
-    Missing = 1,
-    Degraded = 2,
-    /// A provider failed, so the check proved nothing.
-    Inconclusive = 3,
-    /// The articles are there but the container structure is broken.
-    Damaged = 4,
-}
-
-/// What repair did. Stored as `SMALLINT`; values must never change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(i16)]
-pub enum Repair {
-    None = 0,
-    /// An Arr accepted a replacement request; the item is hidden meanwhile.
-    ReplacementRequested = 1,
-    /// The replacement arrived and the item was deleted.
-    Replaced = 2,
-    /// Nothing could repair it automatically.
-    ActionNeeded = 3,
-    /// Deleted without a replacement (no owner).
-    Deleted = 4,
-}
-
-/// One health check outcome. Outlives the item it describes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HealthCheck {
-    pub created_at: i64,
-    pub item_id: ItemId,
-    pub path: String,
-    pub result: HealthResult,
-    pub repair: Repair,
-    pub message: Option<String>,
-}
-
-/// A file's first health check, done by its import and stored with its output.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FirstCheck {
-    /// Its state, `last_check` (when the check ran) and `next_check`.
-    pub status: HealthStatus,
-    pub result: HealthResult,
-    pub message: Option<String>,
-    /// Container evidence that alone makes the file `suspect`.
-    pub defect: Option<Defect>,
-    /// Asks for a media analysis.
-    pub analyze: bool,
-}
-
-/// A release we asked an Arr to replace; matching NZBs fail until `expires_at`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RejectedRelease {
-    pub name: String,
-    /// Unix milliseconds.
-    pub rejected_at: i64,
-    /// Unix milliseconds.
-    pub expires_at: i64,
-}
-
 /// `accounts.kind` of the single admin login.
 const ADMIN: i16 = 0;
-
-/// What the latest media analysis of a file found. Stored as `SMALLINT`; values must
-/// never change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(i16)]
-pub enum ProbeOutcome {
-    /// Metadata was read.
-    Discovered = 0,
-    /// The container holds no audio or video stream.
-    NoStreams = 1,
-    /// The analyzer does not read this container.
-    Unsupported = 2,
-    /// The attempt proved nothing (provider failure, limit, timeout, unreadable output).
-    Inconclusive = 3,
-}
-
-impl TryFrom<i16> for ProbeOutcome {
-    type Error = Error;
-
-    fn try_from(v: i16) -> Result<Self, Error> {
-        [
-            Self::Discovered,
-            Self::NoStreams,
-            Self::Unsupported,
-            Self::Inconclusive,
-        ]
-        .into_iter()
-        .find(|o| *o as i16 == v)
-        .ok_or(Error::Corrupt("unknown probe outcome"))
-    }
-}
-
-/// A container defect seen on verified bytes, awaiting or past its confirmation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Defect {
-    /// Where the broken box header starts.
-    pub offset: u64,
-    /// The size the header claims.
-    pub size: u64,
-    /// Unix milliseconds of the first sighting.
-    pub seen_at: i64,
-    /// Identity of the article layout and classifier that saw it.
-    pub source: i64,
-}
-
-/// A file's media analysis state.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MediaProbe {
-    /// Unix milliseconds of the pending request.
-    pub requested_at: Option<i64>,
-    pub attempted_at: Option<i64>,
-    pub outcome: Option<ProbeOutcome>,
-    pub reason: Option<String>,
-    /// Metadata JSON of the last successful attempt; carries its own schema version.
-    pub info: Option<String>,
-    pub info_at: Option<i64>,
-    pub defect: Option<Defect>,
-    /// The file is `suspect` only because of `defect`.
-    pub structural_hold: bool,
-}
-
-/// One finished analysis attempt.
-#[derive(Clone, Copy, Debug)]
-pub struct ProbeAttempt<'a> {
-    pub at: i64,
-    pub outcome: ProbeOutcome,
-    pub reason: Option<&'a str>,
-    /// Replaces the stored metadata when set.
-    pub info: Option<&'a str>,
-}
-
-#[derive(sqlx::FromRow)]
-struct MediaProbeRow {
-    requested_at: Option<i64>,
-    attempted_at: Option<i64>,
-    outcome: Option<i16>,
-    reason: Option<String>,
-    info: Option<String>,
-    info_at: Option<i64>,
-    defect_offset: Option<i64>,
-    defect_size: Option<i64>,
-    defect_seen_at: Option<i64>,
-    defect_source: Option<i64>,
-    structural_hold: i16,
-}
-
-impl TryFrom<MediaProbeRow> for MediaProbe {
-    type Error = Error;
-
-    fn try_from(r: MediaProbeRow) -> Result<Self, Error> {
-        let defect = match (
-            r.defect_offset,
-            r.defect_size,
-            r.defect_seen_at,
-            r.defect_source,
-        ) {
-            (Some(offset), Some(size), Some(seen_at), Some(source)) => Some(Defect {
-                offset: offset.cast_unsigned(),
-                size: size.cast_unsigned(),
-                seen_at,
-                source,
-            }),
-            _ => None,
-        };
-        Ok(Self {
-            requested_at: r.requested_at,
-            attempted_at: r.attempted_at,
-            outcome: r.outcome.map(ProbeOutcome::try_from).transpose()?,
-            reason: r.reason,
-            info: r.info,
-            info_at: r.info_at,
-            defect,
-            structural_hold: r.structural_hold != 0,
-        })
-    }
-}
-
-impl Db {
-    /// `id`'s media analysis state; default when never analyzed.
-    pub async fn media_probe(&self, id: ItemId) -> Result<MediaProbe, Error> {
-        let sql = "SELECT requested_at, attempted_at, outcome, reason, info, info_at, \
-                   defect_offset, defect_size, defect_seen_at, defect_source, structural_hold \
-                   FROM media_probes WHERE item_id = $1";
-        let row: Option<MediaProbeRow> =
-            on!(self, pool => sqlx::query_as(sql).bind(id.0).fetch_optional(pool).await?);
-        Ok(row
-            .map(MediaProbe::try_from)
-            .transpose()?
-            .unwrap_or_default())
-    }
-
-    /// Asks for an analysis of `id`; a pending request keeps its place. `false` if the
-    /// item is gone.
-    pub async fn request_media_probe(&self, id: ItemId, now: i64) -> Result<bool, Error> {
-        let sql = "INSERT INTO media_probes (item_id, requested_at) \
-                   SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
-                   ON CONFLICT (item_id) DO UPDATE \
-                   SET requested_at = COALESCE(media_probes.requested_at, excluded.requested_at)";
-        let result = on!(self, pool => sqlx::query(sql)
-            .bind(id.0)
-            .bind(now)
-            .execute(pool)
-            .await
-            .map(|r| r.rows_affected()));
-        let accepted = match result {
-            Ok(rows) => rows > 0,
-            Err(e) if probe_item_gone(&e) => false,
-            Err(e) => return Err(e.into()),
-        };
-        if accepted {
-            self.notify(Change::Health);
-        }
-        Ok(accepted)
-    }
-
-    /// The oldest pending analysis of a file that is not being repaired or replaced, with
-    /// its request time.
-    pub async fn next_media_probe(&self) -> Result<Option<(Item, i64)>, Error> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            #[sqlx(flatten)]
-            item: ItemRow,
-            requested_at: i64,
-        }
-        // 4 = repairing, 5 = hidden.
-        let sql = concat!(
-            "SELECT ",
-            item_columns!(),
-            ", requested_at FROM items JOIN media_probes ON item_id = id \
-             WHERE requested_at IS NOT NULL AND health_state NOT IN (4, 5) \
-             ORDER BY requested_at LIMIT 1"
-        );
-        let row: Option<Row> = on!(self, pool => sqlx::query_as(sql).fetch_optional(pool).await?);
-        row.map(|r| Ok((Item::try_from(r.item)?, r.requested_at)))
-            .transpose()
-    }
-
-    /// Stores an attempt on `id`. The pending request is cleared only while it is still
-    /// the `consumed` one, so a newer request survives.
-    pub async fn finish_media_probe(
-        &self,
-        id: ItemId,
-        consumed: i64,
-        attempt: &ProbeAttempt<'_>,
-    ) -> Result<(), Error> {
-        let sql = "UPDATE media_probes SET attempted_at = $2, outcome = $3, reason = $4, \
-                   info = COALESCE($5, info), \
-                   info_at = CASE WHEN $5 IS NULL THEN info_at ELSE $2 END, \
-                   requested_at = CASE WHEN requested_at = $6 THEN NULL ELSE requested_at END \
-                   WHERE item_id = $1";
-        on!(self, pool => sqlx::query(sql)
-            .bind(id.0)
-            .bind(attempt.at)
-            .bind(attempt.outcome as i16)
-            .bind(attempt.reason)
-            .bind(attempt.info)
-            .bind(consumed)
-            .execute(pool)
-            .await?
-            .rows_affected());
-        self.notify(Change::Health);
-        Ok(())
-    }
-
-    /// Stores `id`'s container evidence and whether it alone makes the file `suspect`.
-    pub async fn set_structural(
-        &self,
-        id: ItemId,
-        defect: Option<&Defect>,
-        hold: bool,
-    ) -> Result<(), Error> {
-        // Skipped once the item is gone.
-        let sql = "INSERT INTO media_probes (item_id, defect_offset, defect_size, defect_seen_at, \
-                   defect_source, structural_hold) \
-                   SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
-                   ON CONFLICT (item_id) DO UPDATE SET defect_offset = excluded.defect_offset, \
-                   defect_size = excluded.defect_size, defect_seen_at = excluded.defect_seen_at, \
-                   defect_source = excluded.defect_source, \
-                   structural_hold = excluded.structural_hold";
-        let result = on!(self, pool => sqlx::query(sql)
-            .bind(id.0)
-            .bind(defect.map(|d| d.offset.cast_signed()))
-            .bind(defect.map(|d| d.size.cast_signed()))
-            .bind(defect.map(|d| d.seen_at))
-            .bind(defect.map(|d| d.source))
-            .bind(i16::from(hold))
-            .execute(pool)
-            .await
-            .map(|r| r.rows_affected()));
-        match result {
-            Err(e) if !probe_item_gone(&e) => Err(e.into()),
-            _ => Ok(()),
-        }
-    }
-}
 
 /// PostgreSQL READ COMMITTED can pass the `EXISTS` guard while a concurrent delete of the
 /// item commits; the FK check then fails, which means the item is gone.
@@ -3875,12 +1253,17 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-impl Db {
-    /// One bounded recursive statement proves membership in a recorded import,
-    /// independently of names, sizes and current filesystem paths.
-    pub async fn item_descends_from(&self, item: ItemId, root: ItemId) -> Result<bool, Error> {
-        let sql = "WITH RECURSIVE chain(id,parent_id,depth) AS (SELECT id,parent_id,0 FROM items WHERE id=$1 UNION ALL SELECT i.id,i.parent_id,c.depth+1 FROM items i JOIN chain c ON i.id=c.parent_id WHERE c.depth<64) SELECT EXISTS(SELECT 1 FROM chain WHERE id=$2)";
-        Ok(on!(self,pool=>sqlx::query_scalar(sql).bind(item.0).bind(root.0).fetch_one(pool).await?))
+#[cfg(test)]
+tokio::task_local! {
+    static AFTER_SUBTREE_READ: Arc<tokio::sync::Barrier>;
+}
+
+#[cfg(test)]
+async fn pause_after_subtree_read() {
+    if let Ok(barrier) = AFTER_SUBTREE_READ.try_with(Arc::clone) {
+        // Let the other writer start, then wait for its write to finish.
+        barrier.wait().await;
+        barrier.wait().await;
     }
 }
 
@@ -3889,6 +1272,27 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn postgres_urls_with_unknown_parameters_are_refused_without_their_values() {
+        for url in [
+            "postgres://u:p@h/x",
+            "postgresql://u@h/x?sslmode=require&password=p&options[search_path]=a",
+            "postgres://u@h/x?&application_name=a+b#pasword=fragment",
+            "postgres://u@h/x?pass%77ord=p",
+            "sqlite:/config/x.sqlite?pasword=ignored",
+        ] {
+            assert!(check_postgres_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "postgres://u@h/x?pasword=hunter2",
+            "postgres://u@h/x?sslmode=require&pass+word=hunter2",
+            "postgresql://u@h/x?options[oops=hunter2",
+        ] {
+            let error = check_postgres_url(url).expect_err(url);
+            assert!(!error.to_string().contains("hunter2"), "{error}");
+        }
+    }
 
     /// Reads in a transaction while another connection writes, then writes.
     async fn read_then_write(
@@ -3928,31 +1332,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_health_summary_reads_its_index() {
-        let path = std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()));
-        let db = Db::connect(&format!("sqlite:{}", path.display()))
-            .await
-            .expect("connect");
-        let Pool::Sqlite(pool) = &db.pool else {
-            unreachable!("the test opens SQLite")
-        };
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {HEALTH_SUMMARY}"
-        )))
-        .bind(ItemKind::Directory as i16)
-        .fetch_all(pool)
-        .await
-        .expect("plan");
-        let plan: Vec<_> = plan.into_iter().map(|row| row.3).collect();
-        assert_eq!(plan, ["SCAN items USING INDEX items_health_summary"]);
-
-        db.close().await;
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
-    }
-
-    #[tokio::test]
     async fn a_read_then_write_survives_a_concurrent_sqlite_writer() {
         let path = std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()));
         let db = Db::connect(&format!("sqlite:{}", path.display()))
@@ -3981,5 +1360,47 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[tokio::test]
+    async fn update_config_entry_releases_write_lock_before_returning_false() {
+        let db = Db::connect("sqlite::memory:").await.expect("connect");
+        db.write_config(&[("present", "1")], &[])
+            .await
+            .expect("seed");
+        // Hold a second connection with `busy_timeout = 0` so an un-awaited rollback on the
+        // first connection immediately surfaces as a lock error instead of waiting or reusing
+        // the same connection.
+        let Pool::Sqlite(pool) = &db.pool else {
+            unreachable!("the test opens SQLite");
+        };
+        let mut other = pool.acquire().await.expect("second connection");
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut *other)
+            .await
+            .expect("disable busy timeout");
+
+        for _ in 0..200 {
+            assert!(
+                !db.update_config_entry("missing", |_| Some("v".into()))
+                    .await
+                    .expect("missing entry")
+            );
+            sqlx::query("BEGIN IMMEDIATE; ROLLBACK;")
+                .execute(&mut *other)
+                .await
+                .expect("write after missing entry");
+            assert!(
+                !db.update_config_entry("present", |_| None)
+                    .await
+                    .expect("declined update")
+            );
+            sqlx::query("BEGIN IMMEDIATE; ROLLBACK;")
+                .execute(&mut *other)
+                .await
+                .expect("write after declined update");
+        }
+        drop(other);
+        db.close().await;
     }
 }

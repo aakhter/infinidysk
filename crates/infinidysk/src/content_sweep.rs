@@ -12,7 +12,7 @@ pub struct Request {
     #[serde(flatten)]
     pub control: Control,
 }
-#[utoipa::path(get,operation_id="content_sweep",path="/api/v1/health/content-sweep",responses((status=200,body=View)))]
+#[utoipa::path(get,operation_id="content_sweep", tag = "health", summary = "Read content sweep progress",path="/api/v1/health/content-sweep",responses((status=200,body=View)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Result<Json<View>, Fail> {
     Ok(Json(
         admin
@@ -22,7 +22,7 @@ pub async fn status(State(admin): State<Arc<Admin>>) -> Result<Json<View>, Fail>
             .map_err(|e| Fail::Bad(e.to_string()))?,
     ))
 }
-#[utoipa::path(post,operation_id="content_sweep_control",path="/api/v1/health/content-sweep",request_body=Request,responses((status=200,body=View)))]
+#[utoipa::path(post,operation_id="content_sweep_control", tag = "health", summary = "Start, pause, or resume a content sweep",path="/api/v1/health/content-sweep",request_body=Request,responses((status=200,body=View)))]
 pub async fn control(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<Request>,

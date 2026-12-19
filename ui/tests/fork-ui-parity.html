@@ -358,16 +358,25 @@
       });
       const respond = (data) => Response.json(data);
       if (path === "/api/v1/settings") {
-        if (method === "PUT") {
-          window.__mock.settings = data;
-          return respond({ settings: data, locked: [], restart_required: [] });
-        }
         const fresh = structuredClone(window.__mock.settings);
+        const revision = window.__mock.external ? "external" : "initial";
         if (window.__mock.external) {
           fresh.providers = [{ name: "External fixture provider" }];
           fresh.prefetch.connections_per_job = 3;
         }
-        return respond({ settings: fresh, locked: [], restart_required: [] });
+        if (method === "PATCH") {
+          if (data.revision !== revision) {
+            return Response.json({ error: "Settings changed" }, { status: 409 });
+          }
+          window.__mock.settings = { ...fresh, ...data.changes };
+          window.__mock.external = false;
+          return respond({ settings: window.__mock.settings, revision: "initial", locked: [] });
+        }
+        if (method === "PUT") {
+          window.__mock.settings = data;
+          return respond({ settings: data, revision, locked: [], restart_required: [] });
+        }
+        return respond({ settings: fresh, revision, locked: [], restart_required: [] });
       }
       if (path === "/api/v1/plex/servers/fixture-server/libraries")
         return respond([{ id: "7", title: "Fixture Movies", kind: "movie" }]);
@@ -701,6 +710,11 @@
         );
       }
       if (/\/api\/v1\/files\/[^/]+\/reads$/.test(path)) return respond([]);
+      if (/\/api\/v1\/files\/[^/]+\/pin$/.test(path)) {
+        return respond({ item_id: path.split("/").at(-2), path: "/content/fixture/source.mkv",
+          state: "unpinned", segments_ready: 0, segments_total: 0, sources: [] });
+      }
+      if (/\/api\/v1\/files\/[^/]+\/par2$/.test(path)) return respond({ enabled: false, jobs: [] });
       if (/\/api\/v1\/files\/[^/]+\/removal$/.test(path)) return respond({});
       if (path.startsWith("/api/v1/files/")) {
         if (window.__mock.fileDetailsError) return Response.json({ error: "File no longer exists" }, { status: 404 });

@@ -10,7 +10,7 @@ use infinidysk_core::{Par2Proof, Segment, Segments};
 use infinidysk_nntp::{Body, BodyExpectation, Client, Lane, Workload};
 use infinidysk_par2::{
     File,
-    repair::{MetadataReader, RecoverySet},
+    fork_repair::{MetadataReader, RecoverySet},
 };
 use md5::{Digest as _, Md5};
 use std::{
@@ -249,6 +249,7 @@ fn proof(set: &RecoverySet, file: &File) -> Result<Par2Proof, Error> {
         file_md5: file.hash,
         md5_16k: file.hash_16k,
         file_id: file.id,
+        set_id: Some(set.id()),
         slice_size: u32::try_from(set.slice_size()).map_err(|_| Error::Budget)?,
         slice_md5: file.slices.iter().map(|s| s.md5).collect(),
         slice_crc32: file.slices.iter().map(|s| s.crc32).collect(),
@@ -673,7 +674,7 @@ impl RecoveryDiscovery {
             let reader = probe.reader.take().ok_or(Error::Binding)?;
             let set = match reader.finish(|| stop.is_cancelled()) {
                 Ok(set) => Some(set),
-                Err(infinidysk_par2::repair::Error::Invalid(_)) => None,
+                Err(infinidysk_par2::fork_repair::Error::Invalid(_)) => None,
                 Err(error) => return Err(Error::from(error)),
             };
             if let Some(set) = set

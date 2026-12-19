@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import { FileLink } from "../file-link";
 import { useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
@@ -281,9 +282,7 @@ export function PrefetchActivity() {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          Warm files before playback and see what is already cached.
-        </p>
+        <p className="text-sm text-muted-foreground">{i18n.t("prefetch_activity.warm_files_before_playback_and_see_what")}{" "}</p>
         <div className="flex gap-2">
           <Button
             variant="outline"
@@ -294,9 +293,7 @@ export function PrefetchActivity() {
               if (coverageFilter || !history) coverage.refresh();
             }}
           >
-            <RefreshCw />
-            Refresh
-          </Button>
+            <RefreshCw />{i18n.t("prefetch_activity.refresh")}{" "}</Button>
           <Button
             variant="outline"
             size="sm"
@@ -312,16 +309,10 @@ export function PrefetchActivity() {
       {pause.error && <Failure error={pause.error} />}{" "}
       {control.error && <Failure error={control.error} />}
       {!data.state_available && (
-        <p role="alert" className="text-sm text-warning-text">
-          Queue storage is unavailable. New work is held until it can be saved
-          safely.
-        </p>
+        <p role="alert" className="text-sm text-warning-text">{i18n.t("prefetch_activity.queue_storage_is_unavailable_new_work_is")}{" "}</p>
       )}
       {data.wire_blocked && (
-        <p role="status" className="text-sm text-warning-text">
-          Provider allowance reached or unavailable. New provider reads are
-          held.
-        </p>
+        <p role="status" className="text-sm text-warning-text">{i18n.t("prefetch_activity.provider_allowance_reached_or_unavailable_new_provider")}{" "}</p>
       )}
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {metric(
@@ -342,7 +333,7 @@ export function PrefetchActivity() {
           "Within retained warming and gap-fill attempts",
         )}
         <div className="rounded-lg border bg-card p-4">
-          <p className="text-xs text-muted-foreground">Daily fill budget</p>
+          <p className="text-xs text-muted-foreground">{i18n.t("prefetch_activity.daily_fill_budget")}</p>
           <p className="mt-2 text-xl font-medium tabular-nums">
             {bytes(data.charged_fill_bytes)}{" "}
             <span className="text-sm text-muted-foreground">
@@ -355,17 +346,15 @@ export function PrefetchActivity() {
                 (data.charged_fill_bytes / Math.max(1, cfg.daily_fill_bytes)) *
                 100
               }
-              label="Daily fill budget"
+              label={i18n.t("prefetch_activity.daily_fill_budget")}
             />
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Resets at midnight UTC
-          </p>
+          <p className="mt-1 text-xs text-muted-foreground">{i18n.t("prefetch_activity.resets_at_midnight_utc")}{" "}</p>
         </div>
       </div>
       <div
         role="tablist"
-        aria-label="Warming records"
+        aria-label={i18n.t("prefetch_activity.warming_records")}
         className="flex gap-1 border-b pb-2"
       >
         <Button
@@ -383,8 +372,7 @@ export function PrefetchActivity() {
               viewer: "",
             })
           }
-        >
-          Activity · {active.length}
+        >{i18n.t("prefetch_activity.activity")}{" "}{active.length}
         </Button>
         <Button
           role="tab"
@@ -400,8 +388,7 @@ export function PrefetchActivity() {
               viewer: "",
             })
           }
-        >
-          Warming history · {allHistory.length + gapHistory.length}
+        >{i18n.t("prefetch_activity.warming_history")}{" "}{allHistory.length + gapHistory.length}
         </Button>
       </div>
       <section
@@ -423,7 +410,7 @@ export function PrefetchActivity() {
           </div>
           {history && (
             <Filter
-              label="History type"
+              label={i18n.t("prefetch_activity.history_type")}
               value={gaps ? "gaps" : "warming"}
               options={[
                 ["warming", "File warming"],
@@ -438,15 +425,15 @@ export function PrefetchActivity() {
             <Search className="absolute left-2 top-2 size-4 text-muted-foreground" />
             <Input
               type="search"
-              aria-label="Search warming"
-              placeholder="Search files, sources or viewers…"
+              aria-label={i18n.t("prefetch_activity.search_warming")}
+              placeholder={i18n.t("prefetch_activity.search_files_sources_or_viewers")}
               className="pl-8"
               value={search}
               onChange={(e) => change({ q: e.target.value })}
             />
           </div>
           <Filter
-            label="Filter warming"
+            label={i18n.t("prefetch_activity.filter_warming")}
             value={filter}
             options={[
               ["all", "All states"],
@@ -474,7 +461,7 @@ export function PrefetchActivity() {
             }}
           />
           <Filter
-            label="Filter source"
+            label={i18n.t("prefetch_activity.filter_source")}
             value={origin}
             options={[
               ["all", "All sources"],
@@ -489,7 +476,7 @@ export function PrefetchActivity() {
             onChange={(v) => change({ source: v })}
           />
           <Filter
-            label="Filter viewer"
+            label={i18n.t("prefetch_activity.filter_viewer")}
             value={viewer}
             options={[
               ["all", "All viewers"],
@@ -507,7 +494,7 @@ export function PrefetchActivity() {
           />
           {history && gaps && (
             <Filter
-              label="Filter outcome reason"
+              label={i18n.t("prefetch_activity.filter_outcome_reason")}
               value={reason}
               options={[
                 ["all", "All outcome reasons"],
@@ -526,7 +513,7 @@ export function PrefetchActivity() {
             />
           )}
           <Filter
-            label="Sort warming"
+            label={i18n.t("prefetch_activity.sort_warming")}
             value={sort}
             options={[
               ["newest", "Newest first"],
@@ -549,9 +536,7 @@ export function PrefetchActivity() {
                 sort: "",
               })
             }
-          >
-            Clear filters
-          </Button>
+          >{i18n.t("prefetch_activity.clear_filters")}{" "}</Button>
         </div>
         {history && !gaps && (
           <label className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -559,15 +544,10 @@ export function PrefetchActivity() {
               type="checkbox"
               checked={grouped}
               onChange={(e) => change({ group: e.target.checked ? "" : "off" })}
-            />
-            Group repeat runs
-          </label>
+            />{i18n.t("prefetch_activity.group_repeat_runs")}{" "}</label>
         )}
         {history && !data.history_available && (
-          <p role="alert" className="text-sm text-warning-text">
-            Saved history is unavailable. Only retained queue outcomes can be
-            shown.
-          </p>
+          <p role="alert" className="text-sm text-warning-text">{i18n.t("prefetch_activity.saved_history_is_unavailable_only_retained_queue")}{" "}</p>
         )}
         {coverageFilter && (
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -580,10 +560,10 @@ export function PrefetchActivity() {
         )}
         <div className="overflow-hidden rounded-lg border bg-card">
           <div className="hidden gap-4 border-b px-4 py-2 text-xs font-medium text-muted-foreground sm:grid sm:grid-cols-[minmax(0,3fr)_7rem_minmax(10rem,1fr)_8.5rem]">
-            <span>File and source</span>
-            <span className="hidden sm:block">Status</span>
-            <span>Progress</span>
-            <span className="hidden sm:block">Actions</span>
+            <span>{i18n.t("prefetch_activity.file_and_source")}</span>
+            <span className="hidden sm:block">{i18n.t("prefetch_activity.status")}</span>
+            <span>{i18n.t("prefetch_activity.progress")}</span>
+            <span className="hidden sm:block">{i18n.t("prefetch_activity.actions")}</span>
           </div>
           {pageRows.map((row) => {
               const groupedJobs = !history && row.runs.length > 1;
@@ -724,9 +704,7 @@ export function PrefetchActivity() {
                           : `${bytes(summed((job) => job.source_bytes))} from source · ${bytes(summed((job) => job.cached_bytes))} reused from cache`}
                       </p>
                       {rate?.stalled && (
-                        <p className="text-xs text-warning-text">
-                          Waiting for progress
-                        </p>
+                        <p className="text-xs text-warning-text">{i18n.t("prefetch_activity.waiting_for_progress")}{" "}</p>
                       )}
                     </div>
                     <div className="flex flex-wrap gap-1">
@@ -746,9 +724,7 @@ export function PrefetchActivity() {
                     </div>
                   </div>
                   <details className="px-4 pb-3 text-xs">
-                    <summary className="cursor-pointer text-muted-foreground">
-                      Details
-                      {row.runs.length > 1
+                    <summary className="cursor-pointer text-muted-foreground">{i18n.t("prefetch_activity.details")}{" "}{row.runs.length > 1
                         ? ` · ${row.runs.length} ${gapOnly ? "gap jobs" : groupedJobs ? "jobs" : "attempts"}`
                         : ""}
                     </summary>
@@ -760,44 +736,37 @@ export function PrefetchActivity() {
                             {outcome.at == null ? "" : ` · ${new Date(outcome.at).toLocaleString()}`}
                           </p>
                           {outcome.replacement && (
-                            <p>
-                              Replacement{" "}
+                            <p>{i18n.t("prefetch_activity.replacement")}{" "}
                               <FileLink item={outcome.replacement} className="text-primary">
                                 {fileName(data, outcome.replacement)}
                               </FileLink>
                             </p>
                           )}
                           {outcome.warmed != null && (
-                            <p>Replacement fully warmed · {new Date(outcome.warmed).toLocaleString()}</p>
+                            <p>{i18n.t("prefetch_activity.replacement_fully_warmed")}{" "}{new Date(outcome.warmed).toLocaleString()}</p>
                           )}
                         </div>
                       )}
-                      <p>
-                        File <span className="font-mono">{j.item}</span> ·
-                        revision{" "}
+                      <p>{i18n.t("prefetch_activity.file")}{" "}<span className="font-mono">{j.item}</span>{" "}{i18n.t("prefetch_activity.revision")}{" "}
                         <span className="font-mono break-all">
                           {j.revision}
                         </span>
                       </p>
-                      <p>
-                        Requested ranges:{" "}
+                      <p>{i18n.t("prefetch_activity.requested_ranges")}{" "}
                         {j.ranges
                           .map((r) => `${bytes(r.start)}–${bytes(r.end)}`)
                           .join(", ")}
                       </p>
-                      <p>
-                        Attempt progress · {bytes(verified)} / {bytes(total)} verified
-                      </p>
+                      <p>{i18n.t("prefetch_activity.attempt_progress")}{" "}{bytes(verified)} / {bytes(total)}{" "}{i18n.t("prefetch_activity.verified")}{" "}</p>
                       {j.attribution?.playback.map((p, i) => (
-                        <p key={i}>
-                          Plex reported {p.viewer_name || p.viewer}
-                          {p.player ? ` on ${p.player}` : ""} at{" "}
+                        <p key={i}>{i18n.t("prefetch_activity.plex_reported")}{" "}{p.viewer_name || p.viewer}
+                          {p.player ? ` on ${p.player}` : ""}{" "}{i18n.t("prefetch_activity.at")}{" "}
                           {new Date(p.observed_at).toLocaleString()}.
                         </p>
                       ))}
                       {groupedJobs && row.runs.map(({ job }) => (
                         <div key={job.id} className="flex flex-wrap items-center gap-2">
-                          <span>{source(job)} · {pretty(displayState(job))} · {job.ranges.map((r) => `${bytes(r.start)}–${bytes(r.end)}`).join(", ")} · {bytes(job.verified_bytes)} verified</span>
+                          <span>{source(job)} · {pretty(displayState(job))} · {job.ranges.map((r) => `${bytes(r.start)}–${bytes(r.end)}`).join(", ")} · {bytes(job.verified_bytes)}{" "}{i18n.t("prefetch_activity.verified")}</span>
                           {job.reason && <span>{job.reason}</span>}
                           {actions(job).map((operation) => (
                             <Button key={operation} size="sm" variant="ghost" disabled={control.isPending}
@@ -814,7 +783,7 @@ export function PrefetchActivity() {
                             <p key={`${run.job.id}:${run.job.run}`}>
                               {new Date(run.at).toLocaleString()} ·{" "}
                               {pretty(run.job.state)} ·{" "}
-                              {bytes(run.job.verified_bytes)} verified ·{" "}
+                              {bytes(run.job.verified_bytes)}{" "}{i18n.t("prefetch_activity.verified_2")}{" "}
                               {source(run.job)}
                               {run.job.reason && <> · {run.job.reason}</>}
                               {pastOutcome && <> · {pastOutcome.label}</>}
@@ -848,7 +817,7 @@ export function PrefetchActivity() {
           </p>
           <div className="flex items-center gap-2">
             <Filter
-              label="Rows per page"
+              label={i18n.t("prefetch_activity.rows_per_page")}
               value={String(pageSize)}
               options={[
                 ["20", "20 per page"],
@@ -861,46 +830,32 @@ export function PrefetchActivity() {
               variant="outline"
               disabled={!safePage}
               onClick={() => change({ page: String(safePage - 1) })}
-            >
-              Previous
-            </Button>
+            >{i18n.t("prefetch_activity.previous")}{" "}</Button>
             <Button
               size="sm"
               variant="outline"
               disabled={(safePage + 1) * pageSize >= visible.length}
               onClick={() => change({ page: String(safePage + 1) })}
-            >
-              Next
-            </Button>
+            >{i18n.t("prefetch_activity.next")}{" "}</Button>
           </div>
         </div>
       </section>
       <details className="rounded-lg border bg-card p-4">
         <summary className="flex cursor-pointer items-center gap-2 text-sm font-medium">
-          <ChevronDown className="size-4" />
-          Queue diagnostics and repair follow-up
-        </summary>
+          <ChevronDown className="size-4" />{i18n.t("prefetch_activity.queue_diagnostics_and_repair_follow_up")}{" "}</summary>
         <div className="mt-3 space-y-2 text-xs text-muted-foreground">
-          <p>
-            Provider response allowance:{" "}
+          <p>{i18n.t("prefetch_activity.provider_response_allowance")}{" "}
             {data.reserved_wire_bytes == null
               ? "Unknown"
-              : bytes(data.reserved_wire_bytes)}{" "}
-            reserved / {bytes(cfg.daily_wire_bytes)}. Received since restart:{" "}
+              : bytes(data.reserved_wire_bytes)}{" "}{i18n.t("prefetch_activity.reserved")}{" "}{bytes(cfg.daily_wire_bytes)}{i18n.t("prefetch_activity.received_since_restart")}{" "}
             {bytes(data.received_wire_bytes)}.
           </p>
-          <p>
-            Playback gap fills waiting to be saved: {data.pending_backfills}.
-            Dropped hints: {data.dropped_backfills}.
+          <p>{i18n.t("prefetch_activity.playback_gap_fills_waiting_to_be_saved")}{" "}{data.pending_backfills}{i18n.t("prefetch_activity.dropped_hints")}{" "}{data.dropped_backfills}.
           </p>
-          <p>
-            History shows up to 100 saved outcomes plus retained queue entries.
-            Outcome reasons describe warming attempts; v2 does not retain v1's
-            detailed playback cache-miss cause codes.
-          </p>
+          <p>{i18n.t("prefetch_activity.history_shows_up_to_100_saved_outcomes")}{" "}</p>
           {data.followup.error && <p>{data.followup.error}</p>}
           {data.followup.stale && (
-            <p>Repair follow-up needs a fresh inspection.</p>
+            <p>{i18n.t("prefetch_activity.repair_follow_up_needs_a_fresh_inspection")}</p>
           )}
           {!data.followup.stale && data.followup.entries.map((r) => (
             <p key={r.item}>
@@ -909,12 +864,11 @@ export function PrefetchActivity() {
               </FileLink>{" "}
               · {pretty(r.status)} · {pretty(r.regrab.stage)}
               {r.warmed_at && (
-                <> · Full warm {new Date(r.warmed_at).toLocaleString()}</>
+                <>{" "}{i18n.t("prefetch_activity.full_warm")}{" "}{new Date(r.warmed_at).toLocaleString()}</>
               )}
               {r.replacement_item && (
                 <>
-                  {" "}
-                  · replacement{" "}
+                  {" "}{i18n.t("prefetch_activity.replacement_2")}{" "}
                   <FileLink
                     item={r.replacement_item}
                     className="text-primary"
@@ -929,14 +883,12 @@ export function PrefetchActivity() {
         </div>
       </details>
       <details className="rounded-lg border bg-card p-4">
-        <summary className="cursor-pointer text-sm font-medium">
-          Warm a file manually
-        </summary>
+        <summary className="cursor-pointer text-sm font-medium">{i18n.t("prefetch_activity.warm_a_file_manually")}{" "}</summary>
         <div className="mt-3 flex flex-wrap gap-2">
           <Input
-            aria-label="File ID to warm"
+            aria-label={i18n.t("prefetch_activity.file_id_to_warm")}
             className="min-w-0 flex-1"
-            placeholder="Imported file ID"
+            placeholder={i18n.t("prefetch_activity.imported_file_id")}
             value={item}
             onChange={(e) => setItem(e.target.value)}
           />
@@ -947,9 +899,7 @@ export function PrefetchActivity() {
               ) || enqueue.isPending
             }
             onClick={() => enqueue.mutate()}
-          >
-            Queue warming
-          </Button>
+          >{i18n.t("prefetch_activity.queue_warming")}{" "}</Button>
         </div>
         {enqueue.error && <Failure error={enqueue.error} />}
       </details>

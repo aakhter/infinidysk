@@ -72,7 +72,7 @@ async fn view(admin: &Admin, receipt: MigrationSubmission) -> Result<Receipt, Fa
         download_dir: dir,
     })
 }
-#[utoipa::path(post,operation_id="migration_submit",path="/api/v1/migration/submissions",params(("x-migration-options"=String,Header,description="Base64 JSON with package_digest, source_release_id, file_name, optional job_name, category, priority and post_processing. Kept out of URL/access logs.")),request_body(content=String,content_type="application/x-nzb"),responses((status=200,body=Receipt),(status=409,description="Intent/content conflict")))]
+#[utoipa::path(post,operation_id="migration_submit", tag = "upgrade", summary = "Submit an NZB for migration",path="/api/v1/migration/submissions",params(("x-migration-options"=String,Header,description="Base64 JSON with package_digest, source_release_id, file_name, optional job_name, category, priority and post_processing. Kept out of URL/access logs.")),request_body(content=String,content_type="application/x-nzb"),responses((status=200,body=Receipt),(status=409,description="Intent/content conflict")))]
 pub async fn submit(
     State(admin): State<Arc<Admin>>,
     headers: HeaderMap,
@@ -113,7 +113,7 @@ pub async fn submit(
         })?;
     Ok(Json(view(&admin, receipt).await?))
 }
-#[utoipa::path(get,operation_id="migration_submission",path="/api/v1/migration/submissions/{intent}",params(("intent"=String,Path)),responses((status=200,body=Option<Receipt>)))]
+#[utoipa::path(get,operation_id="migration_submission", tag = "upgrade", summary = "Read a migration submission",path="/api/v1/migration/submissions/{intent}",params(("intent"=String,Path)),responses((status=200,body=Option<Receipt>)))]
 pub async fn status(
     State(admin): State<Arc<Admin>>,
     Path(intent): Path<String>,
@@ -149,7 +149,7 @@ pub struct MountProof {
     pub sha256: String,
     pub expires_at: i64,
 }
-#[utoipa::path(post,operation_id="migration_mount_probe",path="/api/v1/migration/mount-probe",responses((status=200,body=MountProof)))]
+#[utoipa::path(post,operation_id="migration_mount_probe", tag = "upgrade", summary = "Issue a mount read challenge",path="/api/v1/migration/mount-probe",responses((status=200,body=MountProof)))]
 pub async fn mount_probe(State(admin): State<Arc<Admin>>) -> Json<MountProof> {
     let probe = admin.vfs.mount_probe();
     Json(MountProof {

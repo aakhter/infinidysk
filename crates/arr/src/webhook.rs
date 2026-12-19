@@ -4,7 +4,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::{Api, Arr, Error, Profile, Session, fetch, send};
+use crate::{Api, Arr, Error, Profile, Session, fetch, library, send};
 
 /// A library file an Arr reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,17 +16,34 @@ pub struct File {
     pub source: Option<String>,
 }
 
+/// The media an import covers, as a repair names it: `kind` is `episode`, `movie`,
+/// `album` or `book`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    pub kind: &'static str,
+    pub ids: Vec<i64>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Test,
-    /// `files` were imported from download `download_id`, replacing `replaced`.
+    /// `files` were imported from download `download_id` for `media`, replacing
+    /// `replaced`.
     Imported {
         download_id: Option<String>,
         files: Vec<File>,
         replaced: Vec<File>,
+        media: Option<Media>,
     },
     /// Library files were deleted.
     Deleted(Vec<File>),
+    /// Library files stayed on disk while the Arr replaced their file records in place
+    /// (`manualOverride`), giving them new file ids without sending an import webhook.
+    Reassigned {
+        files: Vec<File>,
+        /// The series or movie whose files hold the new ids, where the delivery names one.
+        within: Option<library::Media>,
+    },
     /// A series/movie/artist/author folder was deleted with its files.
     FolderDeleted(String),
     /// Files were deleted without their paths (Lidarr's album delete); only a
@@ -36,6 +53,25 @@ pub enum Event {
     Renamed(Vec<(File, String)>),
     /// Nothing we act on.
     Ignored,
+}
+
+/// The first of the episodes, movie, album or book a delivery names by id.
+fn media(v: &Value) -> Option<Media> {
+    let ids = |of: &Value| -> Vec<i64> {
+        match of {
+            Value::Array(list) => list.iter().filter_map(|e| e["id"].as_i64()).collect(),
+            one => one["id"].as_i64().into_iter().collect(),
+        }
+    };
+    [
+        ("episode", &v["episodes"]),
+        ("movie", &v["movie"]),
+        ("album", &v["album"]),
+        ("book", &v["book"]),
+    ]
+    .into_iter()
+    .map(|(kind, of)| Media { kind, ids: ids(of) })
+    .find(|m| !m.ids.is_empty())
 }
 
 /// Reads a delivery.
@@ -64,23 +100,30 @@ pub fn parse(body: &[u8]) -> Result<Event, serde_json::Error> {
                 "bookFiles",
             ]),
             replaced: files(&["deletedFiles"]),
+            media: media(&v),
         },
-        // The file may be back after a mount outage; daily reconciliation catches real removals.
-        kind if kind.ends_with("FileDelete")
-            && v["deleteReason"]
-                .as_str()
-                .is_some_and(|r| r.eq_ignore_ascii_case("missingFromDisk")) =>
-        {
-            Event::Ignored
+        // Only `manual` and `upgrade` mean the Arr deleted the file from disk.
+        // `manualOverride` replaces the Arr's record at the same path without removing the
+        // file or sending a new import webhook; `missingFromDisk`, `noLinkedEpisodes` and
+        // absent reasons (Chaptarr, Sportarr) leave the file to daily reconciliation.
+        kind if kind.ends_with("FileDelete") => {
+            let delete_files = || files(&["episodeFile", "movieFile", "bookFile", "trackFile"]);
+            match v["deleteReason"].as_str() {
+                Some(r)
+                    if r.eq_ignore_ascii_case("manual") || r.eq_ignore_ascii_case("upgrade") =>
+                {
+                    Event::Deleted(delete_files())
+                }
+                Some(r) if r.eq_ignore_ascii_case("manualOverride") => Event::Reassigned {
+                    files: delete_files(),
+                    within: v["series"]["id"]
+                        .as_i64()
+                        .map(library::Media::Series)
+                        .or_else(|| v["movie"]["id"].as_i64().map(library::Media::Movie)),
+                },
+                _ => Event::Ignored,
+            }
         }
-        // Chaptarr sends no reason, so the file may only be missing from disk.
-        "BookFileDelete" if v["deleteReason"].is_null() => Event::Ignored,
-        kind if kind.ends_with("FileDelete") => Event::Deleted(files(&[
-            "episodeFile",
-            "movieFile",
-            "bookFile",
-            "trackFile",
-        ])),
         "SeriesDelete" | "MovieDelete" | "ArtistDelete" | "AuthorDelete"
             if v["deletedFiles"] == true =>
         {
@@ -220,6 +263,91 @@ pub async fn register(http: &reqwest::Client, arr: &Arr, hook: &Hook<'_>) -> Res
     send(request.json(&body)).await
 }
 
+/// Whether `arr` still holds an enabled webhook pointing at altmount's `/api/arrs/webhook`.
+pub async fn has_altmount_webhook(http: &reqwest::Client, arr: &Arr) -> Result<bool, Error> {
+    let s = Session::open(http, arr).await?;
+    let list = match s.api {
+        Api::Classic => "notification",
+        Api::V5 => "connection",
+    };
+    let existing: Vec<Value> = fetch(s.call(Method::GET, list)).await?;
+    Ok(existing
+        .iter()
+        .any(|n| is_enabled_altmount_webhook(n, arr.profile)))
+}
+
+fn is_enabled_altmount_webhook(n: &Value, profile: Profile) -> bool {
+    let is_webhook = n["implementation"]
+        .as_str()
+        .is_some_and(|i| i.eq_ignore_ascii_case("webhook"));
+    if !is_webhook {
+        return false;
+    }
+    if profile == Profile::Sportarr {
+        if n["enabled"].as_bool() != Some(true) {
+            return false;
+        }
+        let Some(cfg) = n["configJson"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            return false;
+        };
+        let has_on_flags = cfg.as_object().is_some_and(|obj| {
+            obj.iter()
+                .any(|(k, v)| k.starts_with("on") && v.is_boolean())
+        });
+        let any_on = cfg.as_object().is_some_and(|obj| {
+            obj.iter()
+                .any(|(k, v)| k.starts_with("on") && v.as_bool() == Some(true))
+        });
+        if has_on_flags && !any_on {
+            return false;
+        }
+        let url = cfg["webhook"].as_str().or_else(|| cfg["url"].as_str());
+        return url.is_some_and(is_altmount_webhook_url);
+    }
+    if n["enable"].as_bool() == Some(false) || n["enabled"].as_bool() == Some(false) {
+        return false;
+    }
+    let Some(obj) = n.as_object() else {
+        return false;
+    };
+    let has_on_flags = obj
+        .iter()
+        .any(|(k, v)| k.starts_with("on") && v.is_boolean());
+    let enabled = if has_on_flags {
+        obj.iter()
+            .any(|(k, v)| k.starts_with("on") && v.as_bool() == Some(true))
+    } else {
+        n["enable"].as_bool() == Some(true) || n["enabled"].as_bool() == Some(true)
+    };
+    if !enabled {
+        return false;
+    }
+    let url = n["fields"].as_array().and_then(|fields| {
+        fields
+            .iter()
+            .find(|f| {
+                f["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("url"))
+            })
+            .and_then(|f| f["value"].as_str())
+    });
+    url.is_some_and(is_altmount_webhook_url)
+}
+
+fn is_altmount_webhook_url(url: &str) -> bool {
+    let clean = url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    clean.to_ascii_lowercase().ends_with("/api/arrs/webhook")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +363,7 @@ mod tests {
         assert_eq!(
             read(json!({
                 "eventType": "Download", "downloadId": "abc",
+                "episodes": [{ "id": 5 }, { "id": 6 }],
                 "episodeFile": { "id": 7, "path": "/tv/a.mkv", "sourcePath": "/dl/tv/j/a.mkv" },
                 "deletedFiles": [{ "path": "/tv/old.mkv" }],
             })),
@@ -242,27 +371,70 @@ mod tests {
                 download_id: Some("abc".to_owned()),
                 files: vec![f(Some(7), "/tv/a.mkv", Some("/dl/tv/j/a.mkv"))],
                 replaced: vec![f(None, "/tv/old.mkv", None)],
+                media: Some(Media {
+                    kind: "episode",
+                    ids: vec![5, 6],
+                }),
             }
         );
         assert_eq!(
             read(
-                json!({ "eventType": "Download", "trackFiles": [{ "id": 1, "path": "/m/1.flac" }] })
+                json!({ "eventType": "Download", "album": { "id": 4 }, "trackFiles": [{ "id": 1, "path": "/m/1.flac" }] })
             ),
             Event::Imported {
                 download_id: None,
                 files: vec![f(Some(1), "/m/1.flac", None)],
                 replaced: vec![],
+                media: Some(Media {
+                    kind: "album",
+                    ids: vec![4],
+                }),
             }
         );
         assert_eq!(
-            read(
-                json!({ "eventType": "MovieFileDelete", "movieFile": { "id": 3, "path": "/mv/a.mkv" } })
-            ),
+            read(json!({
+                "eventType": "MovieFileDelete", "deleteReason": "manual",
+                "movieFile": { "id": 3, "path": "/mv/a.mkv" },
+            })),
             Event::Deleted(vec![f(Some(3), "/mv/a.mkv", None)])
         );
         assert_eq!(
             read(json!({
+                "eventType": "EpisodeFileDelete", "deleteReason": "Upgrade",
+                "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
+            })),
+            Event::Deleted(vec![f(Some(3), "/tv/a.mkv", None)])
+        );
+        assert_eq!(
+            read(json!({
+                "eventType": "EpisodeFileDelete", "deleteReason": "manualOverride",
+                "series": { "id": 5 }, "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
+            })),
+            Event::Reassigned {
+                files: vec![f(Some(3), "/tv/a.mkv", None)],
+                within: Some(library::Media::Series(5)),
+            }
+        );
+        assert_eq!(
+            read(json!({
+                "eventType": "MovieFileDelete", "deleteReason": "manualOverride",
+                "movie": { "id": 6 }, "movieFile": { "id": 4, "path": "/mv/a.mkv" },
+            })),
+            Event::Reassigned {
+                files: vec![f(Some(4), "/mv/a.mkv", None)],
+                within: Some(library::Media::Movie(6)),
+            }
+        );
+        assert_eq!(
+            read(json!({
                 "eventType": "EpisodeFileDelete", "deleteReason": "MissingFromDisk",
+                "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
+            })),
+            Event::Ignored
+        );
+        assert_eq!(
+            read(json!({
+                "eventType": "EpisodeFileDelete", "deleteReason": "noLinkedEpisodes",
                 "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
             })),
             Event::Ignored
@@ -314,8 +486,8 @@ mod tests {
     }
 
     /// Sportarr sends no file ids, and the same `EpisodeFileDelete` for a removal and
-    /// for an upgrade's replaced file, often at the new file's path. Until its ownership
-    /// is recorded, none of its deletes may release anything.
+    /// for an upgrade's replaced file, often at the new file's path. A delete
+    /// alone cannot prove which item it refers to.
     #[test]
     fn sportarr_deliveries_release_nothing_by_themselves() {
         let read = |v: Value| parse(v.to_string().as_bytes()).unwrap();
@@ -334,6 +506,7 @@ mod tests {
                 download_id: Some("abc".to_owned()),
                 files: vec![f("/sports/L/a.mkv")],
                 replaced: vec![f("/sports/L/a.mkv")],
+                media: None,
             }
         );
         assert_eq!(
@@ -341,7 +514,7 @@ mod tests {
                 "eventType": "EpisodeFileDelete",
                 "deletedFiles": [{ "relativePath": "a.mkv", "path": "/sports/L/a.mkv" }],
             })),
-            Event::Deleted(vec![])
+            Event::Ignored
         );
         assert_eq!(
             read(json!({
@@ -350,5 +523,66 @@ mod tests {
             })),
             Event::Ignored
         );
+    }
+
+    #[test]
+    fn detects_enabled_altmount_webhooks_and_ignores_disabled_or_other_urls() {
+        let servarr = |url: &str, on_download: bool| {
+            json!({
+                "id": 1,
+                "name": "AltMount",
+                "implementation": "Webhook",
+                "onDownload": on_download,
+                "onUpgrade": false,
+                "fields": [
+                    { "name": "url", "value": url },
+                    { "name": "method", "value": 1 },
+                ],
+            })
+        };
+        assert!(is_enabled_altmount_webhook(
+            &servarr("http://altmount:8080/api/arrs/webhook", true),
+            Profile::Sonarr
+        ));
+        assert!(is_enabled_altmount_webhook(
+            &servarr("https://host/prefix/api/arrs/webhook/?x=1", true),
+            Profile::Radarr
+        ));
+        assert!(!is_enabled_altmount_webhook(
+            &servarr("http://altmount:8080/api/arrs/webhook", false),
+            Profile::Sonarr
+        ));
+        assert!(!is_enabled_altmount_webhook(
+            &servarr("http://infinidysk:3000/api/v1/arr/1/webhook", true),
+            Profile::Sonarr
+        ));
+        let non_webhook = json!({
+            "implementation": "Discord",
+            "onDownload": true,
+            "fields": [{ "name": "url", "value": "http://altmount:8080/api/arrs/webhook" }],
+        });
+        assert!(!is_enabled_altmount_webhook(&non_webhook, Profile::Sonarr));
+
+        let sportarr = |enabled: bool, on_download: bool, url: &str| {
+            json!({
+                "id": 2,
+                "name": "AltMount",
+                "implementation": "Webhook",
+                "enabled": enabled,
+                "configJson": json!({ "webhook": url, "onDownload": on_download }).to_string(),
+            })
+        };
+        assert!(is_enabled_altmount_webhook(
+            &sportarr(true, true, "http://altmount:8080/api/arrs/webhook"),
+            Profile::Sportarr
+        ));
+        assert!(!is_enabled_altmount_webhook(
+            &sportarr(false, true, "http://altmount:8080/api/arrs/webhook"),
+            Profile::Sportarr
+        ));
+        assert!(!is_enabled_altmount_webhook(
+            &sportarr(true, false, "http://altmount:8080/api/arrs/webhook"),
+            Profile::Sportarr
+        ));
     }
 }

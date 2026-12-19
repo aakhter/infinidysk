@@ -1,3 +1,5 @@
+
+
 [package]
 name = "infinidysk-vfs"
 description = "The virtual tree served by WebDAV and FUSE, with seekable file readers"
@@ -19,7 +21,7 @@ infinidysk-nntp.workspace = true
 infinidysk-stream.workspace = true
 quick_cache.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 uuid.workspace = true
 
 [dev-dependencies]

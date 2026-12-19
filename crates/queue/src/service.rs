@@ -2,7 +2,7 @@
 //! `/content/<category>/<job>`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
 use infinidysk_db::{
     Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
 };
 use infinidysk_nntp::Client;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::import::{
     self, FailureKind, Imported, Inspection, Inspector, Level, Output, Progress, Snapshot, Step,
@@ -182,9 +184,13 @@ pub struct Queue {
     client: Arc<Client>,
     wake: Notify,
     /// Jobs importing right now, in start order.
-    active: Mutex<Vec<(JobId, Arc<Progress>)>>,
-    /// Serializes claiming jobs and publishing results, so two jobs never claim the same
-    /// row or folder, and a claim never sees a row whose result is being written.
+    active: Mutex<Vec<(JobId, Running)>>,
+    /// Ended attempts, by job, whose abandoned requests still hold download slots. Nobody
+    /// waits for their answers.
+    draining: Mutex<Vec<(JobId, Arc<Progress>)>>,
+    /// Serializes claiming jobs, publishing results and removing jobs, so two jobs never
+    /// claim the same row or folder, a claim never sees a row whose result is being written,
+    /// and a removal never falls between a claim's read and its registration.
     serial: tokio::sync::Mutex<()>,
     /// Serializes the duplicate check with the insert, so the same NZB sent twice at once
     /// queues once.
@@ -192,14 +198,22 @@ pub struct Queue {
     concurrency: AtomicUsize,
     /// No new job starts while set; running ones finish.
     paused: AtomicBool,
+    /// A provider diagnostic holds new claims; see [`Queue::try_hold_for_diagnostic`]. Set
+    /// under `serial`, cleared by dropping its [`DiagnosticHold`].
+    diagnostic: AtomicBool,
     stall: Duration,
     counters: [AtomicU64; 5],
     rules: Mutex<Arc<import::Rules>>,
     handoff: OnceLock<Arc<dyn HandoffWriter>>,
     verifier: OnceLock<Arc<dyn Verifier>>,
+    par2: AtomicBool,
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
+    observer: Option<ImportObserver>,
 }
+
+/// Told when a job lands in history; see [`Queue::with_import_observer`].
+type ImportObserver = Box<dyn Fn(JobId, JobStatus) + Send + Sync>;
 
 /// The one inspection that may run; dropping it admits the next.
 pub struct InspectionSlot<'a>(&'a Queue);
@@ -211,7 +225,7 @@ impl Drop for InspectionSlot<'_> {
 }
 
 impl InspectionSlot<'_> {
-    /// Reports what an import of the NZB `raw` (plain or gzip) submitted as `file_name`
+    /// Reports what an import of the NZB `raw` (plain, gzip or bzip2) submitted as `file_name`
     /// would publish, following an NZB file it holds as an import does. Nothing is stored,
     /// queued or published. `password` wins over one in `file_name` or in the NZB, and like
     /// the one in `file_name` opens only what `raw` posts. An NZB that does not parse is
@@ -257,6 +271,18 @@ impl InspectionSlot<'_> {
     }
 }
 
+/// Keeps the queue from starting jobs while a provider diagnostic runs; see
+/// [`Queue::try_hold_for_diagnostic`]. Dropping it lets the queue claim again at once.
+#[must_use = "the hold ends when this is dropped"]
+pub struct DiagnosticHold<'a>(&'a Queue);
+
+impl Drop for DiagnosticHold<'_> {
+    fn drop(&mut self) {
+        self.0.diagnostic.store(false, Ordering::Release);
+        self.0.wake.notify_one();
+    }
+}
+
 /// Imports since start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -287,15 +313,57 @@ enum Outcome {
         inner: Option<Inner>,
     },
     Failed(String),
+    /// Failed after the attempt replaced the queued NZB; history names the replacement.
+    FailedAs(Box<QueueEntry>, String),
     Retry(String),
+    /// Waits for PAR2 repair `repair`, which wakes the job when it settles or is cancelled.
+    AwaitRepair {
+        repair: Uuid,
+        reason: String,
+    },
     /// The watchdog cancelled it.
     Stuck,
+    /// The job was removed from the queue; nothing is recorded.
+    Removed,
+}
+
+/// What an importing job shares with the rest of the queue.
+#[derive(Clone, Default)]
+struct Running {
+    progress: Arc<Progress>,
+    /// Cancelled when the job is removed from the queue, which ends its import.
+    removed: CancellationToken,
 }
 
 /// An NZB a job held in place of its release.
 struct Inner {
     xml: Vec<u8>,
     total_bytes: u64,
+}
+
+/// Snapshot of active imports across one watchdog tick for one job.
+struct StallWindow<'a> {
+    id: JobId,
+    progress: &'a Progress,
+    before: &'a [(Arc<Progress>, u64)],
+    now: &'a [(Arc<Progress>, u64)],
+}
+
+/// Download slots held on `providers` by imports in `now` that got no answer since `before`.
+fn held_still_on(
+    before: &[(Arc<Progress>, u64)],
+    now: &[(Arc<Progress>, u64)],
+    providers: &[u16],
+    shared: bool,
+) -> usize {
+    now.iter()
+        .filter(|(p, answered)| {
+            before
+                .iter()
+                .any(|(b, a)| Arc::ptr_eq(b, p) && a == answered)
+        })
+        .map(|(p, _)| p.held_on(providers, shared))
+        .sum()
 }
 
 /// Removes a claimed job from [`Queue::active`] when its attempt ends, however it ends.
@@ -306,7 +374,17 @@ struct Claim<'a> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.queue.lock_active().retain(|(id, _)| *id != self.id);
+        let mut active = self.queue.lock_active();
+        let ended = active
+            .iter()
+            .position(|(id, _)| *id == self.id)
+            .map(|at| active.remove(at).1.progress);
+        drop(active);
+        // Requests the attempt left behind still hold their download slots.
+        let mut draining = self.queue.lock_draining();
+        draining.retain(|(_, p)| p.held() > 0);
+        draining.extend(ended.filter(|p| p.held() > 0).map(|p| (self.id, p)));
+        drop(draining);
         self.queue.db.notify(Change::Queue);
     }
 }
@@ -318,17 +396,75 @@ impl Queue {
             client,
             wake: Notify::new(),
             active: Mutex::new(Vec::new()),
+            draining: Mutex::new(Vec::new()),
             serial: tokio::sync::Mutex::new(()),
             submit: tokio::sync::Mutex::new(()),
             concurrency: AtomicUsize::new(CONCURRENCY),
             paused: AtomicBool::new(false),
+            diagnostic: AtomicBool::new(false),
             stall: STALL,
             counters: Default::default(),
             rules: Mutex::default(),
             handoff: OnceLock::new(),
             verifier: OnceLock::new(),
+            par2: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
+            observer: None,
         }
+    }
+
+    /// Calls `observer` once a job's final result is committed to history: a submission
+    /// refused on arrival, or an import that failed or completed. Duplicates, retries,
+    /// requeued stalls and removed jobs call nothing. It runs on the queue's task, so it
+    /// must return at once and never block.
+    #[must_use]
+    pub fn with_import_observer(
+        mut self,
+        observer: impl Fn(JobId, JobStatus) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+
+    fn observe(&self, id: JobId, status: JobStatus) {
+        if let Some(observer) = &self.observer {
+            observer(id, status);
+        }
+    }
+
+    /// Holds new claims while a provider diagnostic runs, so no import starts during it.
+    /// Granted only when the queue is idle: no import is running and, unless the queue is
+    /// paused, no job is due. `None` otherwise, and while another hold exists. A job due at
+    /// the time wakes the queue to claim it, so successive holds never keep due work waiting.
+    /// Requests that ended attempts abandoned may still be draining; checking that the
+    /// providers are quiet is the caller's job.
+    ///
+    /// The check and the hold are one step under the claim lock, so a claim racing it either
+    /// lands first and is refused here, or comes after and is held. The lock is released
+    /// before this returns. Running imports, their watchdog, the stored pause, enqueue,
+    /// removal and pausing are untouched. Cancel-safe: the hold exists only once this
+    /// returns it.
+    pub async fn try_hold_for_diagnostic(&self) -> Option<DiagnosticHold<'_>> {
+        let _serial = self.serial.lock().await;
+        if self.diagnostic.load(Ordering::Acquire) || !self.lock_active().is_empty() {
+            return None;
+        }
+        if !self.is_paused() {
+            match self.db.next_jobs(now_ms(), 1).await {
+                Ok(due) if due.is_empty() => {}
+                Ok(_) => {
+                    // Due work goes first; the dispatcher may be asleep until its next poll.
+                    self.wake.notify_one();
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(reason = %error, "could not read the queue");
+                    return None;
+                }
+            }
+        }
+        self.diagnostic.store(true, Ordering::Release);
+        Some(DiagnosticHold(self))
     }
 
     /// Takes the inspection slot; `None` while another inspection holds it.
@@ -343,6 +479,11 @@ impl Queue {
     /// `storage` from the mount. Set once, before [`Queue::run`].
     pub fn set_handoff(&self, writer: Arc<dyn HandoffWriter>) {
         let _ = self.handoff.set(writer);
+    }
+
+    /// Enable parked imports while their original articles are reconstructed.
+    pub fn enable_par2(&self) {
+        self.par2.store(true, Ordering::Release);
     }
 
     /// Counts an import at a 100 % sample as each file's first health check, run by
@@ -448,16 +589,33 @@ impl Queue {
         self.lock_active().iter().map(|(id, _)| *id).collect()
     }
 
+    /// Removes a queued job; one importing is cancelled at once, dropping its downloads
+    /// and freeing its slot. `false` when no such job is queued.
+    pub async fn remove_job(&self, id: JobId) -> Result<bool, infinidysk_db::Error> {
+        // `serial` keeps the delete out of a claim: a claim that read the row has registered
+        // its token by the time the row goes, and a later claim no longer sees the row.
+        let _serial = self.serial.lock().await;
+        let removed = self.db.remove_job(id).await?;
+        if removed && let Some((_, running)) = self.lock_active().iter().find(|(j, _)| *j == id) {
+            running.removed.cancel();
+        }
+        Ok(removed)
+    }
+
     /// How far each importing job got, in start order.
     pub fn progress(&self) -> Vec<(JobId, Snapshot)> {
         self.lock_active()
             .iter()
-            .map(|(id, p)| (*id, p.snapshot()))
+            .map(|(id, running)| (*id, running.progress.snapshot()))
             .collect()
     }
 
-    fn lock_active(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Arc<Progress>)>> {
+    fn lock_active(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Running)>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_draining(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Arc<Progress>)>> {
+        self.draining.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Like [`enqueue_owned`](Self::enqueue_owned), copying `raw`.
@@ -465,11 +623,22 @@ impl Queue {
         self.enqueue_owned(job, raw.to_vec()).await
     }
 
-    /// Validates and stores an NZB (plain or gzip) and queues it; an identical stored NZB
-    /// is reused. The same content already
+    /// Validates and stores an NZB (plain, gzip or bzip2) and queues it; an identical stored
+    /// NZB is reused. The same content already
     /// queued returns that job instead. An invalid NZB is recorded as failed and returns its
     /// error; a release health rejected is recorded as failed and returns that job.
     pub async fn enqueue_owned(&self, job: &Submission<'_>, raw: Vec<u8>) -> Result<JobId, Error> {
+        self.enqueue_with_unread_consent(job, raw, false).await
+    }
+
+    /// Records explicit consent for unread cleanup in shared categories. A duplicate
+    /// can withdraw consent, but cannot grant it to an existing job.
+    pub async fn enqueue_with_unread_consent(
+        &self,
+        job: &Submission<'_>,
+        raw: Vec<u8>,
+        consent: bool,
+    ) -> Result<JobId, Error> {
         let checked = blocking(move || -> Result<_, nzb::Error> {
             let decompressed = match nzb::decompress(&raw)? {
                 Cow::Owned(xml) => Some(xml),
@@ -491,7 +660,7 @@ impl Queue {
         let total_bytes = parsed.files.iter().map(nzb::File::bytes).sum();
         let job_name = names::job_name(job.file_name);
         let _submit = self.submit.lock().await;
-        if let Some(id) = self.db.job_with_content(&content_hash).await? {
+        if let Some(id) = self.db.duplicate_submission(&content_hash, consent).await? {
             tracing::info!(job = %id, "same NZB already queued; returning that job");
             return Ok(id);
         }
@@ -533,7 +702,9 @@ impl Queue {
             move || blob::encode_nzb(&xml)
         })
         .await?;
-        self.db.enqueue(&entry, &encoded).await?;
+        self.db
+            .enqueue_with_unread_consent(&entry, &encoded, consent)
+            .await?;
         self.wake.notify_one();
         Ok(entry.id)
     }
@@ -674,6 +845,7 @@ impl Queue {
         };
         self.db.add_history(&history, &[], &[]).await?;
         self.count(FAILED, 1);
+        self.observe(id, JobStatus::Failed);
         Ok(id)
     }
 
@@ -723,11 +895,11 @@ impl Queue {
         let mut running = JoinSet::new();
         loop {
             while running.len() < self.concurrency.load(Ordering::Relaxed) {
-                let Some((job, progress)) = self.claim().await else {
+                let Some((job, claimed)) = self.claim().await else {
                     break;
                 };
                 let queue = Arc::clone(self);
-                running.spawn(async move { queue.process(job, progress).await });
+                running.spawn(async move { queue.process(job, claimed).await });
             }
             tokio::select! {
                 Some(_) = running.join_next() => {}
@@ -740,18 +912,19 @@ impl Queue {
     /// Imports the next due job; `false` when none is due.
     pub async fn process_next(&self) -> bool {
         match self.claim().await {
-            Some((job, progress)) => {
-                self.process(job, progress).await;
+            Some((job, running)) => {
+                self.process(job, running).await;
                 true
             }
             None => false,
         }
     }
 
-    /// The next due job not already importing, marked active; none while paused.
-    async fn claim(&self) -> Option<(QueueEntry, Arc<Progress>)> {
+    /// The next due job not already importing, marked active; none while paused or held for
+    /// a diagnostic.
+    async fn claim(&self) -> Option<(QueueEntry, Running)> {
         let _serial = self.serial.lock().await;
-        if self.is_paused() {
+        if self.is_paused() || self.diagnostic.load(Ordering::Acquire) {
             return None;
         }
         let active = self.active();
@@ -763,19 +936,25 @@ impl Queue {
             }
         };
         let job = jobs.into_iter().find(|j| !active.contains(&j.id))?;
-        let progress = Arc::new(Progress::default());
-        self.lock_active().push((job.id, Arc::clone(&progress)));
-        Some((job, progress))
+        let running = self.activate(job.id);
+        Some((job, running))
     }
 
-    async fn process(&self, job: QueueEntry, progress: Arc<Progress>) {
+    /// Marks `id` active; the caller holds `serial` since it read the job's row.
+    fn activate(&self, id: JobId) -> Running {
+        let running = Running::default();
+        self.lock_active().push((id, running.clone()));
+        running
+    }
+
+    async fn process(&self, job: QueueEntry, running: Running) {
         let claim = Claim {
             queue: self,
             id: job.id,
         };
         let writing = self.db.write_permit().await;
         let started = Instant::now();
-        let recorded = match AssertUnwindSafe(self.import(&job, started, progress))
+        let recorded = match AssertUnwindSafe(self.import(&job, started, running))
             .catch_unwind()
             .await
         {
@@ -808,9 +987,12 @@ impl Queue {
     }
 
     /// `false` when neither the result nor a retry time could be written.
-    async fn import(&self, job: &QueueEntry, started: Instant, progress: Arc<Progress>) -> bool {
+    async fn import(&self, job: &QueueEntry, started: Instant, running: Running) -> bool {
         self.db.notify(Change::Queue);
-        let outcome = match self.attempt(job, &progress).await {
+        let Running { progress, removed } = running;
+        let outcome = match self.attempt(job, &progress, &removed).await {
+            // Removed after the attempt ended: the row is gone, so nothing may be recorded.
+            _ if removed.is_cancelled() => Outcome::Removed,
             Ok(outcome) => outcome,
             Err(error) => Outcome::Retry(error.to_string()),
         };
@@ -825,7 +1007,16 @@ impl Queue {
                     .await
                     .map_err(Error::from)
             }
+            Outcome::AwaitRepair { repair, reason } => {
+                tracing::warn!(job = %job.id, %reason, "import interrupted; retrying later");
+                self.count(RETRIED, 1);
+                self.db
+                    .retry_job_after_par2(job.id, repair, retry_at(job.attempts), &reason)
+                    .await
+                    .map_err(Error::from)
+            }
             Outcome::Failed(reason) => self.fail(job, started, reason).await,
+            Outcome::FailedAs(failed, reason) => self.fail(&failed, started, reason).await,
             Outcome::Stuck if job.stuck_count.saturating_add(1) >= STUCK_LIMIT => {
                 let reason = "Import stalled three times.".to_owned();
                 self.fail(job, started, reason).await
@@ -846,6 +1037,10 @@ impl Queue {
             } => {
                 self.publish(job, started, &outputs, &checks, released, inner)
                     .await
+            }
+            Outcome::Removed => {
+                tracing::info!(job = %job.id, "job removed while importing; import cancelled");
+                Ok(())
             }
         };
         let result = match result {
@@ -881,6 +1076,7 @@ impl Queue {
         if self.db.finish_job(&history, &[], &[], &[], &[]).await? {
             self.count(FAILED, 1);
             self.count(IMPORT_MS, elapsed_ms(started));
+            self.observe(job.id, JobStatus::Failed);
         }
         Ok(())
     }
@@ -963,14 +1159,56 @@ impl Queue {
             self.count(COMPLETED, 1);
             self.count(BYTES, history.total_bytes);
             self.count(IMPORT_MS, elapsed_ms(started));
+            self.observe(job.id, JobStatus::Completed);
         } else {
             tracing::info!(job = %job.id, "job removed while importing; result discarded");
         }
         Ok(())
     }
 
-    async fn attempt(&self, job: &QueueEntry, progress: &Arc<Progress>) -> Result<Outcome, Error> {
-        let Some(raw) = self.db.blob(job.nzb_blob).await? else {
+    /// Ends with [`Outcome::Removed`] as soon as `removed` is cancelled while importing.
+    async fn attempt(
+        &self,
+        job: &QueueEntry,
+        progress: &Arc<Progress>,
+        removed: &CancellationToken,
+    ) -> Result<Outcome, Error> {
+        // Removed right after the claim: nothing is loaded or fetched.
+        if removed.is_cancelled() {
+            return Ok(Outcome::Removed);
+        }
+        let repair_owner = infinidysk_db::repair::Owner::Queue(job.id);
+        let par2 = self.par2.load(Ordering::Acquire);
+        let prior_success = if par2 {
+            match self.db.par2_result(repair_owner, false).await? {
+                Some(job) if job.pending() => {
+                    return Ok(Outcome::AwaitRepair {
+                        repair: job.id,
+                        reason: "Waiting for PAR2 repair.".to_owned(),
+                    });
+                }
+                Some(job) if matches!(job.state, 2 | 3) => Some(job.claim()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // Without PAR2 no repair can replace the NZB or serve omitted articles.
+        let loaded = if par2 {
+            self.db
+                .queued_repair_nzb(job.id, job.nzb_blob)
+                .await?
+                .map(|(source, raw)| (Some(source), raw))
+        } else {
+            self.db.blob(job.nzb_blob).await?.map(|raw| (None, raw))
+        };
+        let Some((source, raw)) = loaded else {
+            // The row may still be queued under a replacement NZB; only a missing one fails.
+            if par2 && self.db.repair_source(repair_owner).await?.is_some() {
+                return Ok(Outcome::Retry(
+                    "The stored NZB changed before the import.".to_owned(),
+                ));
+            }
             return Ok(Outcome::Failed(
                 "The NZB is missing from storage.".to_owned(),
             ));
@@ -993,6 +1231,10 @@ impl Queue {
             let named = names::password(&job.file_name).filter(|_| inner.is_none());
             let password = named.or_else(|| parsed.meta("password").next());
             let imported = tokio::select! {
+                // A removal wins before the import sends its first request.
+                biased;
+                () = removed.cancelled() => return Ok(Outcome::Removed),
+                () = self.stalled(job.id, progress) => return Ok(Outcome::Stuck),
                 imported = import::import(
                     &self.client,
                     &parsed,
@@ -1002,11 +1244,22 @@ impl Queue {
                     password,
                     Arc::clone(progress),
                     self.verifier.get().map(|v| &**v as &dyn Verifier),
+                    source
+                        .as_ref()
+                        .filter(|_| inner.is_none())
+                        .map(|source| (source.nzb(), source.generation())),
+                    source.is_some(),
                 ) => imported,
-                () = self.stalled(progress) => return Ok(Outcome::Stuck),
             };
             let raw = match imported {
                 Ok(Imported::Files { outputs, checks }) => {
+                    if let Some(source) = &source
+                        && self.db.repair_source(repair_owner).await?.as_ref() != Some(source)
+                    {
+                        return Ok(Outcome::Retry(
+                            "The stored NZB changed during the import.".to_owned(),
+                        ));
+                    }
                     return Ok(Outcome::Done {
                         outputs,
                         checks,
@@ -1016,6 +1269,73 @@ impl Queue {
                 }
                 Ok(Imported::Nzb(raw)) => raw,
                 Err(import::Error::Retry(error)) => return Ok(Outcome::Retry(error.to_string())),
+                Err(
+                    import::Error::Unrepairable(reason)
+                    | import::Error::Password(reason)
+                    | import::Error::Unsupported(reason),
+                ) => return Ok(Outcome::Failed(reason)),
+                Err(error) if let Some(source) = &source => {
+                    let mut failed = job.clone();
+                    if let Some(inner) = inner {
+                        let nzb_size = inner.xml.len() as u64;
+                        let file_name = names::without_password(&job.file_name);
+                        let encoded = blocking(move || blob::encode_nzb(&inner.xml)).await?;
+                        let Some(promoted) = self
+                            .db
+                            .replace_queued_repair_nzb(
+                                source,
+                                &encoded,
+                                nzb_size,
+                                inner.total_bytes,
+                                &file_name,
+                            )
+                            .await?
+                        else {
+                            return Ok(Outcome::Retry(
+                                "The stored NZB changed during the import.".to_owned(),
+                            ));
+                        };
+                        // Failed history must name the NZB the queue row now holds.
+                        failed.nzb_blob = promoted;
+                        failed.nzb_size = nzb_size;
+                        failed.total_bytes = inner.total_bytes;
+                        failed.file_name = file_name;
+                    } else if self.db.repair_source(repair_owner).await?.as_ref() != Some(source) {
+                        return Ok(Outcome::Retry(
+                            "The stored NZB changed during the import.".to_owned(),
+                        ));
+                    }
+                    if let Some(result) = self.db.par2_result(repair_owner, false).await? {
+                        if result.pending() {
+                            return Ok(Outcome::AwaitRepair {
+                                repair: result.id,
+                                reason: "Waiting for PAR2 repair.".to_owned(),
+                            });
+                        }
+                        // The repair has ended, so the park makes the job due at once.
+                        if matches!(result.state, 2 | 3) && Some(result.claim()) != prior_success {
+                            return Ok(Outcome::AwaitRepair {
+                                repair: result.id,
+                                reason: "PAR2 completed during the import.".to_owned(),
+                            });
+                        }
+                    } else {
+                        match self.db.request_par2(repair_owner, false, now_ms()).await {
+                            Ok(Some(repair)) => {
+                                return Ok(Outcome::AwaitRepair {
+                                    repair,
+                                    reason: format!("Waiting for PAR2 repair: {error}"),
+                                });
+                            }
+                            Err(infinidysk_db::Error::RepairQueueFull) => {
+                                return Ok(Outcome::Retry("The repair queue is full.".to_owned()));
+                            }
+                            Ok(None) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    return Ok(Outcome::FailedAs(Box::new(failed), error.to_string()));
+                }
                 Err(error) => return Ok(Outcome::Failed(error.to_string())),
             };
             let xml = match parse_inner(raw).await {
@@ -1034,27 +1354,106 @@ impl Queue {
         Ok(Outcome::Failed(NESTED_TOO_DEEP.to_owned()))
     }
 
-    /// Returns once `progress` stood still for the stall timeout. Time with every download
-    /// slot taken (playback or other imports first) does not count; that wait is not a stall.
-    // ponytail: a job whose own stuck requests hold every slot is never caught; with the
-    // per-job cap of 16 that needs a provider budget below 17 connections.
-    async fn stalled(&self, progress: &Progress) {
+    /// Returns once `progress` stood still for the stall timeout. Time with a free
+    /// download slot on any provider this job is waiting on or holding counts. Time with
+    /// every slot taken on a provider counts only while hung requests hold every slot on
+    /// that same pool/budget and some of them are job `id`'s own, from this attempt or
+    /// an earlier one. Waiting behind playback, health checks, another job's hung
+    /// requests or an import that still gets answers is not a stall.
+    async fn stalled(&self, id: JobId, progress: &Progress) {
         let tick = (self.stall / 10).min(Duration::from_secs(5));
         let mut last = progress.answered();
+        let mut seen = self.answers();
         let mut idle = Duration::ZERO;
         loop {
             tokio::time::sleep(tick).await;
             let now = progress.answered();
-            if now != last {
+            let before = std::mem::replace(&mut seen, self.answers());
+            if now == last {
+                let window = StallWindow {
+                    id,
+                    progress,
+                    before: &before,
+                    now: &seen,
+                };
+                if !self.admission_blocked(&window) {
+                    idle += tick;
+                    if idle >= self.stall {
+                        return;
+                    }
+                }
+            } else {
                 last = now;
                 idle = Duration::ZERO;
-            } else if self.client.free_permits() != Some(0) {
-                idle += tick;
-                if idle >= self.stall {
-                    return;
-                }
             }
         }
+    }
+
+    /// Whether every provider this attempt is currently waiting on or holding permits on
+    /// is blocked on admission by work other than hung requests including job `id`'s own.
+    fn admission_blocked(&self, window: &StallWindow<'_>) -> bool {
+        let providers = window.progress.active_providers();
+        if providers.is_empty() {
+            // The first check slot can be queued before any provider is selected.
+            return window.progress.only_waiting_for_check();
+        }
+        providers.into_iter().all(|provider| {
+            let Some(budget) = self.client.provider_background_budget(provider) else {
+                return false;
+            };
+            let pool_blocked = !budget.pool_admits;
+            let pool_held_up =
+                pool_blocked && self.budget_held_up(window, &[provider], budget.pool_total, false);
+            let (shared_blocked, shared_held_up) = match &budget.shared {
+                Some((admits, total, peers)) => {
+                    let blocked = !*admits;
+                    let held_up = blocked && self.budget_held_up(window, peers, *total, true);
+                    (blocked, held_up)
+                }
+                None => (false, false),
+            };
+            if pool_held_up || shared_held_up {
+                return false;
+            }
+            pool_blocked || shared_blocked
+        })
+    }
+
+    /// Whether hung requests hold every background slot of one pool/budget (`providers`)
+    /// while job `id` waits, and some of those slots are job `id`'s own (from this
+    /// attempt or an earlier ended attempt).
+    fn budget_held_up(
+        &self,
+        window: &StallWindow<'_>,
+        providers: &[u16],
+        total: Option<usize>,
+        shared: bool,
+    ) -> bool {
+        let Some(total) = total else {
+            return false;
+        };
+        let (abandoned, own) = self.abandoned_on(window.id, providers, shared);
+        (window.progress.held_on(providers, shared) > 0 || own > 0)
+            && abandoned + held_still_on(window.before, window.now, providers, shared) >= total
+    }
+
+    /// Download slots held on `providers` by the requests ended attempts left behind: by
+    /// every job, and by job `id`'s earlier attempts.
+    fn abandoned_on(&self, id: JobId, providers: &[u16], shared: bool) -> (usize, usize) {
+        let mut draining = self.lock_draining();
+        draining.retain(|(_, p)| p.held() > 0);
+        draining.iter().fold((0, 0), |(all, own), (job, p)| {
+            let held = p.held_on(providers, shared);
+            (all + held, if *job == id { own + held } else { own })
+        })
+    }
+
+    /// Each importing job's progress with its answers so far.
+    fn answers(&self) -> Vec<(Arc<Progress>, u64)> {
+        self.lock_active()
+            .iter()
+            .map(|(_, running)| (Arc::clone(&running.progress), running.progress.answered()))
+            .collect()
     }
 
     /// Creates the missing `/content/<category>` folders, so apps checking the folders SAB
@@ -1095,16 +1494,6 @@ impl Queue {
     // A WARN span so slow-query warnings name the caller even when logs are filtered to warnings.
     #[tracing::instrument(level = "warn", skip_all)]
     async fn free_dir(&self, parent: &Item, name: &str) -> Result<Option<Item>, Error> {
-        // ponytail: reads every sibling name for each import, so the cost grows with the
-        // category's folder count. Upgrade: store a case-folded name and look up only the
-        // candidates.
-        let taken: HashSet<String> = self
-            .db
-            .child_names(parent.id)
-            .await?
-            .into_iter()
-            .map(|n| n.to_lowercase())
-            .collect();
         let handoff = self.handoff.get();
         for n in 1..=MAX_DUPLICATES {
             let name = if n == 1 {
@@ -1112,7 +1501,7 @@ impl Queue {
             } else {
                 format!("{name} ({n})")
             };
-            if taken.contains(&name.to_lowercase()) {
+            if self.db.has_child_named(parent.id, &name).await? {
                 continue;
             }
             if let Some(handoff) = handoff
@@ -1152,7 +1541,7 @@ fn tree(
         };
         let mut parent = 0;
         for depth in 1..=parents.len() {
-            let key: Vec<String> = parents[..depth].iter().map(|p| p.to_lowercase()).collect();
+            let key: Vec<String> = parents[..depth].iter().map(|p| fold(p)).collect();
             parent = if let Some(&at) = dirs.get(&key) {
                 at
             } else {
@@ -1164,7 +1553,9 @@ fn tree(
         }
         let kind = match output.meta {
             infinidysk_core::FileMeta::Nzb(_) => ItemKind::NzbFile,
-            infinidysk_core::FileMeta::Multipart(_) => ItemKind::Multipart,
+            infinidysk_core::FileMeta::Multipart(_) | infinidysk_core::FileMeta::Sliced(_) => {
+                ItemKind::Multipart
+            }
         };
         let mut item = Item::child(&items[parent], file, kind)?;
         let id = BlobId::new();
@@ -1246,6 +1637,279 @@ fn history(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use infinidysk_db::{Db, now_ms};
+    use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_testkit::{LoopbackServer, post};
+
+    use super::{Queue, Submission};
+
+    /// A queue importing from a loopback server holding one small posted file, its NZB and
+    /// a count of results told to the import observer.
+    async fn fixture() -> (LoopbackServer, Arc<Queue>, Vec<u8>, Arc<AtomicUsize>) {
+        let articles = post("c", "Clip.mkv", &[7; 4000], 1000);
+        let mut xml = String::from("<nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">");
+        xml.push_str("<groups><group>a.b</group></groups><segments>");
+        for (i, a) in articles.iter().enumerate() {
+            let number = i + 1;
+            let id = &a.message_id;
+            write!(
+                xml,
+                "<segment bytes=\"1100\" number=\"{number}\">{id}</segment>"
+            )
+            .unwrap();
+        }
+        xml.push_str("</segments></file></nzb>");
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 5,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            key: "p0".to_owned(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-queue-{}.sqlite",
+            infinidysk_core::ItemId::new()
+        ));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let observed = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Queue::new(db, Arc::new(client)).with_import_observer({
+            let observed = Arc::clone(&observed);
+            move |_, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        (server, queue, xml.into_bytes(), observed)
+    }
+
+    const JOB: Submission<'static> = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_between_reading_and_claiming_a_job_fetches_and_records_nothing() {
+        let (server, queue, xml, observed) = fixture().await;
+        let job = JOB;
+        let id = queue.enqueue(&job, &xml).await.unwrap();
+
+        // The steps of `claim`, with the removal sent after its read.
+        let serial = queue.serial.lock().await;
+        let job = queue.db.next_jobs(now_ms(), 1).await.unwrap().remove(0);
+        assert_eq!(job.id, id);
+        let removing = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.remove_job(id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!removing.is_finished(), "the removal waits for the claim");
+        let running = queue.activate(job.id);
+        drop(serial);
+        assert!(removing.await.unwrap().unwrap());
+        assert!(running.removed.is_cancelled());
+
+        queue.process(job, running).await;
+        assert!(queue.active().is_empty(), "the slot is free");
+        assert_eq!(server.body_commands(), 0, "no article fetched");
+        assert_eq!(queue.db.queue().await.unwrap().len(), 0, "not queued");
+        assert_eq!(queue.db.history().await.unwrap().len(), 0, "no history");
+        assert_eq!(observed.load(Ordering::Relaxed), 0, "nothing to tell");
+        assert!(
+            queue
+                .db
+                .item_by_path("/content/tv/job")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_diagnostic_hold_stops_claims_only_until_dropped() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.expect("idle queue");
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_none(),
+            "one hold at a time"
+        );
+
+        // Submitting, pausing and resuming work as usual; nothing starts.
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        queue.set_paused(true).await.unwrap();
+        queue.set_paused(false).await.unwrap();
+        assert!(!queue.is_paused());
+        assert!(!queue.process_next().await, "held");
+        assert_eq!(queue.db.queue().await.unwrap()[0].id, id, "still queued");
+
+        drop(hold);
+        assert!(queue.process_next().await, "claims again once dropped");
+        assert_eq!(queue.db.history().await.unwrap()[0].0.id, id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_leaves_the_stored_pause_as_the_user_set_it() {
+        let (_server, queue, xml, _) = fixture().await;
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        queue.set_paused(true).await.unwrap();
+        let hold = queue
+            .try_hold_for_diagnostic()
+            .await
+            .expect("due work waits for the pause anyway");
+        drop(hold);
+        assert!(queue.is_paused());
+        let stored = queue.db.config().await.unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|(k, v)| k == super::PAUSED_KEY && v == "true")
+        );
+        assert!(!queue.process_next().await, "still paused");
+
+        // Resumed during a hold: the job waits for the hold, then starts.
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.set_paused(false).await.unwrap();
+        assert!(!queue.process_next().await);
+        drop(hold);
+        assert!(queue.process_next().await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn due_work_gets_its_turn_between_holds() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        drop(hold);
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_none(),
+            "the job that came due during the hold goes first"
+        );
+        assert!(queue.process_next().await);
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_some(),
+            "idle again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_import_refuses_the_hold_and_finishes_unhindered() {
+        let (server, queue, xml, observed) = fixture().await;
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        let (job, running) = queue.claim().await.unwrap();
+        assert!(queue.try_hold_for_diagnostic().await.is_none());
+
+        queue.process(job, running).await;
+        assert!(server.body_commands() > 0);
+        assert_eq!(queue.db.history().await.unwrap()[0].0.id, id);
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+        assert!(queue.try_hold_for_diagnostic().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_that_read_its_job_first_refuses_the_hold() {
+        let (_server, queue, xml, _) = fixture().await;
+        queue.enqueue(&JOB, &xml).await.unwrap();
+
+        // The steps of `claim`, with the hold asked for after its read.
+        let serial = queue.serial.lock().await;
+        let job = queue.db.next_jobs(now_ms(), 1).await.unwrap().remove(0);
+        let holding = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.try_hold_for_diagnostic().await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!holding.is_finished(), "the hold waits for the claim");
+        let _running = queue.activate(job.id);
+        drop(serial);
+        assert!(!holding.await.unwrap(), "refused: an import is active");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_taken_first_refuses_a_claim_for_work_queued_after_it() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        assert!(queue.claim().await.is_none());
+        assert!(queue.active().is_empty(), "nothing claimed");
+        drop(hold);
+        assert!(queue.claim().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_hold_request_leaves_no_hold() {
+        let (_server, queue, xml, _) = fixture().await;
+        let serial = queue.serial.lock().await;
+        let asked =
+            tokio::time::timeout(Duration::from_millis(50), queue.try_hold_for_diagnostic()).await;
+        assert!(asked.is_err(), "waits for the claim lock");
+        drop(serial);
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        assert!(queue.claim().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_hold_wakes_the_dispatcher() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        let dispatcher = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.run().await }
+        });
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(queue.active().is_empty(), "held");
+        assert!(
+            queue.db.history().await.unwrap().is_empty(),
+            "nothing imported"
+        );
+
+        // Well inside the dispatcher's idle poll, so only the wake-up can start it.
+        drop(hold);
+        let imported = tokio::time::timeout(super::POLL / 2, async {
+            loop {
+                if queue
+                    .db
+                    .history()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(h, _)| h.id == id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        dispatcher.abort();
+        assert!(
+            imported.is_ok(),
+            "the job imported soon after the hold ended"
+        );
+    }
+
     #[test]
     fn backoff_doubles_to_fifteen_minutes_then_stays() {
         let minutes: Vec<i64> = [0, 1, 2, 3, 4, 5, u32::MAX]

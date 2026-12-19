@@ -1,7 +1,8 @@
+import i18n from "../i18n";
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { api, body, type Schemas } from "../api/client";
-import { useSettings, useSaveSettings } from "../settings";
+import { useSettings, usePatchSettings } from "../settings";
 import { Failure, Field, Loading, Locked, SettingsPanel, Toggle } from "../ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,15 +15,15 @@ export function PrefetchPanel({
   section?: "all" | "activity" | "predictions" | "settings";
 }) {
   const view = useSettings();
-  const save = useSaveSettings();
+  const save = usePatchSettings();
   const [budget, setBudget] = useState<string | null>(null);
   const [wireBudget, setWireBudget] = useState<string | null>(null);
   const settings = useMutation({
     mutationFn: async (change: Partial<Schemas["PrefetchSettings"]>) => {
       const latest = await body(api.GET("/api/v1/settings"));
       await save.mutateAsync({
-        ...latest.settings,
-        prefetch: { ...latest.settings.prefetch, ...change },
+        revision: latest.revision,
+        changes: { prefetch: { ...latest.settings.prefetch, ...change } },
       });
     },
   });
@@ -35,17 +36,12 @@ export function PrefetchPanel({
     <div className="space-y-6">
       {(section === "all" || section === "settings") && (
         <>
-          <SettingsPanel title="Smart Prefetch settings">
-            <p className="text-muted-foreground text-sm">
-              Keeps verified blocks in the same native cache used by playback.
-              Jobs survive restarts. Plex predictions can add verified current
-              and next files.
-            </p>
+          <SettingsPanel title={i18n.t("prefetch.smart_prefetch_settings")}>
+            <p className="text-muted-foreground text-sm">{i18n.t("prefetch.keeps_verified_blocks_in_the_same_native")}{" "}</p>
             <Toggle
               id="prefetch-enabled"
               label={
-                <>
-                  Enable warming <Locked locked={locked("prefetch.enabled")} />
+                <>{i18n.t("prefetch.enable_warming")}{" "}<Locked locked={locked("prefetch.enabled")} />
                 </>
               }
               checked={value.enabled ?? false}
@@ -54,8 +50,8 @@ export function PrefetchPanel({
             />
             <Field
               id="prefetch-budget"
-              label="Daily fill allowance (GB)"
-              hint="Attempted media-block fills, including failed or interrupted attempts. Article overfetch and network overhead are excluded. Resets at midnight UTC; cached blocks use no allowance."
+              label={i18n.t("prefetch.daily_fill_allowance_gb")}
+              hint={i18n.t("prefetch.attempted_media_block_fills_including_failed_or")}
             >
               <Input
                 id="prefetch-budget"
@@ -90,13 +86,11 @@ export function PrefetchPanel({
                   { onSuccess: () => setBudget(null) },
                 )
               }
-            >
-              Apply allowance
-            </Button>
+            >{i18n.t("prefetch.apply_allowance")}{" "}</Button>
             <Field
               id="prefetch-wire-budget"
-              label="Daily provider response allowance (GB)"
-              hint="Reserves credits before reading warming responses, including framing and abandoned drains. Measured after TLS; login and TCP/TLS buffering are excluded. Unused reservations can remain charged after interruption or restart. Cached playback uses no credits."
+              label={i18n.t("prefetch.daily_provider_response_allowance_gb")}
+              hint={i18n.t("prefetch.reserves_credits_before_reading_warming_responses_including")}
             >
               <Input
                 id="prefetch-wire-budget"
@@ -134,13 +128,11 @@ export function PrefetchPanel({
                   { onSuccess: () => setWireBudget(null) },
                 )
               }
-            >
-              Apply provider allowance
-            </Button>
+            >{i18n.t("prefetch.apply_provider_allowance")}{" "}</Button>
             <Field
               id="prefetch-connections"
-              label="Warming connection floor"
-              hint="1 to 8 articles under transfer pressure. When capacity is free, the bounded window can grow to 128 with a target reserve of 25% of provider capacity. The floor can exceed that reserve on small pools. New scheduling shrinks under pressure; replies already sent may finish. Foreground seeks still interrupt warming."
+              label={i18n.t("prefetch.warming_connection_floor")}
+              hint={i18n.t("prefetch.1_to_8_articles_under_transfer_pressure")}
             >
               <Input
                 id="prefetch-connections"
@@ -164,17 +156,14 @@ export function PrefetchPanel({
             </Field>
             {settings.error && <Failure error={settings.error} />}
             {!view.data.settings.native_cache.enabled && (
-              <p className="text-sm text-muted-foreground">
-                Enable and configure the native cache before starting warming.
-              </p>
+              <p className="text-sm text-muted-foreground">{i18n.t("prefetch.enable_and_configure_the_native_cache_before")}{" "}</p>
             )}
           </SettingsPanel>
-          <SettingsPanel title="Finish watched files">
+          <SettingsPanel title={i18n.t("prefetch.finish_watched_files")}>
             <Toggle
               id="finish-watched"
               label={
-                <>
-                  Finish caching watched files{" "}
+                <>{i18n.t("prefetch.finish_caching_watched_files")}{" "}
                   <Locked locked={locked("prefetch.finish_watched.enabled")} />
                 </>
               }
@@ -188,13 +177,8 @@ export function PrefetchPanel({
                 })
               }
             />
-            <p className="text-sm text-muted-foreground">
-              Queues a complete current source after foreground playback serves
-              the selected share for at least two minutes and 67 MB. Repeated
-              status polling and seek positions do not count as served bytes.
-              Cached playback counts; fast scans do not qualify.
-            </p>
-            <Field id="finish-watched-percent" label="Minimum served share (%)">
+            <p className="text-sm text-muted-foreground">{i18n.t("prefetch.queues_a_complete_current_source_after_foreground")}{" "}</p>
+            <Field id="finish-watched-percent" label={i18n.t("prefetch.minimum_served_share")}>
               <Input
                 id="finish-watched-percent"
                 type="number"

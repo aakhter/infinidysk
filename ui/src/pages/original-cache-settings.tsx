@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import type { Schemas } from "../api/client";
 import { Failure, Field, Locked, Toggle } from "../ui";
 import { Button } from "@/components/ui/button";
@@ -44,7 +45,7 @@ export function OriginalCacheSettings({
     if (value) onChange({ ...value, ...change });
   };
   return (
-    <section aria-label="Existing cache settings" className="space-y-5">
+    <section aria-label={i18n.t("original_cache_settings.existing_cache_settings")} className="space-y-5">
       <div className="overflow-hidden rounded-lg border bg-card">
         <div className="flex flex-wrap items-start justify-between gap-3 p-4">
           <div className="flex min-w-0 gap-3">
@@ -53,11 +54,8 @@ export function OriginalCacheSettings({
               className="mt-0.5 size-5 shrink-0 text-muted-foreground"
             />
             <div className="space-y-1">
-              <h3 className="text-sm font-medium">Existing cache storage</h3>
-              <p className="max-w-xl text-xs text-muted-foreground">
-                Use the same folders and catalogue as v1. Existing media stays
-                in place.
-              </p>
+              <h3 className="text-sm font-medium">{i18n.t("original_cache_settings.existing_cache_storage")}</h3>
+              <p className="max-w-xl text-xs text-muted-foreground">{i18n.t("original_cache_settings.use_the_same_folders_and_catalogue_as")}{" "}</p>
             </div>
           </div>
           {value && (
@@ -76,8 +74,7 @@ export function OriginalCacheSettings({
           <Toggle
             id="legacy-cache-configured"
             label={
-              <>
-                Use existing v1 cache <Locked locked={disabled} />
+              <>{i18n.t("original_cache_settings.use_existing_v1_cache")}{" "}<Locked locked={disabled} />
               </>
             }
             checked={!!value}
@@ -94,8 +91,8 @@ export function OriginalCacheSettings({
             <>
               <Toggle
                 id="legacy-compatible-write"
-                label="Enable compatible writes"
-                hint="Writes verified blocks in the existing v1 format. Select folders and review their quotas before saving. Existing blocks are retained."
+                label={i18n.t("original_cache_settings.enable_compatible_writes")}
+                hint={i18n.t("original_cache_settings.writes_verified_blocks_in_the_existing_v1")}
                 checked={!!value.write}
                 disabled={disabled}
                 onChange={(enabled) =>
@@ -113,7 +110,7 @@ export function OriginalCacheSettings({
         <>
           <div
             className="grid grid-cols-2 gap-3 xl:grid-cols-4"
-            aria-label="Cache storage summary"
+            aria-label={i18n.t("original_cache_settings.cache_storage_summary")}
           >
             {[
               [
@@ -152,13 +149,8 @@ export function OriginalCacheSettings({
           <section aria-labelledby="cache-folders-title" className="space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h3 id="cache-folders-title" className="text-sm font-medium">
-                  Cache folders
-                </h3>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Running usage with configured capacity, placement and
-                  retention.
-                </p>
+                <h3 id="cache-folders-title" className="text-sm font-medium">{i18n.t("original_cache_settings.cache_folders")}{" "}</h3>
+                <p className="mt-1 text-xs text-muted-foreground">{i18n.t("original_cache_settings.running_usage_with_configured_capacity_placement_and")}{" "}</p>
               </div>
               <Button
                 type="button"
@@ -168,14 +160,10 @@ export function OriginalCacheSettings({
                 onClick={() =>
                   patch({ folders: [...value.folders, { id: "", path: "" }] })
                 }
-              >
-                Add existing folder
-              </Button>
+              >{i18n.t("original_cache_settings.add_existing_folder")}{" "}</Button>
             </div>
             {value.folders.length === 0 && (
-              <p className="rounded-lg border border-dashed p-5 text-sm text-muted-foreground">
-                Add an existing folder using its registered ID and payload path.
-              </p>
+              <p className="rounded-lg border border-dashed p-5 text-sm text-muted-foreground">{i18n.t("original_cache_settings.add_an_existing_folder_using_its_registered")}{" "}</p>
             )}
             {value.folders.map((folder, index) => {
               const write = value.write?.folders.find(
@@ -235,7 +223,7 @@ export function OriginalCacheSettings({
                             ? bytes(live.allocated_bytes)
                             : "Usage unavailable"}
                         </span>
-                        {limit != null && <> / {bytes(limit)} quota</>}
+                        {limit != null && <> / {bytes(limit)}{" "}{i18n.t("original_cache_settings.quota")}</>}
                       </p>
                       <span className="text-muted-foreground">
                         {live
@@ -250,10 +238,8 @@ export function OriginalCacheSettings({
                       />
                     )}
                     {write && (
-                      <p className="text-xs text-muted-foreground">
-                        Priority {write.priority} · keep{" "}
-                        {bytes(write.min_free_bytes)} free
-                      </p>
+                      <p className="text-xs text-muted-foreground">{i18n.t("original_cache_settings.priority")}{" "}{write.priority}{" "}{i18n.t("original_cache_settings.keep")}{" "}
+                        {bytes(write.min_free_bytes)}{" "}{i18n.t("original_cache_settings.free")}{" "}</p>
                     )}
                   </div>
                   <details className="group/folder border-t bg-muted/20">
@@ -261,14 +247,13 @@ export function OriginalCacheSettings({
                       <ChevronRight
                         aria-hidden="true"
                         className="size-3.5 shrink-0 transition-transform group-open/folder:rotate-90"
-                      />
-                      Configure {folder.id || `original folder ${index + 1}`}
+                      />{i18n.t("original_cache_settings.configure")}{" "}{folder.id || `original folder ${index + 1}`}
                     </summary>
                     <div className="space-y-3 border-t p-4">
                       {value.write && (
                         <Toggle
                           id={`legacy-write-${index}`}
-                          label="Allow compatible writes to this folder"
+                          label={i18n.t("original_cache_settings.allow_compatible_writes_to_this_folder")}
                           disabled={disabled}
                           checked={!!write}
                           onChange={(enabled) =>
@@ -296,7 +281,7 @@ export function OriginalCacheSettings({
                       {write && (
                         <>
                           <div className="grid gap-4 sm:grid-cols-3">
-                            <Field label="Quota (GB)">
+                            <Field label={i18n.t("original_cache_settings.quota_gb")}>
                               <Input
                                 aria-label={`Original folder ${index + 1} quota`}
                                 type="number"
@@ -311,7 +296,7 @@ export function OriginalCacheSettings({
                                 }
                               />
                             </Field>
-                            <Field label="Keep free (GB)">
+                            <Field label={i18n.t("original_cache_settings.keep_free_gb")}>
                               <Input
                                 aria-label={`Original folder ${index + 1} reserve`}
                                 type="number"
@@ -327,7 +312,7 @@ export function OriginalCacheSettings({
                                 }
                               />
                             </Field>
-                            <Field label="Placement priority">
+                            <Field label={i18n.t("original_cache_settings.placement_priority")}>
                               <Input
                                 aria-label={`Original folder ${index + 1} priority`}
                                 type="number"
@@ -341,8 +326,8 @@ export function OriginalCacheSettings({
                           </div>
                           <Toggle
                             id={`legacy-eviction-${index}`}
-                            label="Allow eviction"
-                            hint="Permits policy and confirmed manual removal of unpinned, inactive cached copies."
+                            label={i18n.t("original_cache_settings.allow_eviction")}
+                            hint={i18n.t("original_cache_settings.permits_policy_and_confirmed_manual_removal_of")}
                             checked={!!write.eviction}
                             disabled={disabled}
                             onChange={(enabled) =>
@@ -392,13 +377,11 @@ export function OriginalCacheSettings({
                         </>
                       )}
                       <details className="border-t pt-3">
-                        <summary className="cursor-pointer text-xs font-medium">
-                          Folder identity and paths
-                        </summary>
+                        <summary className="cursor-pointer text-xs font-medium">{i18n.t("original_cache_settings.folder_identity_and_paths")}{" "}</summary>
                         <div className="mt-4 space-y-4">
                           <Field
-                            label="Registered folder ID"
-                            hint="Use the existing catalogue identity, not a new name."
+                            label={i18n.t("original_cache_settings.registered_folder_id")}
+                            hint={i18n.t("original_cache_settings.use_the_existing_catalogue_identity_not_a")}
                           >
                             <Input
                               className="font-mono"
@@ -423,7 +406,7 @@ export function OriginalCacheSettings({
                               }}
                             />
                           </Field>
-                          <Field label="Existing payload path">
+                          <Field label={i18n.t("original_cache_settings.existing_payload_path")}>
                             <Input
                               className="font-mono"
                               aria-label={`Original folder ${index + 1} path`}
@@ -442,8 +425,8 @@ export function OriginalCacheSettings({
                           </Field>
                           {folder.owner_lock_path != null && (
                             <Field
-                              label="Owner lock path"
-                              hint="An optional writable bind of the same owner inode for read-only NFS mounts."
+                              label={i18n.t("original_cache_settings.owner_lock_path")}
+                              hint={i18n.t("original_cache_settings.an_optional_writable_bind_of_the_same")}
                             >
                               <Input
                                 aria-label={`Original folder ${index + 1} owner lock`}
@@ -487,9 +470,7 @@ export function OriginalCacheSettings({
                               : null,
                           })
                         }
-                      >
-                        Remove folder from configuration
-                      </Button>
+                      >{i18n.t("original_cache_settings.remove_folder_from_configuration")}{" "}</Button>
                     </div>
                   </details>
                 </article>
@@ -497,19 +478,15 @@ export function OriginalCacheSettings({
             })}
           </section>
           <details className="rounded-lg border bg-card">
-            <summary className="cursor-pointer p-4 text-sm font-medium">
-              Storage and write settings
-              <span className="mt-1 block text-xs font-normal text-muted-foreground">
-                Catalogue location and layout for new cache entries.
-              </span>
+            <summary className="cursor-pointer p-4 text-sm font-medium">{i18n.t("original_cache_settings.storage_and_write_settings")}{" "}<span className="mt-1 block text-xs font-normal text-muted-foreground">{i18n.t("original_cache_settings.catalogue_location_and_layout_for_new_cache")}{" "}</span>
             </summary>
             <div className="space-y-4 border-t p-4">
               <div>
                 <div className="space-y-3">
                   <Field
                     id="legacy-metadata"
-                    label="Original metadata directory"
-                    hint="Contains catalogue.db and repair-revisions.db."
+                    label={i18n.t("original_cache_settings.original_metadata_directory")}
+                    hint={i18n.t("original_cache_settings.contains_catalogue_db_and_repair_revisions_db")}
                   >
                     <Input
                       className="font-mono"
@@ -523,11 +500,11 @@ export function OriginalCacheSettings({
               </div>
               {value.write && (
                 <Field
-                  label="Chunk size (MB)"
-                  hint="Zero keeps sparse files. Existing entries retain their layout."
+                  label={i18n.t("original_cache_settings.chunk_size_mb")}
+                  hint={i18n.t("original_cache_settings.zero_keeps_sparse_files_existing_entries_retain")}
                 >
                   <Input
-                    aria-label="Original cache chunk size"
+                    aria-label={i18n.t("original_cache_settings.original_cache_chunk_size")}
                     type="number"
                     min={0}
                     max={256}
@@ -550,15 +527,11 @@ export function OriginalCacheSettings({
             <Link
               className="text-primary underline underline-offset-4"
               to="/native-cache?tab=files"
-            >
-              View cached files
-            </Link>
+            >{i18n.t("original_cache_settings.view_cached_files")}{" "}</Link>
             <Link
               className="text-primary underline underline-offset-4"
               to="/native-cache?tab=diagnostics"
-            >
-              Storage diagnostics
-            </Link>
+            >{i18n.t("original_cache_settings.storage_diagnostics")}{" "}</Link>
           </div>
         </>
       )}

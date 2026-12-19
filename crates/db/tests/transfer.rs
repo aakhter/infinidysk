@@ -1,21 +1,35 @@
 //! The SQLite → PostgreSQL copy. Tests that need a server run when
 //! `INFINIDYSK_TEST_POSTGRES_URL` points at one whose user may create databases.
 
-use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
+use infinidysk_core::{
+    BlobId, ByteRange, ItemId, ItemKind, JobId, PatchId,
+    repair::{Patch, Source as Posted},
+};
 use infinidysk_db::transfer::{self, Capture, PgConnection};
 use infinidysk_db::{
-    Conversion, Db, Handoff, HealthCheck, HealthResult, HistoryEntry, Item, JobStatus, QueueEntry,
-    Repair,
+    Blocklisted, Conversion, Db, Handoff, HealthCheck, HealthResult, HealthState, HealthStatus,
+    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    repair::Owner,
+    repair_bucket::{Mode, Object, RecoverySaved},
 };
 use sqlx::{AssertSqlSafe, SqlitePool};
 use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 38] = [
+const ALL: &[&str] = &[
     "blobs",
+    "repair_patches",
+    "repair_patch_copies",
+    "repair_bucket",
+    "repair_bucket_sets",
+    "repair_bucket_recovery",
+    "repair_bucket_inventory",
     "items",
     "queue",
+    "repair_jobs",
+    "repair_coverage",
+    "legacy_repair_articles",
     "history",
     "health_checks",
     "media_probes",
@@ -23,6 +37,11 @@ const ALL: [&str; 38] = [
     "rejected_articles",
     "arr_refresh",
     "search_reservations",
+    "replacement_attempts",
+    "replacement_media",
+    "replacement_results",
+    "replacement_imports",
+    "replacement_reports",
     "arr_owners",
     "arr_events",
     "config",
@@ -51,6 +70,7 @@ const ALL: [&str; 38] = [
     "library_scan_links",
     "migration_submissions",
     "legacy_repair_holds",
+    "unlinked_files",
 ];
 
 struct Sqlite {
@@ -151,6 +171,9 @@ struct Seeded {
     file: Item,
     meta: BlobId,
     history: JobId,
+    /// A queued import waiting for `waiting`, its PAR2 repair.
+    queued: JobId,
+    waiting: uuid::Uuid,
 }
 
 /// One row or more in every table.
@@ -179,9 +202,93 @@ async fn seed(s: &Sqlite) -> Seeded {
     )
     .await
     .expect("insert");
+    let repairing = HealthStatus {
+        state: HealthState::Repairing,
+        ..HealthStatus::default()
+    };
+    db.set_health(inner.id, &repairing, Recheck::None)
+        .await
+        .expect("health");
+    let marker = Blocklisted {
+        arr: uuid::Uuid::now_v7(),
+        since: 7,
+    };
+    assert!(
+        db.set_blocklisted(inner.id, Some(marker))
+            .await
+            .expect("marker")
+    );
+    let source = db
+        .repair_source(Owner::Item(file.id))
+        .await
+        .expect("source")
+        .expect("exists");
+    let patch = Patch {
+        id: PatchId::new(),
+        source: Posted {
+            set: [1; 16],
+            file: [2; 16],
+            range: ByteRange { start: 0, end: 3 },
+            file_length: 3,
+            message_id: Some("patch@loopback".into()),
+            part: None,
+            total: None,
+        },
+        sha256: [3; 32],
+    };
+    assert!(
+        db.publish_patches((), &source, &[patch])
+            .await
+            .expect("publish")
+    );
+    let bucket = db
+        .bind_repair_bucket([7; 32], "v1/marker/1", [8; 32], Mode::Active, 1)
+        .await
+        .expect("bind")
+        .expect("unbound");
+    let stored = |kind: &str| Object {
+        key: format!(
+            "{kind}x{}{}",
+            if kind == "v1/index/" { '/' } else { '.' },
+            "05".repeat(32)
+        ),
+        sha256: [5; 32],
+        encoded_bytes: 9,
+    };
+    let work = db
+        .pending_patch_copies(&bucket, None, 0, 1)
+        .await
+        .expect("pending");
+    assert!(
+        db.plan_patch_copy(&bucket, &work[0], &stored("v1/patch/"))
+            .await
+            .expect("plan")
+    );
+    assert!(
+        db.confirm_patch_copy(&bucket, &work[0], &stored("v1/patch/"), 2)
+            .await
+            .expect("confirm")
+    );
+    assert!(
+        db.save_bucket_index(&bucket, &source, [1; 16], 4, &stored("v1/index/"), 2)
+            .await
+            .expect("index")
+    );
+    assert_eq!(
+        db.save_bucket_recovery(&bucket, &source, [1; 16], 4, 0, &stored("v1/recovery/"), 2)
+            .await
+            .expect("recovery"),
+        RecoverySaved::Saved
+    );
+    assert!(
+        db.record_set_inventory(&bucket, &source, &[[1; 16], [9; 16]])
+            .await
+            .expect("inventory")
+    );
+    let queued = JobId::new();
     db.enqueue(
         &QueueEntry {
-            id: JobId::new(),
+            id: queued,
             created_at: 1,
             file_name: "job.nzb".into(),
             job_name: "job".into(),
@@ -236,7 +343,7 @@ async fn seed(s: &Sqlite) -> Seeded {
     .await
     .expect("health");
     db.request_media_probe(file.id, 5).await.expect("probe");
-    db.reject_release("release", &["<a@b>", "<c@d>"], i64::MAX / 2)
+    db.reject_release("release", &["<a@b>", "<c@d>"], 0, i64::MAX / 2)
         .await
         .expect("reject");
     s.exec("INSERT INTO arr_refresh (category, generation) VALUES ('movies', 1)")
@@ -247,6 +354,30 @@ async fn seed(s: &Sqlite) -> Seeded {
             .await
             .expect("reserve")
     );
+    // Another file this one replaced, so its outcome is reported once.
+    db.begin_replacement(
+        ItemId::new(),
+        "/movies/a.mkv",
+        instance,
+        "movie",
+        &[1],
+        false,
+        10,
+    )
+    .await
+    .expect("replacement");
+    db.link_replacement(instance, "movie", &[1], file.id, 11, "job")
+        .await
+        .expect("import");
+    // The first check of a file is kept for a late import.
+    db.report_replacement(
+        file.id,
+        HealthResult::Healthy,
+        |_| "passed".to_owned(),
+        file.created_at,
+    )
+    .await
+    .expect("replacement result");
     db.record_owner(instance, file.id, Some(7), "/tv/b.mkv", None)
         .await
         .expect("owner");
@@ -263,6 +394,9 @@ async fn seed(s: &Sqlite) -> Seeded {
     }])
     .await
     .expect("handoff");
+    db.note_unlinked(&[file.id], &[file.id], 5, 0)
+        .await
+        .expect("unlinked");
     db.put_conversion(&Conversion {
         source: "/library/x.mkv".into(),
         target: "/library/y.strm".into(),
@@ -299,6 +433,33 @@ INSERT INTO "library_scan_seen"("root","path") VALUES('/fixture-library','fixtur
 INSERT INTO "library_scan_links"("root","path","relative_path","group_name","item_id","pointer_hash","link_kind","video") VALUES('/fixture-library','fixture','fixture','fixture',X'{item}','fixture',1,1);
 INSERT INTO "migration_submissions"("intent","scope","payload_sha256","job_id","created_at") VALUES('fixture','fixture','fixture',X'{item}',1);
 INSERT INTO "legacy_repair_holds"("evidence_id","item_id","kind","payload","request_id","observed_at","resolved_at","proof","created_at") VALUES('fixture',NULL,'fixture','{{}}',NULL,1,NULL,NULL,1);"#,item=file.id.0.simple())).await;
+    db.request_par2(Owner::Item(file.id), false, 7)
+        .await
+        .expect("repair request");
+    db.claim_par2(7)
+        .await
+        .expect("claim with file coverage")
+        .expect("queued repair");
+    let waiting = db
+        .request_par2(Owner::Queue(queued), false, 8)
+        .await
+        .expect("import repair request")
+        .expect("import repair");
+    db.retry_job_after_par2(queued, waiting, 1_000, "Waiting for PAR2 repair.")
+        .await
+        .expect("park");
+    {
+        use sha2::{Digest as _, Sha256};
+        db.stage_legacy_repair(
+            &"A".repeat(64),
+            b"{}",
+            b"candidate",
+            &Sha256::digest(b"candidate"),
+            |_, _| true,
+        )
+        .await
+        .expect("legacy candidate");
+    }
     Seeded {
         dir,
         sub,
@@ -306,6 +467,8 @@ INSERT INTO "legacy_repair_holds"("evidence_id","item_id","kind","payload","requ
         file,
         meta,
         history,
+        queued,
+        waiting,
     }
 }
 
@@ -404,7 +567,7 @@ async fn sorted_ids(db: &Db) -> Vec<ItemId> {
 async fn copy_then_verify_matches() {
     let Some(pg) = Pg::create().await else { return };
     let s = Sqlite::open().await;
-    seed(&s).await;
+    let seeded = seed(&s).await;
     s.db.start_capture().await.expect("capture");
     let mut target = pg.target().await;
     let reports = std::sync::Mutex::new(Vec::new());
@@ -426,10 +589,43 @@ async fn copy_then_verify_matches() {
         s.db.config().await.expect("config")
     );
     assert_eq!(sorted_ids(&copy).await, sorted_ids(&s.db).await);
+    let health = |db: &Db| {
+        let db = db.clone();
+        async move {
+            let (_, status) = db
+                .health(seeded.inner.id)
+                .await
+                .expect("health")
+                .expect("exists");
+            status
+        }
+    };
+    let copied = health(&copy).await;
+    assert!(
+        copied.blocklisted.is_some(),
+        "the blocklist marker is copied"
+    );
+    assert_eq!(copied, health(&s.db).await);
     assert_eq!(
         copy.admin().await.expect("admin"),
         s.db.admin().await.expect("admin")
     );
+    // The import keeps its wait, and ending the repair on the copy ends it.
+    let retry_at = |db: &Db| {
+        let db = db.clone();
+        async move {
+            db.queue()
+                .await
+                .expect("queue")
+                .into_iter()
+                .find(|job| job.id == seeded.queued)
+                .expect("queued")
+                .retry_at
+        }
+    };
+    assert_eq!(retry_at(&copy).await, Some(1_000));
+    copy.cancel_par2(seeded.waiting, 9).await.expect("cancel");
+    assert_eq!(retry_at(&copy).await, None);
     copy.close().await;
     pg.drop().await;
     s.close().await;

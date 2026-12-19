@@ -67,6 +67,15 @@ impl Writer {
     /// A deadline never cancels deletion. The owned task retains admission,
     /// original ownership and the entry guard until physical and metadata work ends.
     pub async fn maintain(self: &Arc<Self>, context: Maintenance) -> Result<(), Error> {
+        self.maintain_with_timeout(context, Duration::from_secs(5))
+            .await
+    }
+
+    pub(super) async fn maintain_with_timeout(
+        self: &Arc<Self>,
+        context: Maintenance,
+        deadline: Duration,
+    ) -> Result<(), Error> {
         if !self.settings.folders.iter().any(|f| f.eviction.is_some()) {
             return Ok(());
         }
@@ -76,7 +85,7 @@ impl Writer {
         let writer = self.clone();
         let work =
             tokio::spawn(async move { writer.maintain_inner(&context, &mut pressure).await });
-        tokio::time::timeout(Duration::from_secs(5), work)
+        tokio::time::timeout(deadline, work)
             .await
             .map_err(|_| Error::Invalid("compatible eviction is still performing storage work"))?
             .map_err(|_| Error::Invalid("compatible eviction task failed"))?

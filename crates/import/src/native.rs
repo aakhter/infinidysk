@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use crate::apply::CsFile;
-use crate::csharp::{LongRange, MultipartFile};
+use crate::csharp::apply::CsFile;
+use crate::csharp::blobs::{LongRange, MultipartFile};
 
 /// Open only the original offline revision ledger. It is never created or upgraded.
 pub struct Ledger {
@@ -345,7 +345,7 @@ fn multipart_identity(file: &MultipartFile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::csharp;
+    use crate::csharp::blobs as csharp;
 
     #[test]
     fn streamed_provenance_hashes_the_full_input_after_a_short_parser_read() {

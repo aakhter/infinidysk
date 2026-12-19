@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::future::{Future, IntoFuture as _};
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::str::FromStr;
@@ -18,16 +19,17 @@ use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
 use infinidysk_nntp::{
-    Articles, Bandwidth, Client, Credentials, Downloads, Endpoint, Pool, PoolConfig, Provider,
-    TlsMode, Workload,
+    Articles, Bandwidth, Client, Credentials, Endpoint, Pool, PoolConfig, Provider, ProviderRoute,
+    Proxy, TlsMode, Workload,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
 use infinidysk_stream::{Budget, Cache, CacheConfig, DiskConfig, Fault};
-use infinidysk_vfs::{Tracing, Vfs};
+use infinidysk_vfs::{ReadVersion, Tracing, Vfs};
 use infinidysk_webdav::{Access, Auth as DavAuth, WebDav};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tower::Layer as _;
 use tracing::{info, warn};
@@ -37,6 +39,7 @@ use crate::arr::{Discovery, Probe};
 use crate::auth::{self, Auth};
 use crate::config::{self, ConfigStore, Settings, Tuning};
 use crate::metrics::{Metrics, Sources};
+use crate::notifications::Notifications;
 use crate::quota::Quotas;
 use crate::sab::{self, Sab};
 use crate::ui;
@@ -51,6 +54,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WARM_FLOOR: usize = 2;
 /// How long open responses (streams) get to finish once shutdown starts.
 const DRAIN: Duration = Duration::from_secs(5);
+/// Grace period after shutdown starts before stalled or trickling playback HTTP writes are
+/// cut, leaving room inside [`DRAIN`] for terminated playback connections to drop their
+/// readers while unrelated HTTP responses keep their full drain budget.
+const SHUTDOWN_WRITE_GRACE: Duration = Duration::from_secs(2);
 /// How often stale query planner statistics are refreshed, starting at startup.
 const OPTIMIZE_EVERY: Duration = Duration::from_hours(6);
 /// Where infinidysk keeps its files when `INFINIDYSK_CONFIG_DIR` is unset: the image's volume.
@@ -79,20 +86,28 @@ pub struct Boot {
     pub config_dir: std::path::PathBuf,
     /// The ffprobe binary for media analysis.
     pub ffprobe: String,
+    /// Serve the API browser at `/api/v1/docs`.
+    pub api_docs: bool,
 }
 
 impl Boot {
     /// `setting` is `INFINIDYSK_CONFIG_DIR` as [`config_dir_from_env`] checked it; it sets
     /// [`Self::home`] and [`Self::config_dir`]. Also reads `INFINIDYSK_LISTEN`,
-    /// `INFINIDYSK_DATABASE_URL` (default: the URL in `<home>/database.toml`, else
+    /// `INFINIDYSK_DATABASE_URL` or `INFINIDYSK_DATABASE_URL_FILE` (default: the URL in `<home>/database.toml`, else
     /// `<home>/infinidysk.sqlite`), `PUID`, `PGID`, `INFINIDYSK_TRACE_MINUTES`,
     /// `INFINIDYSK_METRICS_PATH` (default: `metrics.sqlite` in `config_dir`),
-    /// `INFINIDYSK_LOG_DIR` (default: `logs` in `config_dir`) and `INFINIDYSK_FFPROBE`
-    /// (default: `ffprobe` on `PATH`).
+    /// `INFINIDYSK_LOG_DIR` (default: `logs` in `config_dir`), `INFINIDYSK_FFPROBE`
+    /// (default: `ffprobe` on `PATH`) and `INFINIDYSK_API_DOCS` (default: `false`).
     pub fn from_env(setting: Option<&Path>) -> anyhow::Result<Self> {
-        let home = setting.map_or_else(|| DEFAULT_HOME.into(), Path::to_path_buf);
-        let (_, database_url, database_source) =
-            crate::database::select(std::env::var("INFINIDYSK_DATABASE_URL").ok(), &home)?;
+        check_env_is_text()?;
+        let home = home(setting);
+        let url = config::supplied_text(
+            "INFINIDYSK_DATABASE_URL",
+            std::env::var("INFINIDYSK_DATABASE_URL").ok(),
+            std::env::var("INFINIDYSK_DATABASE_URL_FILE").ok(),
+        )?;
+        let (_, database_url, database_source) = crate::database::select(url, &home)?;
+        check_url_parameters(&database_url, database_source)?;
         let beside = base_dir(setting, &database_url);
         Ok(Self {
             listen: listen_from_env()?,
@@ -106,8 +121,117 @@ impl Boot {
             gid: var("PGID", 1000)?,
             trace_minutes: var("INFINIDYSK_TRACE_MINUTES", 0)?,
             ffprobe: var("INFINIDYSK_FFPROBE", "ffprobe".to_owned())?,
+            api_docs: var("INFINIDYSK_API_DOCS", false)?,
         })
     }
+}
+
+/// Checks what this environment means for a fresh installation, as `infinidysk config
+/// validate`: the variables startup reads, the settings they give and each enabled
+/// provider's endpoint. Creates no folder, database, log or socket and connects nowhere;
+/// it does not see saved settings or check the database URL past its scheme and the
+/// names of its query parameters.
+pub fn validate_deployment() -> anyhow::Result<()> {
+    check_env_is_text()?;
+    let home = home_from_env()?;
+    let vars: Vec<(String, String)> = std::env::vars().collect();
+    let overrides = config::parse_overrides(vars.iter().cloned())?;
+    crate::auth::InitialAdmin::from_vars(&vars)?;
+    let url = config::supplied_text(
+        "INFINIDYSK_DATABASE_URL",
+        std::env::var("INFINIDYSK_DATABASE_URL").ok(),
+        std::env::var("INFINIDYSK_DATABASE_URL_FILE").ok(),
+    )?;
+    let known = |url: &str| {
+        ["sqlite:", "postgres:", "postgresql:"]
+            .iter()
+            .any(|scheme| url.starts_with(scheme))
+    };
+    if let Some(url) = &url {
+        if !known(url) {
+            return Err(config::Error::Input {
+                path: "INFINIDYSK_DATABASE_URL".to_owned(),
+                reason: "expected a sqlite: or postgres: URL",
+            }
+            .into());
+        }
+        check_url_parameters(url, crate::database::Source::Env)?;
+    }
+    listen_from_env()?;
+    var("PUID", 1000_u32)?;
+    var("PGID", 1000_u32)?;
+    var("INFINIDYSK_TRACE_MINUTES", 0_u32)?;
+    var("INFINIDYSK_API_DOCS", false)?;
+    let settings = config::fresh(&overrides, &home.join("cache").display().to_string())?;
+    check_endpoints(&settings.providers).map_err(anyhow::Error::from)
+}
+
+/// Refuses a PostgreSQL URL with a query parameter the driver would log, value and all,
+/// as a bad input: one line naming where the URL came from, never the URL.
+fn check_url_parameters(url: &str, source: crate::database::Source) -> Result<(), config::Error> {
+    if infinidysk_db::check_postgres_url(url).is_err() {
+        return Err(config::Error::Input {
+            path: match source {
+                crate::database::Source::Env => "INFINIDYSK_DATABASE_URL",
+                crate::database::Source::BootFile | crate::database::Source::Default => {
+                    "the URL in database.toml"
+                }
+            }
+            .to_owned(),
+            reason: "has a query parameter infinidysk does not support",
+        });
+    }
+    Ok(())
+}
+
+impl From<EndpointCheck> for anyhow::Error {
+    fn from(check: EndpointCheck) -> Self {
+        match check {
+            EndpointCheck::Host(error) => error.into(),
+            EndpointCheck::Other(error) => {
+                Self::from(error).context("configuring Usenet providers")
+            }
+        }
+    }
+}
+
+/// Why [`check_endpoints`] failed.
+pub(crate) enum EndpointCheck {
+    /// A provider's hostname is not a server name; the error names its setting.
+    Host(config::Error),
+    /// Building the endpoint failed for a reason that is not the settings.
+    Other(infinidysk_nntp::Error),
+}
+
+/// Builds each enabled provider's endpoint, as startup does, without connecting.
+/// `providers` must be resolved (see [`config::Provider::resolve`]).
+pub(crate) fn check_endpoints(providers: &[config::Provider]) -> Result<(), EndpointCheck> {
+    for (index, provider) in providers.iter().enumerate().filter(|(_, p)| p.enabled) {
+        match endpoint(provider, &ProviderRoute::default()) {
+            Ok(_) => {}
+            Err(infinidysk_nntp::Error::InvalidArgument(_)) => {
+                return Err(EndpointCheck::Host(config::Error::Input {
+                    path: format!("providers[{index}].hostname"),
+                    reason: "not a valid server name",
+                }));
+            }
+            Err(error) => return Err(EndpointCheck::Other(error)),
+        }
+    }
+    Ok(())
+}
+
+/// `std::env::vars` panics on a variable that is not UTF-8 and prints its value.
+fn check_env_is_text() -> Result<(), config::Error> {
+    for (name, value) in std::env::vars_os() {
+        if name.to_str().is_none() || value.to_str().is_none() {
+            return Err(config::Error::Input {
+                path: name.to_string_lossy().into_owned(),
+                reason: "must be valid UTF-8",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The base folder: `INFINIDYSK_CONFIG_DIR` (`setting`), else the folder of a `sqlite:`
@@ -146,7 +270,15 @@ fn prepare(dir: &Path) -> anyhow::Result<()> {
 
 /// [`Boot::home`] without creating or checking it, for `import-report`.
 pub fn home_from_env() -> anyhow::Result<PathBuf> {
-    Ok(config_dir_setting(config_dir_var()?.as_deref())?.unwrap_or_else(|| DEFAULT_HOME.into()))
+    Ok(home(
+        config_dir_setting(config_dir_var()?.as_deref())?.as_deref(),
+    ))
+}
+
+/// [`Boot::home`] for `INFINIDYSK_CONFIG_DIR` as [`config_dir_from_env`] checked it.
+#[must_use]
+pub fn home(setting: Option<&Path>) -> PathBuf {
+    setting.map_or_else(|| DEFAULT_HOME.into(), Path::to_path_buf)
 }
 
 /// The raw `INFINIDYSK_CONFIG_DIR`; a value that is not UTF-8 is an error, not unset.
@@ -154,11 +286,9 @@ fn config_dir_var() -> anyhow::Result<Option<String>> {
     match std::env::var("INFINIDYSK_CONFIG_DIR") {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(value)) => {
-            anyhow::bail!(
-                "INFINIDYSK_CONFIG_DIR must be valid UTF-8, not {}",
-                value.display()
-            )
+        // The value is left out: it may hold a secret.
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("INFINIDYSK_CONFIG_DIR must be valid UTF-8")
         }
     }
 }
@@ -171,7 +301,7 @@ fn config_dir_setting(value: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
     let dir = Path::new(value);
     // An empty value is not absolute either.
     if !dir.is_absolute() {
-        anyhow::bail!("INFINIDYSK_CONFIG_DIR must be an absolute path, not {value:?}");
+        anyhow::bail!("INFINIDYSK_CONFIG_DIR must be an absolute path");
     }
     Ok(Some(dir.to_path_buf()))
 }
@@ -227,141 +357,144 @@ pub enum Exit {
     /// The admin API asked for a restart, to apply settings read only at startup or a
     /// restore, or a restored database did not open and boot rolls it back.
     Restart,
+    /// The admin API asked to install a downloaded release. The plan is in the update
+    /// marker; see [`crate::update::swap`].
+    Update,
 }
 
+/// The PostgreSQL server could not be reached at startup, or would not take a connection
+/// yet. Nothing about this binary caused that, so a new version that meets it is not put
+/// back.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DatabaseUnreachable(String);
+
 /// Serves until `cancel` fires, then unmounts and closes the database.
-#[allow(clippy::significant_drop_tightening)] // False positive: `vfs` is moved into `WebDav`.
+///
+/// The body is one list of steps. The order of its statements is the start order and
+/// the stop order below. A startup step that fails returns its error at once and stops
+/// nothing that already runs; the process then ends.
+///
+/// # Start order
+///
+/// 1. `open`: the database, with a pending restore, the switch to PostgreSQL and the
+///    import of a C# install. It can end `serve` before anything else starts.
+/// 2. `load_settings`.
+/// 3. `start_providers`: provider usage and its task, the NNTP client, the saved repair
+///    articles, the task that keeps idle connections warm.
+/// 4. The database statistics task.
+/// 5. The segment cache.
+/// 6. The queue, restored, with its rules and categories. It does not run yet.
+/// 7. The virtual filesystem and the handoff writer.
+/// 8. The queue worker.
+/// 9. Health checks, then the playback damage recorder.
+/// 10. Read recording, then the FUSE mount (Linux, when it is on).
+/// 11. The task that saves read times, then metrics.
+/// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
+///     the SAB API, the Arr client.
+/// 13. Cleanup, the library, repairs (an experiment), the repair bucket connection (an
+///     experiment; it does not wait for the bucket), backups, maintenance, Arr discovery,
+///     the update check, the PostgreSQL migration worker.
+/// 14. The admin API and the routes, then the HTTP server.
+///
+/// # Stop order
+///
+/// `cancel` is the exit signal. When it fires, the HTTP server takes no new connection
+/// and lets open responses finish, and every task that holds `cancel` starts to end by
+/// itself: the mount task unmounts, and the usage, metrics, update, warm, statistics and
+/// repair tasks leave their loops. So the unmount starts with `cancel`, not at step 8.
+/// `serve` then does this, in this order:
+///
+/// 1. Wait for the HTTP server, at most `DRAIN` after `cancel`. As soon as `cancel` fires,
+///    active `WebDAV` / `/view` playback streams are cancelled and late playback opens are
+///    refused with 503; after `SHUTDOWN_WRITE_GRACE`, stalled or trickling socket writes
+///    are cut so their response bodies drop inside `DRAIN`. An unrelated response still
+///    open after `DRAIN` is not waited for; its connection task goes on until the response
+///    or the process ends.
+/// 2. Fire `cancel`, `WebDAV` shutdown and the write cutoff, because the server can also
+///    end without `cancel`.
+/// 3. Wait for the repair task, at most `DRAIN`; abort it after that.
+/// 4. Abort the queue worker, health checks, Arr discovery, cleanup, the library,
+///    maintenance, the update check, the warm task and the statistics task. An abort
+///    asks; nothing waits for these tasks to end.
+/// 5. Stop the PostgreSQL migration worker and wait for it.
+/// 6. Save the uses of the C# STRM key, at most `DRAIN`.
+/// 7. Wait for the metrics task, then for the usage task. Each writes once more.
+/// 8. Wait for the mount task (Linux). It ends when the unmount is done.
+/// 9. Seal tracked read sessions, verify none remains open, and save the last read times
+///    (clearing the recording marker only when every tracked read ended and saved cleanly),
+///    at most `DRAIN`.
+/// 10. Close the provider connections, at most `DRAIN`.
+/// 11. Close the database.
 pub async fn serve(
     listener: TcpListener,
     boot: &Boot,
     vars: impl IntoIterator<Item = (String, String)>,
     cancel: CancellationToken,
 ) -> anyhow::Result<Exit> {
-    // Startup retains several configuration snapshots; keep that state off caller stacks.
-    Box::pin(serve_inner(listener, boot, vars, cancel)).await
+    serve_with(listener, boot, vars, cancel, || {}).await
 }
+
+/// [`serve`], and calls `ready` once when startup is done: the database is open and
+/// migrated, the settings are loaded, the providers, the queue and sign-in have started,
+/// and the HTTP server is about to accept. A new version is then past the point where the
+/// old one comes back. The mount may still fail after it; that is no startup error.
+pub async fn serve_with(
+    listener: TcpListener,
+    boot: &Boot,
+    vars: impl IntoIterator<Item = (String, String)>,
+    cancel: CancellationToken,
+    ready: impl FnOnce() + Send,
+) -> anyhow::Result<Exit> {
+    // Box the startup state so callers can run on standard worker stacks.
+    Box::pin(serve_inner(listener, boot, vars, cancel, ready)).await
+}
+
 async fn serve_inner(
     listener: TcpListener,
     boot: &Boot,
     vars: impl IntoIterator<Item = (String, String)>,
     cancel: CancellationToken,
+    ready: impl FnOnce() + Send,
 ) -> anyhow::Result<Exit> {
-    let pending = crate::backup::boot::apply_pending(boot)?;
+    #[cfg(debug_assertions)]
+    crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
-    let default_cache_dir = boot.home.join("cache").display().to_string();
-    let db = match Db::connect(&boot.database_url).await {
-        Ok(db) => db,
-        Err(error) if pending.swapped() => {
-            let reason = format!("{:#}", anyhow::Error::from(error));
-            warn!(%reason, "the restored database did not open; putting the previous one back");
-            crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
-            return Ok(Exit::Restart);
-        }
-        Err(error) => return Err(anyhow::Error::from(error).context("opening the database")),
-    };
-    // Past `finish` a restore no longer rolls back, so its settings must load first.
-    if pending.swapped()
-        && let Err(error) =
-            ConfigStore::load_in(db.clone(), vars.iter().cloned(), default_cache_dir.clone()).await
-    {
-        db.close().await;
-        let reason = format!(
-            "{:#}",
-            anyhow::Error::from(error).context("loading settings")
-        );
-        warn!(%reason, "the restored database did not open; putting the previous one back");
-        crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
-        return Ok(Exit::Restart);
-    }
-    crate::backup::boot::finish(&db, boot, pending).await?;
-    let booted = crate::database::serve_cutover(
+    let Opened {
+        overrides,
+        initial_admin,
+        default_cache_dir,
+        replaced,
+        file,
+        cutover_error,
         listener,
         db,
-        boot,
-        &boot.home,
-        crate::database::LIMITS,
-        &cancel,
-    )
-    .await
-    .context("switching to PostgreSQL")?;
-    let (listener, db) = (booted.listener, booted.db);
-    if cancel.is_cancelled() {
-        db.close().await;
-        return Ok(Exit::Stopped);
-    }
-    let listener =
-        crate::upgrade::serve_import(listener, &db, &boot.config_dir, &default_cache_dir, &cancel)
-            .await
-            .context("serving the C# import")?;
-    if cancel.is_cancelled() {
-        db.close().await;
-        return Ok(Exit::Stopped);
-    }
-    crate::upgrade::stamp_migrated(&db, &boot.config_dir).await;
-    let mut store = ConfigStore::load_in(db.clone(), vars, default_cache_dir.clone())
+    } = match open(listener, boot, &vars, &cancel).await? {
+        ControlFlow::Continue(opened) => opened,
+        ControlFlow::Break(exit) => return Ok(exit),
+    };
+    crate::release_notes::record_version(&db)
         .await
-        .context("loading settings")?;
-    store
-        .generate_missing_secrets()
-        .await
-        .context("storing generated secrets")?;
-    crate::upgrade::keep_unowned_migrated(&db, &mut store).await;
-    crate::maintenance::schedule_dead_links(&db, &mut store).await;
-    let settings = store.settings().clone();
-    let config = Arc::new(RwLock::new(store));
-    infinidysk_core::enable_experiments(&settings.experiments);
-    let tuning = effective_tuning(&settings.performance, &default_cache_dir);
+        .context("recording the running version")?;
+    let (store, settings, tuning) = load_settings(&db, &overrides, &default_cache_dir).await?;
 
-    let quotas = Arc::new(
-        Quotas::load(db.clone())
-            .await
-            .context("loading provider usage")?,
-    );
-    quotas.configure(&settings.providers);
-    let quota_task = {
-        let quotas = Arc::clone(&quotas);
-        let cancel = cancel.clone();
-        tokio::spawn(async move { quotas.run(cancel).await })
-    };
-    let bandwidth = Arc::new(Bandwidth::new(download_limit(&settings)));
-    let client = Arc::new(Client::new(providers(
-        &settings.providers,
-        &quotas,
-        &bandwidth,
-    )?));
-    let warm_task = {
-        let client = Arc::clone(&client);
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(IDLE_TIMEOUT / 2);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    _ = tick.tick() => client.warm().await,
-                }
-            }
-        })
-    };
-    let optimize_task = {
-        let db = db.clone();
-        let cancel = cancel.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(OPTIMIZE_EVERY);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    () = cancel.cancelled() => break,
-                    _ = tick.tick() => {
-                        let _writing = db.write_permit().await;
-                        if let Err(error) = db.optimize().await {
-                            warn!(reason = %error, "could not refresh database statistics");
-                        }
-                    }
-                }
-            }
-        })
-    };
+    let Providers {
+        quotas,
+        quota_task,
+        bandwidth,
+        proxy,
+        client,
+        repairs,
+        warm_task,
+    } = start_providers(&db, &settings, boot, &cancel).await?;
+    let optimize_task = spawn_optimize(db.clone(), cancel.clone());
+    let now = infinidysk_db::now_ms();
+    // `cache_pins` skips expired rows and the pin monitor purges them later.
+    if let Err(error) = db.expire_cache_pins(now).await {
+        warn!(reason = %error, "could not remove expired cache pins at startup");
+    }
+    let pin_rows = db.cache_pins(now).await?;
+    let cache = build_cache(&tuning, &client, !pin_rows.is_empty()).await;
     let (native_cache, native_cache_error) = if settings.native_cache.enabled {
         let settings = settings.native_cache.clone();
         let opening = tokio::task::spawn_blocking(move || {
@@ -404,15 +537,10 @@ async fn serve_inner(
             info!("legacy native cache enabled for read-only in-place reuse");
         }
     }
-    let cache = Arc::new(Cache::new(
-        tuning.memory_cache_enabled,
-        u64::from(tuning.memory_cache_mb) * MB,
-    ));
-    cache.configure(&cache_config(&tuning)).await;
     // Existing repaired articles stay authoritative even without new attempts.
     // Creation is enabled by the separate background-repair workflow, not by cache
     // retention. A fresh default install does not create repair state here.
-    let repair_store = crate::repair::open(
+    let repair_store = crate::repair::fork::open(
         &boot.config_dir,
         db.clone(),
         Arc::clone(&cache),
@@ -421,74 +549,85 @@ async fn serve_inner(
     )
     .await?;
     if let Some(repairs) = &repair_store
-        && !client.set_repairs(repairs.clone())
+        && !client.set_fork_repairs(repairs.clone())
     {
         anyhow::bail!("the authoritative article repair source is already installed");
     }
 
-    {
-        // Imports read a release's first segments; playback usually starts there. A
-        // stream's abandoned read-ahead arrives anyway, and seeks often come back to it.
-        let cache = Arc::clone(&cache);
-        client.set_sink(Box::new(move |id, workload, body, drained, revision| {
-            if matches!(workload, Workload::Queue | Workload::Warm)
-                || (drained && workload == Workload::Stream)
-            {
-                cache.insert_revision(id, revision, body.data.clone());
-            }
-        }));
-    }
-    let queue = Arc::new(Queue::new(db.clone(), Arc::clone(&client)));
+    let notifications = Arc::new(Notifications::new(cancel.clone()));
+    notifications.configure(&settings.notification_destinations);
+    let queue_events = Arc::clone(&notifications);
+    let queue = Arc::new(
+        Queue::new(db.clone(), Arc::clone(&client)).with_import_observer(move |job, status| {
+            let event = match status {
+                infinidysk_db::JobStatus::Failed => config::NotificationEvent::ImportFailed,
+                infinidysk_db::JobStatus::Completed => config::NotificationEvent::ImportCompleted,
+            };
+            queue_events.emit(event, job.0);
+        }),
+    );
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
     db.set_nzb_retention_days(settings.queue.nzb_retention_days);
     let cleanup = Arc::new(Notify::new());
     set_rules(&queue, &settings);
+    // Subscribed before anything is added, so the first forget covers it.
+    let remote = if settings.rclone_rc.enabled {
+        Some((
+            crate::rclone_rc::RcClient::new(&settings.rclone_rc)?,
+            db.subscribe_listings(),
+        ))
+    } else {
+        None
+    };
     add_categories(&queue, &settings).await;
 
     let (arr_tx, arr_rx) = watch::channel(arr_instances(&settings.arr_instances));
     let (health_tx, health_rx) = watch::channel(health_settings(&settings.health));
-    let (fault_tx, mut fault_rx) = mpsc::unbounded_channel::<(ItemId, usize, Fault)>();
-    let vfs = Arc::new(
-        Vfs::new(
-            db.clone(),
-            Arc::clone(&client),
-            Budget::new(
-                usize::try_from(u64::from(tuning.read_ahead_memory_mb) * MB).unwrap_or(usize::MAX),
-            ),
-            u64::from(tuning.read_ahead_mb) * MB,
-            &settings.mount.dir,
-        )
-        .with_cache(Arc::clone(&cache))
-        .with_native_cache(native_cache)
-        .with_report(Arc::new(move |id, index, fault| {
-            // Fails only at shutdown, when nobody records damage anymore.
-            let _ = fault_tx.send((id, index, fault));
-        })),
+    let (fault_tx, fault_rx) = mpsc::unbounded_channel::<FaultReport>();
+    let vfs = build_vfs(
+        &db,
+        &client,
+        &cache,
+        native_cache,
+        &tuning,
+        &settings,
+        fault_tx,
     );
-    vfs.set_gap_tolerance(settings.health.degraded_tolerance);
+    let pins = crate::pins::Pins::restore(&cache, &vfs, pin_rows).await;
+    crate::metrics::warn_memory_budget(&tuning, settings.performance.preset);
     let handoff = Arc::new(crate::handoff::Writer::new(
         Arc::clone(&vfs),
         (boot.uid, boot.gid),
         &settings,
     ));
     queue.set_handoff(Arc::clone(&handoff) as _);
+    client.set_check_streaming({
+        let sessions = Arc::clone(vfs.sessions());
+        move || sessions.has_open()
+    });
     let analyzes = crate::probe::available(&boot.ffprobe).await;
-    queue.set_verifier(Arc::new(FirstCheck {
-        settings: health_rx.clone(),
-        analyzes,
-    }));
-    let worker = {
-        let queue = Arc::clone(&queue);
-        tokio::spawn(async move { queue.run().await })
-    };
+    let worker = start_worker(&queue, health_rx.clone(), analyzes);
+    let config = Arc::new(RwLock::new(store));
+    let sab =
+        Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
+    let discovery = Arc::new(
+        Discovery::new(
+            Arc::clone(&config),
+            Arc::clone(&sab.probes),
+            Arc::clone(&queue),
+        )
+        .context("building the Arr client")?,
+    );
+    let categories = Arc::clone(&discovery);
+    let health_events = Arc::clone(&notifications);
     let importing = {
         let queue = Arc::clone(&queue);
         move || !queue.active().is_empty()
     };
     let streaming = {
         let vfs = Arc::clone(&vfs);
-        move || !vfs.sessions().open().is_empty()
+        move || vfs.sessions().has_open()
     };
     if let Some(cache) = vfs.native_cache().cloned() {
         let vfs = Arc::clone(&vfs);
@@ -549,7 +688,7 @@ async fn serve_inner(
         move |id| vfs.sessions().open().iter().any(|s| s.item == id)
     };
     let par2_worker = if let Some(store) = &repair_store {
-        let worker = crate::repair::worker::Worker::load(
+        let worker = crate::repair::fork_worker::Worker::load(
             db.clone(),
             Arc::clone(&client),
             Arc::clone(&vfs),
@@ -566,8 +705,21 @@ async fn serve_inner(
     };
     let mut health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?
+        .with_action_observer(move |item, actionable| {
+            let event = if actionable {
+                config::NotificationEvent::ActionNeeded
+            } else {
+                config::NotificationEvent::HealthRecovered
+            };
+            health_events.emit(event, item.0);
+        })
+        .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder))
         .with_gates(importing.clone(), streaming.clone())
         .with_in_use(in_use)
+        .with_repair_delay({
+            let sessions = Arc::clone(vfs.sessions());
+            move |id, manual| sessions.repair_delay(id, manual)
+        })
         .with_read_gate({
             let vfs = Arc::clone(&vfs);
             move |id| {
@@ -583,7 +735,9 @@ async fn serve_inner(
             let (worker, config) = (worker.clone(), Arc::clone(&config));
             Box::pin(async move {
                 let policy = config.read().await.settings().health.par2;
-                if let Some(worker) = worker.upgrade() {
+                if !infinidysk_core::experiment("par2-repair")
+                    && let Some(worker) = worker.upgrade()
+                {
                     worker.offer(item.id, policy).await.map_err(|error| {
                         warn!(reason=%error, "local PAR2 admission deferred");
                         infinidysk_health::Error::Regrab("local PAR2 admission unavailable")
@@ -633,6 +787,9 @@ async fn serve_inner(
             })
         }));
     }
+    if infinidysk_core::experiment("par2-repair") {
+        health = health.with_par2();
+    }
     let health = Arc::new(health);
     if let Some(repairs) = &repair_store
         && !repairs.set_mutation_gate(health.mutation_gate())
@@ -654,7 +811,9 @@ async fn serve_inner(
                 tokio::select! { ()=cancel.cancelled()=>break, _=interval.tick()=>{} }
                 let health = config.read().await.settings().health.clone();
                 let mut policy = health.par2;
-                policy.enabled &= health.auto_repair;
+                // When the upstream publisher is active, finish reading back any
+                // fork journal but let that publisher admit new reconstructions.
+                policy.enabled &= health.auto_repair && !infinidysk_core::experiment("par2-repair");
                 if let Err(error) = worker.tick(policy, cancel.clone()).await {
                     warn!(reason=%error, "background PAR2 repair deferred");
                 }
@@ -684,43 +843,46 @@ async fn serve_inner(
     tokio::spawn(crate::upgrade::retry_skipped(
         db.clone(),
         boot.config_dir.clone(),
-        settings.clone(),
+        settings.as_ref().clone(),
         cancel.clone(),
     ));
     // Playback damage, batched per file so a broken stretch costs one blob rewrite.
-    tokio::spawn({
-        let health = Arc::clone(&health);
-        async move {
-            while let Some(first) = fault_rx.recv().await {
-                let mut files: HashMap<ItemId, (Vec<usize>, Vec<usize>)> = HashMap::new();
-                let mut next = Some(first);
-                while let Some((id, index, fault)) = next {
-                    let (missing, corrupt) = files.entry(id).or_default();
-                    match fault {
-                        Fault::Missing => missing.push(index),
-                        Fault::Corrupt => corrupt.push(index),
-                    }
-                    next = fault_rx.try_recv().ok();
-                }
-                for (id, (missing, corrupt)) in files {
-                    if let Err(error) = health.report(id, &missing, &corrupt).await {
-                        warn!(item = %id, reason = %error, "could not record playback damage");
-                    }
-                }
-            }
-        }
-    });
+    tokio::spawn(record_playback_damage(
+        fault_rx,
+        Arc::clone(&health),
+        db.clone(),
+    ));
     if !infinidysk_core::experiments().is_empty() {
         tracing::warn!(experiments = ?infinidysk_core::experiments(), "experiments on");
     }
-    if boot.trace_minutes > 0 {
-        info!(minutes = boot.trace_minutes, "tracing new reads");
-        vfs.sessions().set_tracing(Some(Tracing {
-            until: Instant::now() + Duration::from_secs(u64::from(boot.trace_minutes) * 60),
-            capacity: admin::TRACE_CAPACITY,
+    trace_reads(boot, &vfs);
+    let unread = crate::metrics::unread::Unread::load(&db, replaced)
+        .await
+        .context("loading read recording")?;
+    // Installed before FUSE mounts so the first lookup and delete see the experiment.
+    if infinidysk_core::experiment(crate::client_delete::EXPERIMENT) {
+        vfs.set_remover(crate::client_delete::remover(crate::client_delete::Parts {
+            db: db.clone(),
+            config: Arc::clone(&config),
+            discovery: Arc::clone(&discovery),
         }));
     }
+    // Installed before FUSE mounts so the first legacy symlink lookup resolves cleanly.
+    let (path_source, paths) = crate::upgrade::imported_paths(&db).await?;
+    let (imported_paths, imported_paths_saver) = paths.unzip();
+    if let Some(uses) = imported_paths {
+        vfs.set_legacy_paths(Some(uses));
+    }
     let fuse = fuse_enabled(settings.mount.fuse);
+    // Just before the first delivery path that serves reads: FUSE here, else `WebDAV`
+    // below. A start that stops earlier read nothing, so its recording marker must not
+    // cost the next start its floor.
+    if fuse {
+        unread
+            .record(&db)
+            .await
+            .context("starting read recording")?;
+    }
     let (mount_tx, mount_rx) = watch::channel(Err(if fuse {
         crate::healthcheck::MOUNTING.to_owned()
     } else {
@@ -729,18 +891,13 @@ async fn serve_inner(
     #[cfg(not(target_os = "linux"))]
     drop(mount_tx);
     #[cfg(target_os = "linux")]
+    let invalidator = Arc::new(infinidysk_mount::Invalidator::default());
+    #[cfg(target_os = "linux")]
     let mount = fuse.then(|| {
         tokio::spawn(infinidysk_mount::run(
             Arc::clone(&vfs),
-            infinidysk_mount::Config {
-                mount_dir: settings.mount.dir.clone().into(),
-                uid: boot.uid,
-                gid: boot.gid,
-                max_read: 1 << 20,
-                max_readahead: tuning.fuse_max_readahead_kb * 1000,
-                max_background: tuning.fuse_max_background,
-                epoch_times: settings.mount.epoch_times,
-            },
+            Arc::clone(&invalidator),
+            mount_config(&settings, &tuning, boot),
             mount_tx,
             cancel.clone(),
         ))
@@ -752,9 +909,15 @@ async fn serve_inner(
         fuse.then(|| settings.mount.dir.clone().into()),
         worker.abort_handle(),
     ));
+    let unread_saver = crate::metrics::unread::UnreadSaver::start(
+        db.clone(),
+        Arc::clone(&unread),
+        Arc::clone(vfs.sessions()),
+    );
     let metrics = Arc::new(Metrics::new(
         &boot.metrics_path,
         Sources {
+            notifications: Arc::clone(&notifications),
             client: Arc::clone(&client),
             vfs: Arc::clone(&vfs),
             queue: Arc::clone(&queue),
@@ -763,29 +926,42 @@ async fn serve_inner(
             maintenance: Arc::clone(&maintenance_live),
             mount: mount_rx.clone(),
         },
+        Arc::clone(&unread),
     ));
+    let sab = sab.with_metrics(Arc::clone(&metrics));
     let metrics_task = {
         let metrics = Arc::clone(&metrics);
         let cancel = cancel.clone();
         tokio::spawn(async move { metrics.run(cancel).await })
     };
 
-    let legacy_strm = crate::upgrade::legacy_strm(&db).await;
+    let (legacy_strm, legacy_strm_saver) = crate::upgrade::legacy_strm(&db).await.unzip();
+    let (altmount_strm, altmount_strm_saver) = crate::upgrade::altmount_strm(&db).await.unzip();
     let dav = Arc::new(WebDav {
         vfs: Arc::clone(&vfs),
         queue: Arc::clone(&queue),
         access: std::sync::RwLock::new(Access {
             legacy_strm,
+            altmount_strm,
             ..access(&settings)
         }),
     });
+    let updates = Arc::new(crate::update::Updates::new(settings.update.check));
     let live = Live {
+        notifications,
+        updates: Arc::clone(&updates),
         client: Arc::clone(&client),
         dav: Arc::clone(&dav),
         cache: Arc::clone(&cache),
         arr: arr_tx.clone(),
         health: health_tx,
-        providers: Mutex::new(settings.providers.clone()),
+        applied: Mutex::new(Box::new(Applied {
+            providers: settings.providers.clone(),
+            route: settings.network.provider_proxy.route().cloned(),
+            proxy,
+            limit: download_limit(&settings),
+            performance: settings.performance.clone(),
+        })),
         quotas,
         bandwidth,
         cleanup,
@@ -799,23 +975,10 @@ async fn serve_inner(
         native_cache_error,
         default_cache_dir,
         experiments: settings.experiments.clone(),
+        rclone_rc: settings.rclone_rc.clone(),
         handoff: Arc::clone(&handoff),
     };
-    let auth = Arc::new(
-        Auth::load(db.clone(), Arc::clone(&config))
-            .await
-            .context("loading the admin account")?,
-    );
-    let sab =
-        Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
-    let discovery = Arc::new(
-        Discovery::new(
-            Arc::clone(&config),
-            Arc::clone(&sab.probes),
-            Arc::clone(&queue),
-        )
-        .context("building the Arr client")?,
-    );
+    let auth = Auth::start(&db, &config, initial_admin).await?;
     let cleanup_task = tokio::spawn(crate::cleanup::run(
         db.clone(),
         Arc::clone(&live.cleanup),
@@ -826,6 +989,7 @@ async fn serve_inner(
     ));
     let library = Arc::new(
         crate::library::Library::load(crate::library::Parts {
+            path_source,
             db: db.clone(),
             vfs: Arc::clone(&vfs),
             handoff: Arc::clone(&handoff),
@@ -839,10 +1003,50 @@ async fn serve_inner(
     );
     let library_task = tokio::spawn(Arc::clone(&library).run());
     let catalogue_task = tokio::spawn(Arc::clone(&library).run_catalogue());
+    let repair_task = if infinidysk_core::experiment("par2-repair") {
+        let publisher = crate::repair::Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs))?;
+        #[cfg(target_os = "linux")]
+        let publisher = if fuse {
+            publisher.with_mount(invalidator)
+        } else {
+            publisher
+        };
+        Some(tokio::spawn(Arc::clone(&repairs).run(
+            Arc::clone(&client),
+            publisher,
+            Arc::clone(&health),
+            cancel.clone(),
+        )))
+    } else {
+        None
+    };
+    // Rereads the bound bucket marker in the background; independent of `par2-repair`.
+    repairs
+        .bucket()
+        .start(&settings.par2_bucket, cancel.clone());
+    // Uploads, then idle trim of verified local copies; neither needs `par2-repair`.
+    let bucket_task = infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT).then(|| {
+        let copies = crate::repair::bucket::copy::follow(
+            Arc::clone(&repairs),
+            repairs.bucket_changes(),
+            cancel.clone(),
+        );
+        let trim = crate::repair::bucket::idle::follow(
+            Arc::clone(&repairs),
+            Arc::clone(&vfs),
+            repairs.bucket_changes(),
+            cancel.clone(),
+            crate::repair::bucket::trim::Room::STORE,
+        );
+        tokio::spawn(async move {
+            tokio::join!(copies, trim);
+        })
+    });
     let restart = Arc::new(AtomicBool::new(false));
     let backups = Arc::new(
         crate::backup::Backups::new(crate::backup::Parts {
             db: db.clone(),
+            repairs: Arc::clone(&repairs),
             config: Arc::clone(&config),
             // After a cutover the database is PostgreSQL, whatever the boot URL says.
             live: if db.is_postgres() {
@@ -857,6 +1061,9 @@ async fn serve_inner(
         .await,
     );
     let maintenance = crate::maintenance::Maintenance::load(crate::maintenance::Parts {
+        repairs: Arc::clone(&repairs),
+        client: Arc::clone(&client),
+        health: Arc::clone(&health),
         db: db.clone(),
         vfs: Arc::clone(&vfs),
         handoff,
@@ -871,20 +1078,12 @@ async fn serve_inner(
     })
     .await;
     let maintenance_task = tokio::spawn(Arc::clone(&maintenance).run());
-    let discovery_task = {
-        let discovery = Arc::clone(&discovery);
-        let instances = arr_tx.subscribe();
-        let events = arr_tx.subscribe();
-        tokio::spawn(async move {
-            tokio::join!(
-                discovery.run(instances),
-                discovery.notify(),
-                discovery.apply_events(events),
-                discovery.manage_queues()
-            )
-        })
-    };
-    let updates = Arc::new(crate::update::Updates::default());
+    let discovery_task = tokio::spawn(crate::arr::run(
+        Arc::clone(&discovery),
+        arr_tx.subscribe(),
+        arr_tx.subscribe(),
+        remote,
+    ));
     let update_task = {
         let updates = Arc::clone(&updates);
         let cancel = cancel.clone();
@@ -964,10 +1163,9 @@ async fn serve_inner(
                         warn!(reason=%error,"automatic warming cleanup deferred");
                         return false;
                     }
-                    let contexts = snapshot
-                        .as_ref()
-                        .map(|s| crate::predictions::backfill_context(s, config.settings()))
-                        .unwrap_or_default();
+                    let contexts = snapshot.as_ref().map_or_default(|s| {
+                        crate::predictions::backfill_context(s, config.settings())
+                    });
                     if let Err(error) = prefetch
                         .observe_backfills_attributed(&config.settings().prefetch, &contexts)
                         .await
@@ -1006,13 +1204,14 @@ async fn serve_inner(
             .await;
         })
     };
+    let updater = Arc::new(crate::update::api::Updater::new(&boot.home, db.is_postgres()).await);
     let database = crate::database::Migrator::new(
         db.clone(),
         boot,
         &boot.home,
-        booted.file,
+        file,
         crate::database::LIMITS,
-        booted.error,
+        cutover_error,
     );
     database.resume().await;
     let admin = Arc::new(Admin {
@@ -1021,11 +1220,13 @@ async fn serve_inner(
         prefetch,
         prefetch_followups: crate::prefetch::Followups::default(),
         plex,
+        pins,
         config: Arc::clone(&config),
         queue: Arc::clone(&queue),
-        client,
+        client: Arc::clone(&client),
         vfs,
         health,
+        repairs,
         live,
         metrics,
         arr: discovery,
@@ -1037,6 +1238,7 @@ async fn serve_inner(
         maintenance,
         backups,
         updates,
+        updater: Arc::clone(&updater),
         database: Arc::clone(&database),
         leftovers: Arc::new(crate::upgrade::leftovers::Leftovers::new(
             boot.config_dir.clone(),
@@ -1046,43 +1248,69 @@ async fn serve_inner(
         )),
         cancel: cancel.clone(),
         restart: Arc::clone(&restart),
+        api_docs: boot.api_docs,
     });
     let browser_admin = Arc::clone(&admin);
-    let hooks = crate::arr::router(Arc::clone(&admin.arr));
-    let adoption = Arc::new(crate::upgrade::WebDavAdoption::load(Arc::clone(&admin)).await);
-    let app = sab::router(Arc::new(sab))
-        .merge(hooks)
-        .merge(crate::healthcheck::router(healthcheck))
-        .merge(admin::router(admin, Arc::clone(&auth)))
-        .merge(auth::router(auth))
-        .merge(
-            infinidysk_webdav::router(dav).layer(axum::middleware::from_fn_with_state(
-                adoption,
-                crate::upgrade::adopt_webdav,
-            )),
-        )
-        .layer(axum::middleware::from_fn(ui::serve));
+    let pin_task = tokio::spawn(crate::pins::Pins::run(Arc::clone(&admin)));
+    let webdav_stop = infinidysk_webdav::Shutdown::new();
+    let app = routes(sab, healthcheck, admin, auth, dav, webdav_stop.clone()).await;
     // Before routing, so probe calls reach the SAB route.
     let app = axum::middleware::map_request(probe_path).layer(app);
+    let app = axum::middleware::map_request(crate::listener::refuse_http2).layer(app);
 
+    if !fuse {
+        unread
+            .record(&db)
+            .await
+            .context("starting read recording")?;
+    }
+    drop(unread);
     info!(addr = %listener.local_addr()?, "listening");
     tokio::spawn(crate::plex::browser::warm_default(browser_admin));
-    let server = axum::serve(
-        listener,
-        axum::ServiceExt::<Request>::into_make_service_with_connect_info::<SocketAddr>(app),
-    )
-    .with_graceful_shutdown(cancel.clone().cancelled_owned());
+    ready();
+    let write_cutoff = crate::listener::WriteCutoff::new();
+    let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT)
+        .with_cutoff(write_cutoff.clone());
+    let server = axum::serve(listener, crate::listener::WithPeer(app))
+        .with_graceful_shutdown(cancel.clone().cancelled_owned());
     let served = tokio::select! {
-        served = server.into_future() => served.context("serving HTTP"),
+        served = server.into_future() => {
+            served.context("serving HTTP")
+        }
         () = async {
             cancel.cancelled().await;
-            tokio::time::sleep(DRAIN).await;
+            // End active WebDAV / STRM playback right away so connections drain inside
+            // `DRAIN`, while letting normal API replies (such as update/restart 202) flush.
+            webdav_stop.trigger();
+            tokio::time::sleep(SHUTDOWN_WRITE_GRACE).await;
+            // Cut stalled or trickling playback socket writes before `DRAIN` ends so their
+            // bodies (and tracked read sessions) drop before final unread accounting runs,
+            // without truncating unrelated HTTP responses.
+            write_cutoff.trigger();
+            tokio::time::sleep(DRAIN.saturating_sub(SHUTDOWN_WRITE_GRACE)).await;
         } => {
             warn!(reason = "open responses did not finish in time", "closing open connections");
             Ok(())
         }
     };
+    // Stop. Keep this order; it is the stop order in the doc comment.
     cancel.cancel();
+    webdav_stop.trigger();
+    write_cutoff.trigger();
+    if let Some(mut task) = repair_task
+        && tokio::time::timeout(DRAIN, &mut task).await.is_err()
+    {
+        task.abort();
+        warn!(
+            reason = "repair finalization is still pending",
+            "repair will reconcile after restart"
+        );
+    }
+    if let Some(task) = bucket_task {
+        task.abort();
+        let _ = task.await;
+    }
+    pin_task.abort();
     worker.abort();
     health_task.abort();
     if let Some(mut task) = par2_task
@@ -1104,21 +1332,471 @@ async fn serve_inner(
     warm_task.abort();
     optimize_task.abort();
     database.stop().await;
+    // The HTTP server has stopped, so no HTTP request counts another STRM use.
+    if let Some(saver) = legacy_strm_saver {
+        saver.finish(DRAIN).await;
+    }
+    if let Some(saver) = altmount_strm_saver {
+        saver.finish(DRAIN).await;
+    }
     let _ = metrics_task.await;
     let _ = quota_task.await;
     #[cfg(target_os = "linux")]
     if let Some(mount) = mount {
         let _ = mount.await;
     }
+    // Nothing reads files anymore (HTTP and FUSE stopped): save legacy path uses and last
+    // read times before the database closes.
+    if let Some(saver) = imported_paths_saver {
+        saver.finish(DRAIN).await;
+    }
+    unread_saver.finish(DRAIN, served.is_ok()).await;
+    client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
+    // A restart asked for at the same time wins; the next start drops the planned update.
     served.map(|()| {
         if restart.load(Ordering::Relaxed) {
             Exit::Restart
+        } else if updater.installing() {
+            Exit::Update
         } else {
             Exit::Stopped
         }
     })
+}
+
+/// What [`open`] leaves for the rest of startup.
+struct Opened {
+    /// Settings supplied through the environment.
+    overrides: Vec<config::Override>,
+    initial_admin: Option<crate::auth::InitialAdmin>,
+    /// The disk cache folder when none is saved: `cache` in the config folder.
+    default_cache_dir: String,
+    /// Whether a restore replaced the database at this start.
+    replaced: bool,
+    /// The boot file as the switch to PostgreSQL left it.
+    file: crate::database::BootFile,
+    /// Why a requested switch to PostgreSQL did not happen.
+    cutover_error: Option<String>,
+    listener: TcpListener,
+    db: Db,
+}
+
+/// Opens the database and finishes what must happen before anything uses it: a pending
+/// restore, a switch to PostgreSQL and the import of a C# install. Breaks with how
+/// [`serve`] must end when a restore rolls back or `cancel` fired on the way; the
+/// database is closed then.
+async fn open(
+    listener: TcpListener,
+    boot: &Boot,
+    vars: &[(String, String)],
+    cancel: &CancellationToken,
+) -> anyhow::Result<ControlFlow<Exit, Opened>> {
+    // Input is checked before a pending restore moves anything, so a bad variable does
+    // not roll back a restore that neither database failed.
+    let overrides = config::parse_overrides(vars.iter().cloned())?;
+    check_endpoints(&config::check_supplied(&overrides)?.providers)?;
+    let initial_admin = crate::auth::InitialAdmin::from_vars(vars)?;
+    let pending = crate::backup::boot::apply_pending(boot)?;
+    let default_cache_dir = boot.home.join("cache").display().to_string();
+    let db = match Db::connect(&boot.database_url).await {
+        Ok(db) => db,
+        Err(error) => {
+            // Only a server that is down or busy excuses a new version. A URL, TLS or login
+            // failure can be its fault, so that still puts the old version back.
+            let unreachable = matches!(
+                &error,
+                infinidysk_db::Error::PostgresConnect(failure) if failure.is_unreachable()
+            );
+            // Only text leaves here: the URL can hold a password.
+            let reason = crate::database::reason(&error.into(), &boot.database_url);
+            if pending.swapped() {
+                warn!(%reason, "the restored database did not open; putting the previous one back");
+                crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
+                return Ok(ControlFlow::Break(Exit::Restart));
+            }
+            let error = if unreachable {
+                anyhow::Error::new(DatabaseUnreachable(reason))
+            } else {
+                anyhow::anyhow!(reason)
+            };
+            return Err(error.context("opening the database"));
+        }
+    };
+    // Past `finish` a restore no longer rolls back, so its settings must load first.
+    // Providers are built after `finish`, so their endpoints are checked here too.
+    if pending.swapped()
+        && let Err(error) =
+            ConfigStore::load_overrides(db.clone(), &overrides, default_cache_dir.clone())
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|store| Ok(check_endpoints(&store.settings().providers)?))
+    {
+        db.close().await;
+        let reason = format!("{:#}", error.context("loading settings"));
+        warn!(%reason, "the restored database did not open; putting the previous one back");
+        crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
+        return Ok(ControlFlow::Break(Exit::Restart));
+    }
+    // `finish` records the switch; startup below also starts read recording over, in
+    // case recording it failed.
+    let replaced = pending.replaced();
+    crate::backup::boot::finish(&db, boot, pending).await?;
+    let booted = crate::database::serve_cutover(
+        listener,
+        db,
+        boot,
+        &boot.home,
+        crate::database::LIMITS,
+        cancel,
+    )
+    .await
+    .context("switching to PostgreSQL")?;
+    let (listener, db) = (booted.listener, booted.db);
+    if cancel.is_cancelled() {
+        db.close().await;
+        return Ok(ControlFlow::Break(Exit::Stopped));
+    }
+    let listener =
+        crate::upgrade::serve_import(listener, &db, &boot.config_dir, &default_cache_dir, cancel)
+            .await
+            .context("serving the C# import")?;
+    if cancel.is_cancelled() {
+        db.close().await;
+        return Ok(ControlFlow::Break(Exit::Stopped));
+    }
+    crate::upgrade::fill_handoff_jobs_migrated(&db, &boot.config_dir).await;
+    Ok(ControlFlow::Continue(Opened {
+        overrides,
+        initial_admin,
+        default_cache_dir,
+        replaced,
+        file: booted.file,
+        cutover_error: booted.error,
+        listener,
+        db,
+    }))
+}
+
+/// Loads the settings, stores the secrets a fresh install lacks, and turns the saved
+/// experiments on. Returns the store, its settings and the tuning in effect.
+async fn load_settings(
+    db: &Db,
+    overrides: &[config::Override],
+    default_cache_dir: &str,
+) -> anyhow::Result<(ConfigStore, Box<Settings>, Tuning)> {
+    let mut store =
+        ConfigStore::load_overrides(db.clone(), overrides, default_cache_dir.to_owned())
+            .await
+            .context("loading settings")?;
+    store
+        .generate_missing_secrets()
+        .await
+        .context("storing generated secrets")?;
+    crate::upgrade::keep_unowned_migrated(db, &mut store).await;
+    crate::maintenance::schedule_dead_links(db, &mut store).await;
+    // Keep the startup snapshot out of the server future as settings grow.
+    let settings = Box::new(store.settings().clone());
+    infinidysk_core::enable_experiments(&settings.experiments);
+    let tuning = effective_tuning(&settings.performance, default_cache_dir);
+    Ok((store, settings, tuning))
+}
+
+/// The provider side, as [`start_providers`] leaves it.
+struct Providers {
+    quotas: Arc<Quotas>,
+    /// Saves provider usage. Ends by itself once `cancel` fires.
+    quota_task: JoinHandle<()>,
+    bandwidth: Arc<Bandwidth>,
+    proxy: ProviderRoute,
+    client: Arc<Client>,
+    repairs: Arc<crate::repair::Repairs>,
+    /// Keeps idle provider connections open.
+    warm_task: JoinHandle<()>,
+}
+
+/// Loads provider usage and starts its task, builds the NNTP client, restores the saved
+/// repair articles and starts the task that keeps idle connections warm.
+async fn start_providers(
+    db: &Db,
+    settings: &Settings,
+    boot: &Boot,
+    cancel: &CancellationToken,
+) -> anyhow::Result<Providers> {
+    let quotas = Arc::new(
+        Quotas::load(db.clone())
+            .await
+            .context("loading provider usage")?,
+    );
+    quotas.configure(&settings.providers);
+    let quota_task = {
+        let quotas = Arc::clone(&quotas);
+        let cancel = cancel.clone();
+        tokio::spawn(async move { quotas.run(cancel).await })
+    };
+    let bandwidth = Arc::new(Bandwidth::new(download_limit(settings)));
+    let proxy = provider_proxy(&settings.network.provider_proxy)
+        .context("configuring the provider proxy")?;
+    let client = Arc::new(Client::new(providers(
+        &settings.providers,
+        &proxy,
+        &quotas,
+        &bandwidth,
+    )?));
+    let repairs = crate::repair::install(&client, db.clone(), boot.config_dir.join("repairs"));
+    repairs
+        .restore_embedded()
+        .await
+        .context("restoring saved repair articles")?;
+    let warm_task = {
+        let client = Arc::clone(&client);
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(IDLE_TIMEOUT / 2);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    _ = tick.tick() => client.warm().await,
+                }
+            }
+        })
+    };
+    Ok(Providers {
+        quotas,
+        quota_task,
+        bandwidth,
+        proxy,
+        client,
+        repairs,
+        warm_task,
+    })
+}
+
+/// Starts the task that refreshes stale query planner statistics every
+/// [`OPTIMIZE_EVERY`], the first time at once.
+fn spawn_optimize(db: Db, cancel: CancellationToken) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(OPTIMIZE_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                _ = tick.tick() => {
+                    let _writing = db.write_permit().await;
+                    if let Err(error) = db.optimize().await {
+                        warn!(reason = %error, "could not refresh database statistics");
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Builds the segment cache and makes the NNTP client fill it.
+async fn build_cache(tuning: &Tuning, client: &Client, restoring: bool) -> Arc<Cache> {
+    let cache = Arc::new(Cache::new(
+        tuning.memory_cache_enabled,
+        u64::from(tuning.memory_cache_mb) * MB,
+    ));
+    cache
+        .configure_for_start(&cache_config(tuning), restoring)
+        .await;
+    {
+        // Imports read a release's first segments; playback usually starts there. A
+        // stream's abandoned read-ahead arrives anyway, and seeks often come back to it.
+        let cache = Arc::clone(&cache);
+        client.set_revision_sink(Box::new(move |id, workload, body, drained, revision| {
+            if matches!(workload, Workload::Queue | Workload::Warm)
+                || (drained && workload == Workload::Stream)
+            {
+                cache.insert_revision(id, revision, body);
+            }
+        }));
+    }
+    cache
+}
+
+/// What a failed read reports: the file, the version it read, the segment and the fault.
+type FaultReport = (ItemId, Option<ReadVersion>, usize, Fault);
+
+/// Builds the virtual filesystem. Failed reads go to `fault_tx`.
+fn build_vfs(
+    db: &Db,
+    client: &Arc<Client>,
+    cache: &Arc<Cache>,
+    native_cache: Option<Arc<infinidysk_native_cache::Cache>>,
+    tuning: &Tuning,
+    settings: &Settings,
+    fault_tx: mpsc::UnboundedSender<FaultReport>,
+) -> Arc<Vfs> {
+    let vfs = Vfs::new(
+        db.clone(),
+        Arc::clone(client),
+        Budget::new(
+            usize::try_from(u64::from(tuning.read_ahead_memory_mb) * MB).unwrap_or(usize::MAX),
+        ),
+        u64::from(tuning.read_ahead_mb) * MB,
+        &settings.mount.dir,
+    )
+    .with_meta_cache_bytes(settings.performance.preset.meta_cache_bytes())
+    .with_cache(Arc::clone(cache))
+    .with_native_cache(native_cache)
+    .with_report(Arc::new(move |id, version, index, fault| {
+        // Fails only at shutdown, when nobody records damage anymore.
+        let _ = fault_tx.send((id, version, index, fault));
+    }));
+    // Repairs replace bytes under open readers, so every read must coordinate.
+    let vfs = Arc::new(if infinidysk_core::experiment("par2-repair") {
+        vfs.with_repair_publisher()
+    } else {
+        vfs
+    });
+    vfs.set_gap_tolerance(settings.health.degraded_tolerance);
+    vfs
+}
+
+/// Gives the queue its first check and starts the queue worker.
+fn start_worker(
+    queue: &Arc<Queue>,
+    settings: watch::Receiver<HealthSettings>,
+    analyzes: bool,
+) -> JoinHandle<()> {
+    queue.set_verifier(Arc::new(FirstCheck { settings, analyzes }));
+    if infinidysk_core::experiment("par2-repair") {
+        queue.enable_par2();
+    }
+    let queue = Arc::clone(queue);
+    tokio::spawn(async move { queue.run().await })
+}
+
+/// Records the damage reads report, batched per file so a broken stretch costs one blob
+/// rewrite. Runs until the runtime stops: `health` reaches the [`Vfs`] through its gates,
+/// and the [`Vfs`] holds the sender.
+async fn record_playback_damage(
+    mut fault_rx: mpsc::UnboundedReceiver<FaultReport>,
+    health: Arc<Health>,
+    db: Db,
+) {
+    while let Some(first) = fault_rx.recv().await {
+        let current = |v: &Option<ReadVersion>| v.as_ref().is_none_or(ReadVersion::is_current);
+        let mut files = HashMap::new();
+        let mut next = Some(first);
+        while let Some((id, version, index, fault)) = next {
+            if current(&version) {
+                let entry = files
+                    .entry(id)
+                    .or_insert_with(|| (version.clone(), Vec::new(), Vec::new()));
+                if !current(&entry.0) {
+                    *entry = (version, Vec::new(), Vec::new());
+                }
+                match fault {
+                    Fault::Missing => entry.1.push(index),
+                    Fault::Corrupt => entry.2.push(index),
+                }
+            }
+            next = fault_rx.try_recv().ok();
+        }
+        for (id, (version, missing, corrupt)) in files {
+            // Publication pauses background work before taking item writers, so
+            // the lease is awaited without the permit and taken under it without
+            // waiting; a waiting pause never sits behind an item writer.
+            let admitted = match &version {
+                None => Some((db.write_permit().await, None)),
+                Some(version) => loop {
+                    let Some(waited) = version.read().await else {
+                        break None;
+                    };
+                    drop(waited);
+                    let writing = db.write_permit().await;
+                    if let Some(lease) = version.try_read() {
+                        break Some((writing, Some(lease)));
+                    }
+                },
+            };
+            let Some(_admitted) = admitted else {
+                continue;
+            };
+            if let Err(error) = health.report_admitted(id, &missing, &corrupt).await {
+                warn!(item = %id, reason = %error, "could not record playback damage");
+            }
+        }
+    }
+}
+
+/// Traces the reads opened in the first [`Boot::trace_minutes`] minutes.
+fn trace_reads(boot: &Boot, vfs: &Vfs) {
+    if boot.trace_minutes > 0 {
+        info!(minutes = boot.trace_minutes, "tracing new reads");
+        vfs.sessions().set_tracing(Some(Tracing {
+            until: Instant::now() + Duration::from_secs(u64::from(boot.trace_minutes) * 60),
+            capacity: admin::TRACE_CAPACITY,
+        }));
+    }
+}
+
+/// How the FUSE mount is set up.
+#[cfg(target_os = "linux")]
+fn mount_config(settings: &Settings, tuning: &Tuning, boot: &Boot) -> infinidysk_mount::Config {
+    infinidysk_mount::Config {
+        mount_dir: settings.mount.dir.clone().into(),
+        uid: boot.uid,
+        gid: boot.gid,
+        max_read: 1 << 20,
+        max_readahead: tuning.fuse_max_readahead_kb * 1000,
+        max_background: tuning.fuse_max_background,
+        epoch_times: settings.mount.epoch_times,
+    }
+}
+
+/// Every route of the one port: the SAB API, Arr webhooks, the health check, the admin
+/// API, sign-in, `WebDAV` and the UI.
+async fn routes(
+    sab: Sab,
+    healthcheck: Arc<crate::healthcheck::Healthcheck>,
+    admin: Arc<Admin>,
+    auth: Arc<Auth>,
+    dav: Arc<WebDav>,
+    webdav_stop: infinidysk_webdav::Shutdown,
+) -> axum::Router {
+    let hooks = crate::arr::router(Arc::clone(&admin.arr));
+    let adoption = Arc::new(crate::upgrade::WebDavAdoption::load(Arc::clone(&admin)).await);
+    sab::router(Arc::new(sab))
+        .merge(hooks)
+        .merge(crate::healthcheck::router(healthcheck))
+        .merge(admin::router(admin, Arc::clone(&auth)))
+        .merge(auth::router(auth))
+        .merge(
+            infinidysk_webdav::router_with_shutdown(dav, webdav_stop)
+                .layer(axum::middleware::from_fn(mark_playback))
+                .layer(axum::middleware::from_fn_with_state(
+                    adoption,
+                    crate::upgrade::adopt_webdav,
+                )),
+        )
+        .layer(axum::middleware::from_fn(ui::serve))
+}
+
+/// Tags connections whose `WebDAV` / STRM `GET` returns a playback body so the shutdown
+/// write cutoff ends stalled or trickling playback without cutting unrelated HTTP
+/// responses early. Marks after the handler returns and before any byte is written, so a
+/// shutdown `503` or a queued NZB download keeps the normal drain.
+async fn mark_playback(request: Request, next: axum::middleware::Next) -> axum::response::Response {
+    let mark = request
+        .extensions()
+        .get::<crate::listener::PlaybackMark>()
+        .cloned();
+    let response = next.run(request).await;
+    if let Some(mark) = mark
+        && response
+            .extensions()
+            .get::<infinidysk_webdav::PlaybackBody>()
+            .is_some()
+    {
+        mark.mark();
+    }
+    response
 }
 
 /// Serves an Arr's probe calls, `…/infinidysk-probe-<nonce>/api`, as the SAB API.
@@ -1238,13 +1916,17 @@ impl Verifier for FirstCheck {
 
 /// Settings a save applies without a restart.
 pub struct Live {
+    pub(crate) notifications: Arc<Notifications>,
+    /// The check for a newer release follows `update.check`.
+    updates: Arc<crate::update::Updates>,
     client: Arc<Client>,
     dav: Arc<WebDav>,
     cache: Arc<Cache>,
     arr: watch::Sender<Vec<Arr>>,
     health: watch::Sender<HealthSettings>,
-    /// Last applied, so saves that leave providers alone keep warm connections.
-    providers: Mutex<Vec<config::Provider>>,
+    /// Last applied, so saves that leave providers alone keep warm connections. Boxed
+    /// to keep `serve`'s future small; `Live` lives in it.
+    applied: Mutex<Box<Applied>>,
     quotas: Arc<Quotas>,
     bandwidth: Arc<Bandwidth>,
     /// Wakes the cleanup after a retention change.
@@ -1258,12 +1940,87 @@ pub struct Live {
     tuning: Tuning,
     native_settings: infinidysk_native_cache::Settings,
     repair_store: Option<Arc<infinidysk_native_cache::repair::Store>>,
-    par2_worker: Option<Arc<crate::repair::worker::Worker>>,
+    par2_worker: Option<Arc<crate::repair::fork_worker::Worker>>,
     native_cache_error: Option<String>,
     /// The disk cache folder when none is saved: `cache` in the config folder.
     default_cache_dir: String,
     experiments: Vec<String>,
+    /// The rclone RC client is built at startup.
+    rclone_rc: config::RcloneRc,
     handoff: Arc<crate::handoff::Writer>,
+}
+
+/// Settings in effect, for detecting changes on live apply.
+struct Applied {
+    providers: Vec<config::Provider>,
+    /// The proxy settings while the proxy is on.
+    route: Option<config::ProviderProxy>,
+    proxy: ProviderRoute,
+    /// The download limit in bytes per second.
+    limit: Option<u64>,
+    performance: config::Performance,
+}
+
+impl Applied {
+    /// Applies provider, route, quota and download limit edits; returns whether the pools
+    /// changed. Any of these edits first counts a new [`Quotas::invalidate`] generation,
+    /// while `self` is locked, so a provider test sees it before the edit takes effect.
+    /// Quota and limit edits keep the pools and their warm connections. Other provider
+    /// edits replace the pools; a new route also closes the old ones.
+    fn apply(
+        &mut self,
+        settings: &Settings,
+        client: &Client,
+        quotas: &Quotas,
+        bandwidth: &Arc<Bandwidth>,
+    ) -> anyhow::Result<bool> {
+        let route = settings.network.provider_proxy.route();
+        let new_route = self.route.as_ref() != route;
+        let limit = download_limit(settings);
+        if new_route || self.providers != settings.providers || self.limit != limit {
+            quotas.invalidate();
+        }
+        quotas.configure(&settings.providers);
+        bandwidth.set_limit(limit);
+        self.limit = limit;
+        // Quota edits apply through the shared usage counters, without new pools.
+        let pools = |providers: &[config::Provider]| -> Vec<config::Provider> {
+            providers
+                .iter()
+                .map(|p| config::Provider {
+                    quota: None,
+                    ..p.clone()
+                })
+                .collect()
+        };
+        if !new_route && pools(&self.providers) == pools(&settings.providers) {
+            self.providers.clone_from(&settings.providers);
+            return Ok(false);
+        }
+        let proxy = if new_route {
+            provider_proxy(&settings.network.provider_proxy)
+                .context("configuring the provider proxy")?
+        } else {
+            self.proxy.clone()
+        };
+        let next = providers(&settings.providers, &proxy, quotas, bandwidth)?;
+        // Retire old pools on every rebuild so idle sockets close immediately,
+        // queued admission waiters move to `next`, and in-flight sockets stay
+        // counted against each provider's shared connection limit until they quit.
+        client.retire(next);
+        if new_route {
+            // Nothing connects the old way after this.
+            self.proxy.retire();
+            info!(
+                proxy = route.is_some(),
+                "provider connections take the new route"
+            );
+        }
+        self.providers.clone_from(&settings.providers);
+        self.route = route.cloned();
+        self.proxy = proxy;
+        Ok(true)
+    }
 }
 
 impl Live {
@@ -1274,34 +2031,17 @@ impl Live {
                 settings.prefetch.daily_wire_bytes,
             );
         }
-        self.quotas.configure(&settings.providers);
-        self.bandwidth.set_limit(download_limit(settings));
-        {
-            // Quota edits apply through the shared usage counters, without new pools.
-            let pools = |providers: &[config::Provider]| -> Vec<config::Provider> {
-                providers
-                    .iter()
-                    .map(|p| config::Provider {
-                        quota: None,
-                        ..p.clone()
-                    })
-                    .collect()
-            };
-            let mut current = self
-                .providers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if pools(&current) != pools(&settings.providers) {
-                self.client.replace(providers(
-                    &settings.providers,
-                    &self.quotas,
-                    &self.bandwidth,
-                )?);
-                current.clone_from(&settings.providers);
-                drop(current);
-                let client = Arc::clone(&self.client);
-                tokio::spawn(async move { client.warm().await });
-            }
+        self.notifications
+            .configure(&settings.notification_destinations);
+        self.updates.set_check(settings.update.check);
+        let rebuilt = self
+            .applied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(settings, &self.client, &self.quotas, &self.bandwidth)?;
+        if rebuilt {
+            let client = Arc::clone(&self.client);
+            tokio::spawn(async move { client.warm_after_retire().await });
         }
         {
             // Replaced STRM keys and C#'s earlier form are the library converter's.
@@ -1313,6 +2053,7 @@ impl Live {
             *current = Access {
                 previous_strm: std::mem::take(&mut current.previous_strm),
                 legacy_strm: current.legacy_strm.take(),
+                altmount_strm: current.altmount_strm.take(),
                 ..access(settings)
             };
         }
@@ -1336,8 +2077,23 @@ impl Live {
             .set_read_ahead(u64::from(tuning.read_ahead_mb) * MB);
         self.dav
             .vfs
+            .set_meta_cache_bytes(settings.performance.preset.meta_cache_bytes());
+        self.dav
+            .vfs
             .set_gap_tolerance(settings.health.degraded_tolerance);
         self.cache.configure(&cache_config(&tuning)).await;
+        let performance_changed = {
+            let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
+            if applied.performance == settings.performance {
+                false
+            } else {
+                applied.performance.clone_from(&settings.performance);
+                true
+            }
+        };
+        if performance_changed {
+            crate::metrics::warn_memory_budget(&tuning, settings.performance.preset);
+        }
         Ok(())
     }
 
@@ -1354,13 +2110,15 @@ impl Live {
             || tuning.fuse_max_readahead_kb != self.tuning.fuse_max_readahead_kb
             || tuning.fuse_max_background != self.tuning.fuse_max_background
             || settings.experiments != self.experiments
+            || ((settings.rclone_rc.enabled || self.rclone_rc.enabled)
+                && settings.rclone_rc != self.rclone_rc)
     }
 
     pub const fn repair_store(&self) -> Option<&Arc<infinidysk_native_cache::repair::Store>> {
         self.repair_store.as_ref()
     }
 
-    pub fn par2_worker(&self) -> Option<&Arc<crate::repair::worker::Worker>> {
+    pub fn par2_worker(&self) -> Option<&Arc<crate::repair::fork_worker::Worker>> {
         self.par2_worker.as_ref()
     }
 
@@ -1370,6 +2128,25 @@ impl Live {
 
     pub const fn cache(&self) -> &Arc<Cache> {
         &self.cache
+    }
+
+    /// The route provider connections take now, and the provider generation. Read
+    /// together under the lock every provider, route, quota and limit edit holds, so
+    /// the route is the one of that generation. The generation also counts usage
+    /// resets; see [`Quotas::invalidate`].
+    pub(crate) fn route(&self) -> (u64, ProviderRoute) {
+        let applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.quotas.generation(), applied.proxy.clone())
+    }
+
+    /// Follows the provider generation; see [`Self::route`].
+    pub(crate) fn provider_changes(&self) -> watch::Receiver<u64> {
+        self.quotas.changes()
+    }
+
+    /// One download limit for playback and all provider tests, including detached pools.
+    pub(crate) const fn bandwidth(&self) -> &Arc<Bandwidth> {
+        &self.bandwidth
     }
 
     pub fn quotas(&self) -> &Quotas {
@@ -1422,7 +2199,7 @@ pub(crate) fn effective_tuning(
     tuning
 }
 
-fn cache_config(tuning: &Tuning) -> CacheConfig {
+pub(crate) fn cache_config(tuning: &Tuning) -> CacheConfig {
     CacheConfig {
         memory_enabled: tuning.memory_cache_enabled,
         memory_bytes: u64::from(tuning.memory_cache_mb) * MB,
@@ -1434,7 +2211,7 @@ fn cache_config(tuning: &Tuning) -> CacheConfig {
     }
 }
 
-fn access(settings: &Settings) -> Access {
+pub(crate) fn access(settings: &Settings) -> Access {
     let webdav = &settings.webdav;
     Access {
         auth: DavAuth::Basic {
@@ -1446,6 +2223,7 @@ fn access(settings: &Settings) -> Access {
         strm_key: Some(settings.imports.strm_key.0.clone()).filter(|k| !k.is_empty()),
         previous_strm: Vec::new(),
         legacy_strm: None,
+        altmount_strm: None,
         trusted_proxies: settings
             .network
             .trusted_proxies
@@ -1463,8 +2241,24 @@ pub(crate) fn download_limit(settings: &Settings) -> Option<u64> {
         .map(|mb| u64::from(mb) * MB)
 }
 
+/// Builds the shared route for provider connections, direct when the proxy is disabled.
+pub(crate) fn provider_proxy(
+    proxy: &config::ProviderProxy,
+) -> Result<ProviderRoute, infinidysk_nntp::Error> {
+    let Some(proxy) = proxy.route() else {
+        return Ok(ProviderRoute::default());
+    };
+    let credentials = (!proxy.username.is_empty()).then(|| Credentials {
+        username: proxy.username.clone(),
+        password: proxy.password.0.clone(),
+    });
+    let proxy = Proxy::new(proxy.host.clone(), proxy.port, credentials)?;
+    Ok(ProviderRoute::new(Some(Arc::new(proxy))))
+}
+
 pub(crate) fn providers(
     providers: &[config::Provider],
+    proxy: &ProviderRoute,
     quotas: &Quotas,
     bandwidth: &Arc<Bandwidth>,
 ) -> anyhow::Result<Vec<Provider>> {
@@ -1476,12 +2270,6 @@ pub(crate) fn providers(
             "imports and playback stay unavailable until a provider is added"
         );
     }
-    let downloads = Downloads::new(
-        enabled
-            .iter()
-            .map(|p| usize::from(p.max_connections) * pipeline_depth(p))
-            .sum(),
-    );
     let weight_large = infinidysk_core::experiment("weight-large");
     enabled
         .into_iter()
@@ -1497,12 +2285,11 @@ pub(crate) fn providers(
                 },
             };
             Ok(Provider {
-                pool: Pool::new(
-                    endpoint(p)?
+                pool: Pool::with_own_downloads(
+                    endpoint(p, proxy)?
                         .with_usage(quotas.usage(p.id))
                         .with_bandwidth(Arc::clone(bandwidth)),
                     config,
-                    Arc::clone(&downloads),
                 )?
                 .with_weight_large(weight_large),
                 key: p.id.to_string(),
@@ -1520,14 +2307,18 @@ pub(crate) fn providers(
 }
 
 /// BODY requests in flight per connection; a `pipe<N>` experiment overrides it.
-fn pipeline_depth(p: &config::Provider) -> usize {
+pub(crate) fn pipeline_depth(p: &config::Provider) -> usize {
     infinidysk_core::experiments()
         .iter()
         .find_map(|e| e.strip_prefix("pipe")?.parse().ok())
         .unwrap_or_else(|| p.pipeline_depth.into())
 }
 
-pub(crate) fn endpoint(p: &config::Provider) -> Result<Endpoint, infinidysk_nntp::Error> {
+/// How to reach and log in to `p`, through `proxy` when set.
+pub(crate) fn endpoint(
+    p: &config::Provider,
+    proxy: &ProviderRoute,
+) -> Result<Endpoint, infinidysk_nntp::Error> {
     let credentials = (!p.username.is_empty()).then(|| Credentials {
         username: p.username.clone(),
         password: p.password.0.clone(),
@@ -1537,13 +2328,14 @@ pub(crate) fn endpoint(p: &config::Provider) -> Result<Endpoint, infinidysk_nntp
     } else {
         TlsMode::Plain
     };
-    Endpoint::new(
+    Ok(Endpoint::new(
         p.hostname.clone(),
         p.port,
         tls,
         credentials,
         PROVIDER_TIMEOUT,
-    )
+    )?
+    .with_route(proxy.clone()))
 }
 
 #[cfg(test)]
@@ -1608,6 +2400,112 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[tokio::test]
+    async fn provider_edits_count_a_generation_and_only_real_edits_replace_pools() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 1, 100_000);
+        let server = infinidysk_testkit::LoopbackServer::start(corpus.articles.clone())
+            .await
+            .expect("the loopback server starts");
+        let db = Db::connect("sqlite::memory:").await.expect("connect");
+        let quotas = Quotas::load(db).await.expect("load");
+        let bandwidth = Arc::new(Bandwidth::new(None));
+        let id = uuid::Uuid::now_v7();
+        let mut settings = Settings {
+            providers: vec![config::Provider {
+                id,
+                hostname: "127.0.0.1".to_owned(),
+                port: server.addr().port(),
+                tls: false,
+                username: "user".to_owned(),
+                password: config::Secret("pass".to_owned()),
+                max_connections: 2,
+                pipeline_depth: 1,
+                enabled: true,
+                ..config::Provider::default()
+            }],
+            ..Settings::default()
+        };
+        quotas.configure(&settings.providers);
+        let client = Client::new(
+            providers(
+                &settings.providers,
+                &ProviderRoute::default(),
+                &quotas,
+                &bandwidth,
+            )
+            .expect("loopback providers"),
+        );
+        let mut applied = Applied {
+            providers: settings.providers.clone(),
+            route: None,
+            proxy: ProviderRoute::default(),
+            limit: None,
+            performance: settings.performance.clone(),
+        };
+        let mut apply = |settings: &Settings| {
+            applied
+                .apply(settings, &client, &quotas, &bandwidth)
+                .expect("applies")
+        };
+        let changes = quotas.changes();
+        let start = *changes.borrow();
+        client.warm().await;
+        let logins = server.logins();
+        assert!(logins > 0, "the warm floor logged in");
+
+        // Downloading, the same settings again and an unrelated edit count nothing.
+        client
+            .body(
+                &corpus.articles[0].message_id,
+                infinidysk_nntp::Workload::Stream,
+                None,
+            )
+            .await
+            .expect("the article downloads");
+        assert!(quotas.usage(id).used() > 0);
+        assert!(!apply(&settings));
+        settings.webdav.user = "someone-else".to_owned();
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start);
+
+        // Quota and download limit edits count, and keep the warm pool.
+        settings.providers[0].quota = Some(config::Quota {
+            gb: 1,
+            period: config::QuotaPeriod::Block,
+            reset_day: 1,
+        });
+        assert!(!apply(&settings));
+        assert_eq!(quotas.usage(id).cap(), Some(1_000_000_000));
+        assert_eq!(*changes.borrow(), start + 1);
+        settings.network.download_limit_mb_per_s = Some(50);
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start + 2);
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start + 2);
+        client.warm().await;
+        assert_eq!(server.logins(), logins, "the same pool stays warm");
+
+        // A real provider edit replaces the pool, which logs in anew.
+        settings.providers[0].max_connections = 3;
+        assert!(apply(&settings));
+        assert_eq!(*changes.borrow(), start + 3);
+        client.warm().await;
+        assert!(server.logins() > logins, "the new pool logs in");
+
+        // A proxy turned on and off again leaves a newer generation than before either.
+        let before = *changes.borrow();
+        settings.network.provider_proxy = config::ProviderProxy {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port: 9,
+            ..config::ProviderProxy::default()
+        };
+        assert!(apply(&settings));
+        settings.network.provider_proxy.enabled = false;
+        assert!(apply(&settings));
+        assert_eq!(*changes.borrow(), before + 2);
     }
 
     #[test]

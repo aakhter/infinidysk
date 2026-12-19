@@ -1,9 +1,10 @@
+import i18n from "../i18n";
 import { PredictionResults } from "./prefetch-prediction-results";
 import { PlexPrefetchSources } from "./plex-prefetch-sources";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, type Schemas } from "../api/client";
-import { useSettings, useSaveSettings } from "../settings";
+import { useSettings, usePatchSettings } from "../settings";
 import { Failure, Field, Locked, SettingsPanel, Toggle } from "../ui";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,7 +18,7 @@ export function PlexPredictions({
   showResults?: boolean;
 }) {
   const view = useSettings(),
-    save = useSaveSettings(),
+    save = usePatchSettings(),
     client = useQueryClient();
   const snapshot = useQuery({
     queryKey: ["plex-predictions"],
@@ -38,13 +39,15 @@ export function PlexPredictions({
       const latest = await body(api.GET("/api/v1/settings")),
         current = latest.settings.prefetch.plex!;
       await save.mutateAsync({
-        ...latest.settings,
-        prefetch: {
-          ...latest.settings.prefetch,
-          plex: {
-            ...current,
-            ...patch.options,
-            policy: { ...current.policy, ...patch.policy },
+        revision: latest.revision,
+        changes: {
+          prefetch: {
+            ...latest.settings.prefetch,
+            plex: {
+              ...current,
+              ...patch.options,
+              policy: { ...current.policy, ...patch.policy },
+            },
           },
         },
       });
@@ -57,12 +60,8 @@ export function PlexPredictions({
   const locked = (path: string) =>
     view.data.locked.some((key) => key === path || path.startsWith(key + "."));
   return (
-    <SettingsPanel title="Plex predictions">
-      <p className="text-sm text-muted-foreground">
-        Uses verified viewer state and exact path mappings. Preview can refresh
-        with warming disabled; downloading requires Enable warming. Incomplete
-        refreshes retain the last complete result.
-      </p>
+    <SettingsPanel title={i18n.t("plex_predictions.plex_predictions")}>
+      <p className="text-sm text-muted-foreground">{i18n.t("plex_predictions.uses_verified_viewer_state_and_exact_path")}{" "}</p>
       {showSettings && (
         <>
           {(
@@ -90,12 +89,11 @@ export function PlexPredictions({
           <Toggle
             id="prediction-local"
             label={
-              <>
-                Resolve mapped local library pointers{" "}
+              <>{i18n.t("plex_predictions.resolve_mapped_local_library_pointers")}{" "}
                 <Locked locked={locked("prefetch.plex.local_files")} />
               </>
             }
-            hint="Recognizes imported symlinks and signed STRM pointers. It does not warm arbitrary local media."
+            hint={i18n.t("plex_predictions.recognizes_imported_symlinks_and_signed_strm_pointers")}
             checked={value.local_files === "imported_pointers"}
             disabled={change.isPending || locked("prefetch.plex.local_files")}
             onChange={(checked) =>
@@ -109,7 +107,7 @@ export function PlexPredictions({
           <div className="grid gap-4 sm:grid-cols-2">
             <ApplyNumber
               id="prediction-refresh"
-              label="Refresh interval (seconds)"
+              label={i18n.t("plex_predictions.refresh_interval_seconds")}
               value={value.refresh_seconds ?? 60}
               min={30}
               max={3600}
@@ -122,7 +120,7 @@ export function PlexPredictions({
             />
             <ApplyNumber
               id="prediction-next"
-              label="Next episodes per show"
+              label={i18n.t("plex_predictions.next_episodes_per_show")}
               value={value.next_episodes ?? 2}
               min={1}
               max={20}
@@ -167,11 +165,7 @@ export function PlexPredictions({
               />
             ))}
           </div>
-          <p className="text-xs text-muted-foreground">
-            Confidence reaches 50% at the minimum episode count and 100% at
-            twice that count. Time-based ranges are hints; playback remains
-            authoritative for seeking.
-          </p>
+          <p className="text-xs text-muted-foreground">{i18n.t("plex_predictions.confidence_reaches_50_at_the_minimum_episode")}{" "}</p>
           {(
             [
               ["movies", "Include movies"],
@@ -233,14 +227,13 @@ export function PlexPredictions({
           <Toggle
             id="prediction-restrict-viewers"
             label={
-              <>
-                Limit predictions to selected viewers{" "}
+              <>{i18n.t("plex_predictions.limit_predictions_to_selected_viewers")}{" "}
                 <Locked
                   locked={locked("prefetch.plex.policy.restrict_viewers")}
                 />
               </>
             }
-            hint="When enabled, an empty viewer list permits no predictions. Review this selection after migrating legacy profiles."
+            hint={i18n.t("plex_predictions.when_enabled_an_empty_viewer_list_permits")}
             checked={policy.restrict_viewers}
             disabled={
               change.isPending ||
@@ -252,8 +245,8 @@ export function PlexPredictions({
           />
           <ApplyList
             id="prediction-viewers"
-            label="Viewer identities"
-            hint="Comma-separated server:viewer IDs. An empty list includes verified profiles only when the selection limit is off. Display names do not identify profiles."
+            label={i18n.t("plex_predictions.viewer_identities")}
+            hint={i18n.t("plex_predictions.comma_separated_server_viewer_ids_an_empty")}
             value={policy.viewers ?? []}
             disabled={
               change.isPending || locked("prefetch.plex.policy.viewers")
@@ -262,8 +255,8 @@ export function PlexPredictions({
           />
           <ApplyList
             id="prediction-excluded"
-            label="Excluded show keys"
-            hint="Comma-separated Plex show keys; these exclusions apply to all configured servers."
+            label={i18n.t("plex_predictions.excluded_show_keys")}
+            hint={i18n.t("plex_predictions.comma_separated_plex_show_keys_these_exclusions")}
             value={policy.excluded_shows ?? []}
             disabled={
               change.isPending || locked("prefetch.plex.policy.excluded_shows")
@@ -284,9 +277,7 @@ export function PlexPredictions({
               variant="outline"
               disabled={refresh.isPending || snapshot.data?.refreshing}
               onClick={() => refresh.mutate()}
-            >
-              Refresh predictions
-            </Button>
+            >{i18n.t("plex_predictions.refresh_predictions")}{" "}</Button>
             <p className="text-sm text-muted-foreground">
               {snapshot.data?.refreshing
                 ? "Refreshing"
@@ -301,9 +292,7 @@ export function PlexPredictions({
           {refresh.error && <Failure error={refresh.error} />}
           {snapshot.data?.error && (
             <p className="text-sm text-warning-text" role="status">
-              {snapshot.data.error} · Showing the last complete result when
-              available.
-            </p>
+              {snapshot.data.error}{" "}{i18n.t("plex_predictions.showing_the_last_complete_result_when_available")}{" "}</p>
           )}
           {snapshot.data?.warning && (
             <p className="text-sm text-warning-text" role="status">
@@ -312,9 +301,7 @@ export function PlexPredictions({
           )}
           <PredictionResults predictions={snapshot.data?.predictions ?? []} />
           {snapshot.data?.predictions.length === 0 && (
-            <p className="text-sm text-muted-foreground">
-              No matching candidates in the last complete refresh.
-            </p>
+            <p className="text-sm text-muted-foreground">{i18n.t("plex_predictions.no_matching_candidates_in_the_last_complete")}{" "}</p>
           )}
         </>
       )}
@@ -367,9 +354,7 @@ function ApplyNumber({
               .then(() => setDraft(null))
               .catch(() => {});
           }}
-        >
-          Apply
-        </Button>
+        >{i18n.t("plex_predictions.apply")}{" "}</Button>
       </div>
     </Field>
   );
@@ -416,9 +401,7 @@ function ApplyList({
               .then(() => setDraft(null))
               .catch(() => {});
           }}
-        >
-          Apply
-        </Button>
+        >{i18n.t("plex_predictions.apply")}{" "}</Button>
       </div>
     </Field>
   );

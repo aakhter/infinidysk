@@ -11,25 +11,37 @@ mod backfill;
 mod native;
 mod probe;
 pub use probe::Probe;
+mod fence;
+mod hide;
+mod live;
 mod reader;
 mod revision;
+mod scope;
 mod session;
 pub use backfill::{Backfill, Backfills};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::hash::RandomState;
 use std::io::Cursor;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::Instant;
 
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media};
+use infinidysk_core::{
+    BlobId, FileMeta, FilePart, ItemId, ItemKind, Par2Proof, Segment, Segments, Slice, blob,
+};
 use infinidysk_db::{Db, HealthState, Item, QueueEntry};
 use infinidysk_nntp::{Client, RepairRevision};
 use infinidysk_stream::{Budget, Cache, Fault, Gaps, Report};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-pub use reader::{PartsReader, Reader};
+pub use fence::{
+    ArmedWrites, Publication, ReadFence, ReadLease, ReadVersion, RetiredWrites, WriteLease, Writers,
+};
+pub use reader::{PartsReader, PinLayout, Reader};
 pub use session::{
     Delivery, FuseOp, FuseOps, Handle, OpInFlight, Origin, PendingOp, PendingRead, Playback,
     ReadStage, RepairGuard, Request, Session, Sessions, Tracing,
@@ -65,11 +77,15 @@ pub enum Error {
     #[error("file repair is in progress; retry shortly")]
     Repairing,
     #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
     Db(#[from] infinidysk_db::Error),
     #[error("stored blob is unreadable")]
     Blob(#[from] blob::Error),
     #[error("stored data is invalid: {0}")]
     Corrupt(&'static str),
+    #[error("server is shutting down")]
+    ShuttingDown,
 }
 
 /// Hex digits of the id prefix that shard `/.ids`.
@@ -104,6 +120,22 @@ pub enum Node {
         item: Item,
         target: String,
     },
+    /// Synthetic intermediate directory resolved only by `lookup` for imported `legacy_paths`.
+    LegacyDir(String),
+    /// A file resolved by `lookup` through imported `legacy_paths`.
+    LegacyFile(Item),
+}
+
+/// High bit set on a compatibility use counter while retirement is committing or done;
+/// hit admission refuses when set so no use can slip past an automatic retirement check.
+const RETIRED_BIT: u64 = 1 << 63;
+
+fn admit_legacy_use(counter: &AtomicU64) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            (v & RETIRED_BIT == 0 && v < RETIRED_BIT - 1).then_some(v + 1)
+        })
+        .is_ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,9 +151,11 @@ impl Node {
             Self::Root => String::new(),
             Self::Readme => "README".to_owned(),
             Self::Probe(probe) => probe.id().to_string(),
-            Self::Item(item) | Self::Links(Some(item)) | Self::Link { item, .. } => {
-                item.name.clone()
-            }
+            Self::Item(item)
+            | Self::Links(Some(item))
+            | Self::Link { item, .. }
+            | Self::LegacyFile(item) => item.name.clone(),
+            Self::LegacyDir(name) => name.clone(),
             Self::Shard(prefix) if prefix.is_empty() => ".ids".to_owned(),
             Self::Shard(prefix) => prefix[prefix.len() - 1..].to_owned(),
             Self::IdFile(item) => item.id.to_string(),
@@ -137,13 +171,19 @@ impl Node {
             Self::Item(item) | Self::Links(Some(item)) if item.kind == ItemKind::Directory => {
                 Kind::Dir
             }
-            Self::Root | Self::Shard(_) | Self::Nzbs | Self::NzbCategory(_) | Self::Links(_) => {
-                Kind::Dir
-            }
+            Self::Root
+            | Self::Shard(_)
+            | Self::Nzbs
+            | Self::NzbCategory(_)
+            | Self::Links(_)
+            | Self::LegacyDir(_) => Kind::Dir,
             Self::Link { .. } => Kind::Symlink,
-            Self::Readme | Self::Probe(_) | Self::Item(_) | Self::IdFile(_) | Self::Nzb(_) => {
-                Kind::File
-            }
+            Self::Readme
+            | Self::Probe(_)
+            | Self::Item(_)
+            | Self::IdFile(_)
+            | Self::Nzb(_)
+            | Self::LegacyFile(_) => Kind::File,
         }
     }
 
@@ -152,7 +192,9 @@ impl Node {
         match self {
             Self::Readme => README.len() as u64,
             Self::Probe(probe) => probe.data().len() as u64,
-            Self::Item(item) | Self::IdFile(item) => item.size.unwrap_or(0),
+            Self::Item(item) | Self::IdFile(item) | Self::LegacyFile(item) => {
+                item.size.unwrap_or(0)
+            }
             Self::Nzb(entry) => entry.nzb_size,
             Self::Link { target, .. } => target.len() as u64,
             _ => 0,
@@ -164,6 +206,7 @@ impl Node {
         let at = match self {
             Self::Item(item)
             | Self::IdFile(item)
+            | Self::LegacyFile(item)
             | Self::Links(Some(item))
             | Self::Link { item, .. } => item.created_at,
             Self::Nzb(entry) => entry.created_at,
@@ -188,7 +231,26 @@ pub fn ignores_delete(path: &str) -> bool {
 }
 
 /// Told which segment (flat index across parts) of which file playback zero-filled.
-pub type FaultReport = Arc<dyn Fn(ItemId, usize, Fault) + Send + Sync>;
+/// The version is `None` for a read no repair publication coordinates.
+pub type FaultReport = Arc<dyn Fn(ItemId, Option<ReadVersion>, usize, Fault) + Send + Sync>;
+type GapEntries = Arc<Mutex<HashMap<ItemId, (Option<ReadVersion>, Arc<Gaps>)>>>;
+
+struct Opening {
+    generation: i64,
+    /// The item the repair context came from, refreshed when the node had no NZB link.
+    item: Item,
+    meta: Arc<CachedMeta>,
+    source: Option<(BlobId, i64)>,
+    /// `None` when no repair can publish or be served.
+    version: Option<ReadVersion>,
+    _lease: Option<ReadLease>,
+}
+
+struct LegacyPaths {
+    uses: Arc<AtomicU64>,
+    dirs: Mutex<Option<(u64, Arc<HashSet<String>>)>>,
+    refresh: tokio::sync::Mutex<()>,
+}
 
 pub struct Vfs {
     db: Db,
@@ -197,12 +259,15 @@ pub struct Vfs {
     cache: Option<Arc<Cache>>,
     native_cache: Option<Arc<infinidysk_native_cache::Cache>>,
     report: Option<FaultReport>,
+    fences: fence::Fences,
+    /// Whether a repair worker may publish while files are open; set before serving.
+    publisher: bool,
     /// Bytes each reader keeps in flight ahead of its position.
     read_ahead: AtomicU64,
     /// Damage caps for gap-tolerant media; off, every file stops at its 3rd fill in a row.
     gap_tolerance: AtomicBool,
     /// Holes of recently read files, shared by all their readers.
-    gaps: Mutex<HashMap<ItemId, Arc<Gaps>>>,
+    gaps: GapEntries,
     /// Where the tree is mounted for the apps that follow links; link targets start here.
     mount_dir: String,
     sessions: Arc<Sessions>,
@@ -211,29 +276,84 @@ pub struct Vfs {
     /// fetching and decoding it.
     metas: Metas,
     mount_probes: probe::Registry,
+    deleted: Arc<hide::Deleted>,
+    /// Deletes a download for a client; set only while the `client-delete` experiment is on.
+    remover: OnceLock<Remover>,
+    /// Flagged `lookup`-only fallback for imported `legacy_paths`, cleared once retired.
+    legacy_paths: RwLock<Option<Arc<LegacyPaths>>>,
 }
 
-// ponytail: a fixed 64 MB, about 570k segments; make it a setting if libraries outgrow it.
-const META_CACHE_BYTES: u64 = 64_000_000;
-/// Rough decoded size of one segment: its message id and fields.
-const SEGMENT_BYTES: u64 = 112;
+/// Deletes a download a client asked to delete, after [`Vfs::remove`]'s own checks: the
+/// item, whether a folder delete is recursive (`WebDAV`: true, FUSE `rmdir`: false), the
+/// delivery path, and the client (user agent/address or process/ids).
+pub type Remover = Box<
+    dyn Fn(
+            Item,
+            bool,
+            Delivery,
+            String,
+        ) -> Pin<Box<dyn Future<Output = Result<Removal, Error>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What [`Vfs::remove`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    NotFound,
+    /// Client deletes are off: the tree is read-only.
+    ReadOnly,
+    /// Deleting this item is not allowed; the reason is for the log.
+    Refused(&'static str),
+    /// A non-recursive delete (`rmdir`) targeted a folder that still holds entries.
+    NotEmpty,
+    /// Which categories the Arrs use is not known yet; try again later.
+    NotReady,
+    /// A reader has the item, or a file below it, open.
+    Busy,
+}
+
+/// Default decoded metadata cache cap (64 MB, `Balanced` preset).
+const DEFAULT_META_CACHE_BYTES: u64 = 64_000_000;
+/// Fixed overhead per cached `FileMeta` entry (`Arc`, struct headers, cache node).
+const META_BASE_BYTES: u64 = 256;
+/// Allocator header and alignment overhead per non-empty heap-allocated string or vector.
+const HEAP_ALLOC_OVERHEAD: u64 = 16;
 
 /// One shard: each shard caps its entries at its share of the capacity, and one large
 /// file's metadata is several MB. Opens are too rare to contend on it.
 type Metas = quick_cache::sync::Cache<
     (BlobId, u64),
-    Arc<CachedMeta>,
+    (i64, Arc<CachedMeta>),
     BySegments,
     RandomState,
-    quick_cache::sync::DefaultLifecycle<(BlobId, u64), Arc<CachedMeta>>,
+    quick_cache::sync::DefaultLifecycle<(BlobId, u64), (i64, Arc<CachedMeta>)>,
 >;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PatchCacheKey {
+    epoch: u64,
+    source: Option<BlobId>,
+    source_fingerprint: [u8; 32],
+}
+
 struct CachedMeta {
-    file: FileMeta,
+    file: Arc<FileMeta>,
     fingerprint: OnceLock<[u8; 32]>,
     repaired_fingerprint: Mutex<Option<(u64, [u8; 32])>>,
+    patch_fingerprint: Mutex<Option<(PatchCacheKey, [u8; 32])>>,
 }
 impl CachedMeta {
+    fn new(file: FileMeta) -> Self {
+        Self {
+            file: Arc::new(file),
+            fingerprint: OnceLock::new(),
+            repaired_fingerprint: Mutex::new(None),
+            patch_fingerprint: Mutex::new(None),
+        }
+    }
+
     fn base_fingerprint(&self) -> Result<[u8; 32], Error> {
         if let Some(value) = self.fingerprint.get() {
             return Ok(*value);
@@ -277,13 +397,8 @@ impl CachedMeta {
                 }
                 Ok(())
             };
-            match &self.file {
-                FileMeta::Nzb(file) => add(&file.segments)?,
-                FileMeta::Multipart(file) => {
-                    for part in &file.parts {
-                        add(&part.segments)?;
-                    }
-                }
+            for segments in self.file.segment_lists() {
+                add(segments)?;
             }
             let value = hash.map_or(base, |hash| hash.finalize().into());
             if client.repair_generation() == generation {
@@ -296,7 +411,76 @@ impl CachedMeta {
         }
         Err(Error::Repairing)
     }
+
+    async fn native_fingerprint(
+        &self,
+        db: &Db,
+        source: Option<BlobId>,
+        fingerprint: [u8; 32],
+    ) -> Result<[u8; 32], Error> {
+        if !db.may_have_repairs() {
+            return Ok(fingerprint);
+        }
+        let key = PatchCacheKey {
+            epoch: db.repair_epoch(),
+            source,
+            source_fingerprint: fingerprint,
+        };
+        let _stable = db.repair_observation(key.epoch).ok_or(Error::Repairing)?;
+        if let Some((saved, digest)) = *self
+            .patch_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            && saved == key
+        {
+            return Ok(digest);
+        }
+        let mut patches = std::collections::BTreeSet::new();
+        let mut ids = Vec::with_capacity(512);
+        for run in self.file.segment_lists() {
+            for segment in &run.items {
+                for id in std::iter::once(&segment.id).chain(&segment.fallbacks) {
+                    if id.is_empty() {
+                        continue;
+                    }
+                    ids.push(id.as_str());
+                    if ids.len() == 512 {
+                        patches.extend(db.native_cache_patches(source, &ids).await?);
+                        ids.clear();
+                        if patches.len() > infinidysk_db::repair::MAX_PATCHES {
+                            return Err(Error::Corrupt(
+                                "too many repairs to identify a native cache entry",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        patches.extend(db.native_cache_patches(source, &ids).await?);
+        if patches.len() > infinidysk_db::repair::MAX_PATCHES {
+            return Err(Error::Corrupt(
+                "too many repairs to identify a native cache entry",
+            ));
+        }
+        let digest = if patches.is_empty() {
+            fingerprint
+        } else {
+            let mut hash = Sha256::new();
+            hash.update(b"infinidysk-native-repairs-v1");
+            hash.update(fingerprint);
+            for id in patches {
+                hash.update(id.as_bytes());
+            }
+            hash.finalize().into()
+        };
+        *self
+            .patch_fingerprint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((key, digest));
+        Ok(digest)
+    }
 }
+
 impl std::ops::Deref for CachedMeta {
     type Target = FileMeta;
     fn deref(&self) -> &FileMeta {
@@ -307,14 +491,96 @@ impl std::ops::Deref for CachedMeta {
 #[derive(Clone)]
 struct BySegments;
 
-impl quick_cache::Weighter<(BlobId, u64), Arc<CachedMeta>> for BySegments {
-    fn weight(&self, _: &(BlobId, u64), meta: &Arc<CachedMeta>) -> u64 {
-        let segments = match &meta.file {
-            FileMeta::Nzb(f) => f.segments.items.len(),
-            FileMeta::Multipart(f) => f.parts.iter().map(|p| p.segments.items.len()).sum(),
-        };
-        (segments as u64 + 1) * SEGMENT_BYTES
+impl quick_cache::Weighter<(BlobId, u64), (i64, Arc<CachedMeta>)> for BySegments {
+    fn weight(&self, _: &(BlobId, u64), (_, meta): &(i64, Arc<CachedMeta>)) -> u64 {
+        meta_weight(meta)
     }
+}
+
+/// Deterministic heap-byte estimate for a decoded [`FileMeta`].
+fn meta_weight(meta: &FileMeta) -> u64 {
+    let body = match meta {
+        FileMeta::Nzb(f) => {
+            segments_weight(&f.segments).saturating_add(proof_weight(f.proof.as_ref()))
+        }
+        FileMeta::Multipart(f) => parts_weight(&f.parts),
+        FileMeta::Sliced(f) => {
+            let slices = (f.slices.len() as u64).saturating_mul(size_of::<Slice>() as u64);
+            let parts = f
+                .slices
+                .iter()
+                .fold(0_u64, |acc, s| acc.saturating_add(parts_weight(&s.parts)));
+            slices.saturating_add(parts)
+        }
+    };
+    META_BASE_BYTES.saturating_add(body)
+}
+
+fn parts_weight(parts: &[FilePart]) -> u64 {
+    let base = (parts.len() as u64).saturating_mul(size_of::<FilePart>() as u64);
+    parts.iter().fold(base, |acc, part| {
+        acc.saturating_add(segments_weight(&part.segments))
+            .saturating_add(proof_weight(part.proof.as_ref()))
+    })
+}
+
+fn segments_weight(segments: &Segments) -> u64 {
+    let items_base = (segments.items.len() as u64).saturating_mul(size_of::<Segment>() as u64);
+    let damage = (segments
+        .missing
+        .len()
+        .saturating_add(segments.corrupt.len()) as u64)
+        .saturating_mul(size_of::<u32>() as u64);
+    segments
+        .items
+        .iter()
+        .fold(items_base.saturating_add(damage), |acc, seg| {
+            let id = string_weight(&seg.id);
+            let fallbacks = if seg.fallbacks.is_empty() {
+                0
+            } else {
+                let vec_bytes = (seg.fallbacks.len() as u64)
+                    .saturating_mul(size_of::<String>() as u64)
+                    .saturating_add(HEAP_ALLOC_OVERHEAD);
+                seg.fallbacks
+                    .iter()
+                    .fold(vec_bytes, |sum, fb| sum.saturating_add(string_weight(fb)))
+            };
+            acc.saturating_add(id).saturating_add(fallbacks)
+        })
+}
+
+fn string_weight(s: &str) -> u64 {
+    if s.is_empty() {
+        0
+    } else {
+        (s.len() as u64).saturating_add(HEAP_ALLOC_OVERHEAD)
+    }
+}
+
+fn proof_weight(proof: Option<&Par2Proof>) -> u64 {
+    let Some(p) = proof else {
+        return 0;
+    };
+    let md5 = (p.slice_md5.len() as u64).saturating_mul(size_of::<[u8; 16]>() as u64);
+    let crc = (p.slice_crc32.len() as u64).saturating_mul(size_of::<u32>() as u64);
+    let vec_overhead = if p.slice_md5.is_empty() && p.slice_crc32.is_empty() {
+        0
+    } else {
+        HEAP_ALLOC_OVERHEAD * 2
+    };
+    md5.saturating_add(crc).saturating_add(vec_overhead)
+}
+
+/// Decoded file-metadata cache occupancy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetaCacheStats {
+    /// Estimated decoded metadata bytes currently cached.
+    pub bytes: u64,
+    /// Maximum estimated metadata bytes the cache will hold.
+    pub capacity: u64,
+    /// Number of cached metadata entries.
+    pub items: u64,
 }
 
 impl Vfs {
@@ -334,9 +600,11 @@ impl Vfs {
             cache: None,
             native_cache: None,
             report: None,
+            fences: fence::Fences::default(),
+            publisher: false,
             read_ahead: AtomicU64::new(read_ahead),
             gap_tolerance: AtomicBool::new(true),
-            gaps: Mutex::default(),
+            gaps: Arc::default(),
             mount_dir: mount_dir.trim_end_matches('/').to_owned(),
             sessions: Arc::default(),
             backfills: Arc::default(),
@@ -344,14 +612,175 @@ impl Vfs {
                 quick_cache::OptionsBuilder::new()
                     .shards(1)
                     .estimated_items_capacity(1024)
-                    .weight_capacity(META_CACHE_BYTES)
+                    .weight_capacity(DEFAULT_META_CACHE_BYTES)
                     .build()
                     .expect("both required options are set"),
                 BySegments,
                 RandomState::new(),
                 quick_cache::sync::DefaultLifecycle::default(),
             ),
+            deleted: Arc::default(),
+            remover: OnceLock::new(),
+            legacy_paths: RwLock::new(None),
         }
+    }
+
+    /// Lets clients delete downloads through [`Self::remove`]. Only the first call has an
+    /// effect.
+    pub fn set_remover(&self, remover: Remover) {
+        // A second remover is ignored; startup sets one at most.
+        let _ = self.remover.set(remover);
+    }
+
+    /// Whether a remover is installed (`client-delete` experiment is on).
+    pub fn can_remove(&self) -> bool {
+        self.remover.get().is_some()
+    }
+
+    /// Enables or disables the `lookup`-only fallback for imported `legacy_paths`.
+    /// When `Some(uses)`, each resolved legacy file increments `uses`.
+    pub fn set_legacy_paths(&self, uses: Option<Arc<AtomicU64>>) {
+        let state = uses.map(|uses| {
+            Arc::new(LegacyPaths {
+                uses,
+                dirs: Mutex::new(None),
+                refresh: tokio::sync::Mutex::new(()),
+            })
+        });
+        *self
+            .legacy_paths
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    /// Whether `lookup`-only resolution of imported `legacy_paths` is active.
+    pub fn legacy_paths_enabled(&self) -> bool {
+        self.legacy_paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// The in-memory usage counter for `lookup`-only `legacy_paths`, when active.
+    pub fn legacy_paths_uses(&self) -> Option<Arc<AtomicU64>> {
+        self.legacy_paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|l| Arc::clone(&l.uses))
+    }
+
+    /// Caps the decoded metadata cache at `bytes` (default 64 MB).
+    #[must_use]
+    pub fn with_meta_cache_bytes(self, bytes: u64) -> Self {
+        self.metas.set_capacity(bytes);
+        self
+    }
+
+    /// Updates the decoded metadata cache capacity live.
+    pub fn set_meta_cache_bytes(&self, bytes: u64) {
+        self.metas.set_capacity(bytes);
+    }
+
+    /// Decoded file-metadata cache occupancy.
+    #[must_use]
+    pub fn meta_cache_stats(&self) -> MetaCacheStats {
+        MetaCacheStats {
+            bytes: self.metas.weight(),
+            capacity: self.metas.capacity(),
+            items: self.metas.len() as u64,
+        }
+    }
+
+    /// Deletes `node` for a client (`WebDAV` `DELETE` or FUSE `unlink`/`rmdir`): a download's
+    /// folder or a file in it while nobody reads it. With `recursive = true`, a folder delete
+    /// takes everything below it; with `recursive = false`, a non-empty folder answers
+    /// [`Removal::NotEmpty`]. The remover decides the rest.
+    pub async fn remove(
+        &self,
+        node: &Node,
+        recursive: bool,
+        delivery: Delivery,
+        client: &str,
+    ) -> Result<Removal, Error> {
+        let Some(remover) = self.remover.get() else {
+            return Ok(Removal::ReadOnly);
+        };
+        let Node::Item(item) = node else {
+            return Ok(Removal::Refused(
+                "only downloads under /content can be deleted",
+            ));
+        };
+        // `/content/<category>/<job>/…`: `/content` and its categories stay.
+        if item.path.split('/').filter(|p| !p.is_empty()).count() < 3 {
+            return Ok(Removal::Refused("categories cannot be deleted"));
+        }
+        if self
+            .sessions
+            .open()
+            .iter()
+            .any(|s| is_at_or_below(&s.path, &item.path))
+        {
+            return Ok(Removal::Busy);
+        }
+        remover(item.clone(), recursive, delivery, client.to_owned()).await
+    }
+
+    /// Lets [`Self::begin_publication`] replace bytes under open readers.
+    #[must_use]
+    pub const fn with_repair_publisher(mut self) -> Self {
+        self.publisher = true;
+        self
+    }
+
+    /// Whether reads coordinate with repairs: a publisher exists or stored repairs may
+    /// be served. Without either, files open the plain reader.
+    pub fn coordinates_repairs(&self) -> bool {
+        self.publisher || self.db.may_have_repairs()
+    }
+
+    /// Shared read admission for every FUSE path and handle of an item.
+    pub fn read_fence(&self, item: ItemId) -> ReadFence {
+        self.fences.get(item)
+    }
+
+    /// [`Self::read_fence`] when reads coordinate with repairs.
+    pub fn coordinated_fence(&self, item: ItemId) -> Option<ReadFence> {
+        self.coordinates_repairs().then(|| self.fences.get(item))
+    }
+
+    pub fn uses_database(&self, db: &Db) -> bool {
+        self.db.same_owner(db)
+    }
+
+    /// Check known refresh conflicts before starting provider reads. The
+    /// final publication check also covers newly discovered shared articles.
+    pub fn repair_publication_busy(&self, nzb: BlobId) -> bool {
+        self.fences.refresh_busy(nzb)
+    }
+
+    /// Keep active refreshes visible outside the recent results window.
+    pub fn repair_refreshes(&self) -> Vec<BlobId> {
+        self.fences.refreshes()
+    }
+
+    /// A repair still waiting for the kernel to discard old pages.
+    pub fn repair_refresh_pending(&self, nzb: BlobId) -> bool {
+        self.fences.refreshing(nzb)
+    }
+
+    /// Close admission only for this NZB and globally shared named articles.
+    pub fn begin_publication(
+        &self,
+        nzb: BlobId,
+        patches: &[infinidysk_core::repair::Patch],
+    ) -> std::io::Result<Publication> {
+        if !self.publisher {
+            return Err(std::io::Error::other(
+                "repair publication needs a VFS built with a repair publisher",
+            ));
+        }
+        self.fences.publish(nzb, patches)
     }
 
     /// An ephemeral challenge visible only through this running VFS instance.
@@ -418,41 +847,6 @@ impl Vfs {
         self.gap_tolerance.store(on, Ordering::Relaxed);
     }
 
-    /// The file's shared holes, refreshed with those its metadata records.
-    fn gaps(&self, item: &Item, meta: &FileMeta) -> Arc<Gaps> {
-        let gaps = {
-            let mut all = self.gaps.lock().unwrap_or_else(PoisonError::into_inner);
-            all.retain(|_, g| Arc::strong_count(g) > 1 || !g.stale());
-            Arc::clone(all.entry(item.id).or_default())
-        };
-        let parts = match meta {
-            FileMeta::Nzb(f) => vec![&f.segments],
-            FileMeta::Multipart(f) => f.parts.iter().map(|p| &p.segments).collect(),
-        };
-        let (mut known, mut base) = (BTreeSet::new(), 0);
-        let mut repaired = Vec::new();
-        for part in parts {
-            let flat = |i: &u32| base + usize::try_from(*i).unwrap_or(usize::MAX);
-            known.extend(part.missing.iter().chain(&part.corrupt).map(flat));
-            for (i, segment) in part.items.iter().enumerate() {
-                if matches!(
-                    self.client.repair_revision(&segment.id),
-                    RepairRevision::Repaired(_)
-                ) {
-                    repaired.push(base + i);
-                }
-            }
-            base += part.items.len();
-        }
-        // Archive members' bytes are not the container's, so they get no budget.
-        let budget = self.gap_tolerance.load(Ordering::Relaxed)
-            && matches!(meta, FileMeta::Nzb(_))
-            && media::is_gap_tolerant(&item.name);
-        gaps.refresh(known, budget);
-        gaps.repaired(repaired);
-        gaps
-    }
-
     /// Decoded bytes all readers may hold together.
     pub const fn budget(&self) -> &Budget {
         &self.budget
@@ -460,6 +854,20 @@ impl Vfs {
 
     pub const fn db(&self) -> &Db {
         &self.db
+    }
+
+    /// Native aliases and active readers retain their source/article identities.
+    pub fn repair_pins(
+        &self,
+    ) -> (
+        std::collections::BTreeSet<BlobId>,
+        std::collections::BTreeSet<String>,
+    ) {
+        let gaps = self
+            .gaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.fences.repair_pins(|item| gaps.contains_key(&item))
     }
 
     /// Item files open now, and traced reads.
@@ -470,14 +878,17 @@ impl Vfs {
     /// The node at `path` (`/`-separated, decoded; leading and repeated `/` ignored).
     pub async fn lookup(&self, path: &str) -> Result<Option<Node>, Error> {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-        if parts.iter().any(|p| *p == "." || *p == "..") {
+        if parts
+            .iter()
+            .any(|p| *p == "." || *p == ".." || p.contains('\0'))
+        {
             return Ok(None);
         }
         let Some((top, rest)) = parts.split_first() else {
             return Ok(Some(Node::Root));
         };
         match *top {
-            "README" if rest.is_empty() => Ok(Some(Node::Readme)),
+            "README" => Ok(rest.is_empty().then_some(Node::Readme)),
             "content" => Ok(self
                 .db
                 .item_by_path(&content_path(rest))
@@ -487,8 +898,108 @@ impl Vfs {
             ".ids" => self.lookup_id(rest).await,
             "nzbs" => self.lookup_nzb(rest).await,
             "completed-symlinks" => self.lookup_link(rest).await,
-            _ => Ok(None),
+            _ => self.lookup_legacy(&parts).await,
         }
+    }
+
+    /// Resolves a file from `legacy_paths` for the flagged `/api/files/stream` endpoint
+    /// without requiring `legacy_paths` VFS lookup or incrementing its symlink counter.
+    pub async fn lookup_legacy_stream(&self, path: &str) -> Result<Option<Node>, Error> {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty()
+            || parts
+                .iter()
+                .any(|p| *p == "." || *p == ".." || p.contains('\0'))
+        {
+            return Ok(None);
+        }
+        let vpath = parts.join("/");
+        Ok(self.legacy_file_item(&vpath).await?.map(Node::LegacyFile))
+    }
+
+    async fn lookup_legacy(&self, parts: &[&str]) -> Result<Option<Node>, Error> {
+        let Some(legacy) = self
+            .legacy_paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let Some(&name) = parts.last() else {
+            return Ok(None);
+        };
+        let vpath = parts.join("/");
+        if let Some(item) = self.legacy_file_item(&vpath).await? {
+            if !admit_legacy_use(&legacy.uses) {
+                return Ok(None);
+            }
+            return Ok(Some(Node::LegacyFile(item)));
+        }
+        if self.legacy_dir_exists(&legacy, &vpath).await? {
+            if legacy.uses.load(Ordering::Acquire) & RETIRED_BIT != 0 {
+                return Ok(None);
+            }
+            return Ok(Some(Node::LegacyDir(name.to_owned())));
+        }
+        Ok(None)
+    }
+
+    async fn legacy_file_item(&self, vpath: &str) -> Result<Option<Item>, Error> {
+        let Some(id) = self.db.legacy_path(vpath).await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .db
+            .item(id)
+            .await?
+            .filter(|i| i.kind != ItemKind::Directory && visible(i)))
+    }
+
+    async fn legacy_dir_exists(&self, legacy: &LegacyPaths, vpath: &str) -> Result<bool, Error> {
+        let epoch = self.db.legacy_epoch();
+        {
+            let cached = legacy
+                .dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_epoch, dirs)) = cached.as_ref()
+                && *cached_epoch == epoch
+            {
+                return Ok(dirs.contains(vpath));
+            }
+        }
+        let refresh = legacy.refresh.lock().await;
+        let epoch = self.db.legacy_epoch();
+        {
+            let cached = legacy
+                .dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_epoch, dirs)) = cached.as_ref()
+                && *cached_epoch == epoch
+            {
+                return Ok(dirs.contains(vpath));
+            }
+        }
+        let paths = self.db.legacy_paths().await?;
+        let mut dirs = HashSet::new();
+        for path in paths {
+            let mut cur = path.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if parent.is_empty() || !dirs.insert(parent.to_owned()) {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        let found = dirs.contains(vpath);
+        *legacy
+            .dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((epoch, Arc::new(dirs)));
+        drop(refresh);
+        Ok(found)
     }
 
     async fn lookup_id(&self, rest: &[&str]) -> Result<Option<Node>, Error> {
@@ -541,6 +1052,10 @@ impl Vfs {
         if rest.is_empty() {
             return Ok(Some(Node::Links(None)));
         }
+        let now = Instant::now();
+        if (2..=rest.len()).any(|n| self.deleted.hides(&content_path(&rest[..n]), now)) {
+            return Ok(None);
+        }
         let Some(item) = self
             .db
             .item_by_path(&content_path(rest))
@@ -571,6 +1086,32 @@ impl Vfs {
             (1 | 2, _) => None,
             _ => Some(self.link(item)),
         })
+    }
+
+    /// Accepts an app deleting a download's links or folders under
+    /// `/completed-symlinks/<category>/` after it imported them: hides `node` until the
+    /// download's history row goes. `false` for anything else, which stays read-only.
+    pub async fn delete_link(&self, node: &Node) -> bool {
+        let (Node::Links(Some(item)) | Node::Link { item, .. }) = node else {
+            return false;
+        };
+        if item.parent == Some(ItemId::CONTENT) {
+            return false;
+        }
+        // Without the job the entry still hides, while it is asked for.
+        let job = match self.db.job_at(hide::job_dir(&item.path)).await {
+            Ok(job) => job.map(|(id, _)| id),
+            Err(e) => {
+                tracing::warn!(
+                    reason = %e,
+                    "could not look up the download of a deleted completed link; \
+                     it shows again once apps stop asking for it"
+                );
+                None
+            }
+        };
+        hide::hide(&self.deleted, &self.db, &item.path, job);
+        true
     }
 
     fn link(&self, item: Item) -> Node {
@@ -659,6 +1200,7 @@ impl Vfs {
                 .completed_dirs(dir.id)
                 .await?
                 .into_iter()
+                .filter(|i| !self.deleted.hides(&i.path, Instant::now()))
                 .map(|i| Node::Links(Some(i)))
                 .collect(),
             Node::Links(Some(dir)) => self
@@ -666,7 +1208,7 @@ impl Vfs {
                 .completed_link_children(dir.id)
                 .await?
                 .into_iter()
-                .filter(visible)
+                .filter(|i| visible(i) && !self.deleted.hides(&i.path, Instant::now()))
                 .map(|i| match i.kind {
                     ItemKind::Directory => Node::Links(Some(i)),
                     _ => self.link(i),
@@ -694,10 +1236,11 @@ impl Vfs {
 
     /// Source identity for final-media caching; never reads Usenet or payload volumes.
     pub async fn cache_key(&self, item: &Item) -> Result<infinidysk_native_cache::Key, Error> {
-        let meta = self.meta(item).await?;
+        let (_, meta) = self.meta(item).await?;
         Ok(infinidysk_native_cache::Key::from_fingerprint(
             item.id.0,
-            meta.fingerprint(&self.client)?,
+            meta.native_fingerprint(&self.db, item.nzb_blob, meta.fingerprint(&self.client)?)
+                .await?,
             item.size.unwrap_or(0),
         ))
     }
@@ -722,64 +1265,124 @@ impl Vfs {
                     .ok_or(Error::Corrupt("NZB blob is missing"))?;
                 memory(blob::decode_nzb(&raw)?)
             }
-            Node::Item(item) | Node::IdFile(item) if item.kind != ItemKind::Directory => {
-                let session = self
-                    .sessions
-                    .start(item.id, item.path.clone(), item.size.unwrap_or(0), origin)
-                    .ok_or(Error::Repairing)?;
-                let current = self
-                    .db
-                    .item(item.id)
-                    .await?
-                    .filter(visible)
-                    .ok_or(Error::Repairing)?;
-                let item = &current;
-                let meta = self.meta(item).await?;
+            Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item)
+                if item.kind != ItemKind::Directory =>
+            {
+                let opening = match self.opening(item).await {
+                    Ok(opening) => opening,
+                    Err(error @ Error::Corrupt(_)) => {
+                        if self
+                            .db
+                            .item(item.id)
+                            .await?
+                            .is_none_or(|saved| !visible(&saved))
+                        {
+                            return Err(Error::Repairing);
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let Opening {
+                    item: current,
+                    meta,
+                    source,
+                    version,
+                    _lease,
+                    ..
+                } = opening;
+                let whole_articles = origin.delivery == Delivery::Fuse;
+                let Some(session) = self.sessions.start(
+                    current.id,
+                    current.path.clone(),
+                    current.size.unwrap_or(0),
+                    origin,
+                ) else {
+                    return Err(if self.sessions.is_sealed() {
+                        Error::ShuttingDown
+                    } else {
+                        Error::Repairing
+                    });
+                };
+                // A fork repair or deletion may finish while open waits for the
+                // publication fence. Register first so a new repair cannot start.
+                if self.db.item(current.id).await?.is_none_or(|saved| {
+                    !visible(&saved)
+                        || saved.meta_blob != current.meta_blob
+                        || saved.nzb_blob != current.nzb_blob
+                }) {
+                    return Err(Error::Repairing);
+                }
                 if !session.bind_source(&meta) {
                     return Err(Error::Repairing);
                 }
                 let fingerprint = meta.fingerprint(&self.client)?;
-                let trace = session.trace();
-                let report = self.report.as_ref().map(|report| {
-                    let (report, id) = (Arc::clone(report), item.id);
-                    Arc::new(move |index, fault| report(id, index, fault)) as Report
-                });
-                let gaps = self.gaps(item, &meta);
-                let reader = Reader::new(
-                    &meta,
-                    &self.client,
-                    &self.budget,
-                    self.cache.as_ref(),
-                    self.read_ahead.load(Ordering::Relaxed),
-                    trace.as_ref(),
-                    report.as_ref(),
-                )?
-                .with_filler(&meta, &item.name)
-                .with_gaps(Arc::clone(&gaps))
-                .with_watch(session.watch());
-                let reader = match &self.native_cache {
-                    Some(cache) => {
-                        let key = infinidysk_native_cache::Key::from_fingerprint(
-                            item.id.0,
-                            fingerprint,
-                            item.size.unwrap_or(0),
-                        );
+                let native_version = version.clone();
+                let current_item = current.clone();
+                let reader = live::Opened {
+                    db: self.db.clone(),
+                    item: current,
+                    client: Arc::clone(&self.client),
+                    budget: self.budget.clone(),
+                    cache: self.cache.clone(),
+                    read_ahead: self.read_ahead.load(Ordering::Relaxed),
+                    trace: session.trace(),
+                    report: self.report.clone(),
+                    gaps: Some((
+                        Arc::clone(&self.gaps),
+                        self.gap_tolerance.load(Ordering::Relaxed),
+                    )),
+                    watch: Some(session.watch()),
+                    whole_articles,
+                }
+                .reader(&meta.file, source, version)?;
+                let native = if let Some(cache) = &self.native_cache {
+                    match meta
+                        .native_fingerprint(&self.db, current_item.nzb_blob, fingerprint)
+                        .await
+                    {
+                        Ok(digest) => Some((cache, digest)),
+                        Err(error) => {
+                            tracing::debug!(reason = %error, "native cache lookup deferred");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (reader, fence) = if let Some((cache, digest)) = native {
+                    let key = infinidysk_native_cache::Key::from_fingerprint(
+                        current_item.id.0,
+                        digest,
+                        current_item.size.unwrap_or(0),
+                    );
+                    (
                         native::NativeReader::wrap(
                             reader,
                             Arc::clone(cache),
                             key,
-                            gaps,
+                            live::gaps(
+                                &self.gaps,
+                                &current_item,
+                                &meta,
+                                native_version.as_ref(),
+                                self.gap_tolerance.load(Ordering::Relaxed),
+                                &self.client,
+                            ),
                             session.native_cache_counter(),
                             Arc::clone(&self.backfills),
-                        )
-                    }
-                    None => reader,
+                        ),
+                        native_version,
+                    )
+                } else {
+                    (reader, None)
                 };
                 let reader = revision::RevisionReader::wrap(
                     reader,
                     meta,
                     Arc::clone(&self.client),
                     fingerprint,
+                    fence,
                 );
                 Ok(Some(Handle::new(reader, Some(session))))
             }
@@ -790,24 +1393,32 @@ impl Vfs {
     /// A reader for media analysis: shared cache, minimum read window, no session or
     /// fault reports, and reads fail instead of zero-filling.
     pub async fn open_analysis(&self, item: &Item) -> Result<Reader, Error> {
-        let meta = self.meta(item).await?;
-        let fingerprint = meta.fingerprint(&self.client)?;
-        let reader = Reader::new(
-            &meta,
-            &self.client,
-            &self.budget,
-            self.cache.as_ref(),
-            0,
-            None,
-            None,
-        )?
-        .into_strict();
-        Ok(revision::RevisionReader::wrap(
-            reader,
+        let Opening {
+            item,
             meta,
-            Arc::clone(&self.client),
-            fingerprint,
-        ))
+            source,
+            version,
+            _lease,
+            ..
+        } = self.opening(item).await?;
+        let mut reader = live::Opened {
+            db: self.db.clone(),
+            item,
+            client: Arc::clone(&self.client),
+            budget: self.budget.clone(),
+            cache: self.cache.clone(),
+            read_ahead: 0,
+            trace: None,
+            report: None,
+            gaps: None,
+            watch: None,
+            whole_articles: true,
+        }
+        .reader(&meta.file, source, version)?;
+        if let Reader::Live(live) = &mut reader {
+            live.settle_publications();
+        }
+        Ok(reader)
     }
 
     /// Background warming has no playback session, filler or hedges. Its bounded
@@ -818,14 +1429,25 @@ impl Vfs {
         floor: usize,
         shared_window: Option<usize>,
     ) -> Result<Reader, Error> {
+        let Opening {
+            meta,
+            source,
+            version,
+            _lease,
+            ..
+        } = self.opening(item).await?;
         let report = self.report.as_ref().map(|report| {
-            let (report, id) = (Arc::clone(report), item.id);
-            Arc::new(move |index, fault| report(id, index, fault)) as Report
+            let (report, id, version) = (Arc::clone(report), item.id, version.clone());
+            Arc::new(move |index, fault| {
+                if version.as_ref().is_none_or(ReadVersion::is_current) {
+                    report(id, version.clone(), index, fault);
+                }
+            }) as Report
         });
-        let meta = self.meta(item).await?;
         let fingerprint = meta.fingerprint(&self.client)?;
         let reader = Reader::new(
             &meta,
+            source,
             &self.client,
             &self.budget,
             self.cache.as_ref(),
@@ -839,11 +1461,100 @@ impl Vfs {
             meta,
             Arc::clone(&self.client),
             fingerprint,
+            version,
         ))
     }
 
-    /// The file's decoded metadata; concurrent first opens fetch it once.
-    async fn meta(&self, item: &Item) -> Result<Arc<CachedMeta>, Error> {
+    async fn opening(&self, item: &Item) -> Result<Opening, Error> {
+        if !self.coordinates_repairs() {
+            let (generation, meta) = self.meta(item).await?;
+            return Ok(Opening {
+                generation,
+                item: item.clone(),
+                meta,
+                source: None,
+                version: None,
+                _lease: None,
+            });
+        }
+        // A retained node may predate a restored NZB link; without it the repair
+        // context below could not find committed repairs.
+        let current;
+        let item = if item.nzb_blob.is_none() {
+            current = self.db.item(item.id).await?;
+            current.as_ref().unwrap_or(item)
+        } else {
+            item
+        };
+        // A health write can advance the metadata generation mid-open; reload a few times.
+        let mut stale = 0;
+        loop {
+            let stamp = self.fences.stamp();
+            let (generation, meta) = self.meta(item).await?;
+            match self
+                .fences
+                .admit(stamp, item.id, scope::Scope::new(item.nzb_blob, &meta.file))
+            {
+                fence::Admission::Retry => {}
+                fence::Admission::Wait(mut done) => {
+                    let _ = done.changed().await;
+                }
+                fence::Admission::Ready(fence) => {
+                    let lease = fence.read().await?;
+                    if stamp != self.fences.stamp() {
+                        continue;
+                    }
+                    let Some(source) = self.repair_context(item, generation, &meta).await? else {
+                        stale += 1;
+                        if stale >= 3 {
+                            return Err(Error::Corrupt(
+                                "repair metadata changed while opening file",
+                            ));
+                        }
+                        continue;
+                    };
+                    return Ok(Opening {
+                        generation,
+                        item: item.clone(),
+                        meta,
+                        source,
+                        version: Some(fence.version()),
+                        _lease: Some(lease),
+                    });
+                }
+            }
+        }
+    }
+
+    async fn repair_context(
+        &self,
+        item: &Item,
+        meta_generation: i64,
+        meta: &FileMeta,
+    ) -> Result<Option<Option<(BlobId, i64)>>, Error> {
+        let Some((metadata, nzb)) = item.meta_blob.zip(item.nzb_blob) else {
+            return Ok(Some(None));
+        };
+        let Some((generation, current)) =
+            self.db.repair_generations(item.id, metadata, nzb).await?
+        else {
+            return if self.db.may_have_repairs() && meta.has_placeholders() {
+                Err(Error::Corrupt("repair source changed while opening file"))
+            } else {
+                Ok(Some(None))
+            };
+        };
+        // Cached metadata can straddle a blob update; never pair it with newer NZB bytes.
+        // `None` asks the caller to reload the metadata and admit again.
+        if current != meta_generation {
+            return Ok(None);
+        }
+        Ok(Some(Some((nzb, generation))))
+    }
+
+    /// The file's decoded metadata and its blob generation; concurrent first opens
+    /// fetch it once.
+    async fn meta(&self, item: &Item) -> Result<(i64, Arc<CachedMeta>), Error> {
         let id = item
             .meta_blob
             .ok_or(Error::Corrupt("file has no metadata"))?;
@@ -851,25 +1562,22 @@ impl Vfs {
         let key = (id, self.db.blob_epoch());
         self.metas
             .get_or_insert_async(&key, async {
-                let raw = self
+                let (generation, raw) = self
                     .db
-                    .blob(id)
+                    .blob_with_generation(id)
                     .await?
                     .ok_or(Error::Corrupt("metadata blob is missing"))?;
-                let file = blob::decode_meta(&raw)?;
-
-                Ok(Arc::new(CachedMeta {
-                    file,
-                    fingerprint: OnceLock::new(),
-                    repaired_fingerprint: Mutex::new(None),
-                }))
+                Ok((
+                    generation,
+                    Arc::new(CachedMeta::new(blob::decode_meta(&raw)?)),
+                ))
             })
             .await
     }
 
     /// Like [`open_analysis`](Self::open_analysis), but uncached, for a file not stored yet.
     pub fn open_meta(&self, meta: &FileMeta) -> Result<Reader, Error> {
-        Ok(Reader::new(meta, &self.client, &self.budget, None, 0, None, None)?.into_strict())
+        Ok(Reader::new(meta, None, &self.client, &self.budget, None, 0, None, None)?.into_strict())
     }
 }
 
@@ -900,6 +1608,12 @@ fn id_range(prefix: &str) -> Result<(ItemId, Option<ItemId>), Error> {
     Ok((ItemId(Uuid::from_u128(value << shift)), end))
 }
 
+/// Whether `path` is `dir` or below it; `/a/b2` is not below `/a/b`.
+fn is_at_or_below(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,5 +1624,97 @@ mod tests {
         assert_eq!(start.0, Uuid::from_u128(0xabcde << 108));
         assert_eq!(end.map(|e| e.0), Some(Uuid::from_u128(0xabcdf << 108)));
         assert_eq!(id_range("fffff").map(|r| r.1).ok(), Some(None));
+    }
+
+    #[test]
+    fn a_reader_below_a_deleted_folder_counts_and_a_sibling_does_not() {
+        let job = "/content/manual/job";
+        assert!(is_at_or_below(job, job));
+        assert!(is_at_or_below("/content/manual/job/a.mkv", job));
+        assert!(!is_at_or_below("/content/manual/job2/a.mkv", job));
+        assert!(!is_at_or_below("/content/manual", job));
+    }
+
+    #[test]
+    fn meta_weight_accounts_for_message_ids_fallbacks_and_par2_hashes() {
+        use infinidysk_core::NzbFile;
+
+        let plain = FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: vec![Segment {
+                    id: "part1@example.test".to_owned(),
+                    size: 750_000,
+                    fallbacks: Vec::new(),
+                }],
+                sizes_trusted: true,
+                missing: Vec::new(),
+                corrupt: Vec::new(),
+            },
+            proof: None,
+        });
+        let with_extras = FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: vec![Segment {
+                    id: "part1@example.test".to_owned(),
+                    size: 750_000,
+                    fallbacks: vec![
+                        "fallback1@example.test".to_owned(),
+                        "fallback2@example.test".to_owned(),
+                    ],
+                }],
+                sizes_trusted: true,
+                missing: vec![0],
+                corrupt: Vec::new(),
+            },
+            proof: Some(Par2Proof {
+                set_id: None,
+                file_length: 750_000,
+                slice_size: 750,
+                slice_md5: vec![[0_u8; 16]; 1000],
+                slice_crc32: vec![0_u32; 1000],
+                file_id: [0_u8; 16],
+                file_md5: [0_u8; 16],
+                md5_16k: [0_u8; 16],
+            }),
+        });
+
+        let w_plain = meta_weight(&plain);
+        let w_extras = meta_weight(&with_extras);
+        assert!(w_plain > META_BASE_BYTES);
+        // 1000 PAR2 slices alone add 20,000 bytes plus fallbacks.
+        assert!(
+            w_extras >= w_plain + 20_000,
+            "expected PAR2 + fallbacks to add >= 20 KB: plain={w_plain}, extras={w_extras}"
+        );
+
+        let capacity = (w_plain + w_extras) * 4;
+        let metas = Metas::with_options(
+            quick_cache::OptionsBuilder::new()
+                .shards(1)
+                .estimated_items_capacity(16)
+                .weight_capacity(capacity)
+                .build()
+                .expect("both required options are set"),
+            BySegments,
+            RandomState::new(),
+            quick_cache::sync::DefaultLifecycle::default(),
+        );
+        let k_plain = (BlobId(Uuid::from_u128(1)), 0);
+        let k_extras = (BlobId(Uuid::from_u128(2)), 0);
+        metas.insert(k_plain, (1, Arc::new(CachedMeta::new(plain))));
+        metas.insert(k_extras, (1, Arc::new(CachedMeta::new(with_extras))));
+        assert_eq!(metas.weight(), w_plain + w_extras);
+        let shrunk = w_plain * 2;
+        metas.set_capacity(shrunk);
+        assert_eq!(metas.capacity(), shrunk);
+        assert!(metas.get(&k_extras).is_none());
+        assert_eq!(
+            metas.weight(),
+            if metas.get(&k_plain).is_some() {
+                w_plain
+            } else {
+                0
+            }
+        );
     }
 }

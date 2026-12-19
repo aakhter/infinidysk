@@ -1,9 +1,11 @@
 //! Segment cache shared by every reader: decoded bodies by message-id in memory and
 //! optionally on disk, and one fetch in flight per article that concurrent readers join
-//! instead of repeating.
+//! instead of repeating. Each body keeps where it is posted, so a reader whose layout
+//! puts the article elsewhere asks providers instead of taking it.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::hash::RandomState;
 use std::path::PathBuf;
@@ -15,35 +17,64 @@ use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
-use infinidysk_nntp::{Client, Error, Progress, RepairRevision, Workload};
+use infinidysk_nntp::{
+    Body, Client, Demand, Error, Expect, FollowGuard, HedgeHint, Progress, RepairRevision, Workload,
+};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
-use crate::disk::{Disk, DiskStats};
+use crate::disk::{Disk, DiskStats, PinArticle, PinError, PinLease, PinMode, Posted};
 
 /// Typical article size, to size the cache's index up front.
 const TYPICAL_SEGMENT: u64 = 700 * 1024;
 
-type Body = Result<Bytes, Arc<Error>>;
+/// Body bytes and whether this call fetched them directly from a provider (not memory,
+/// disk or a joined flight).
+type Served = Result<(Bytes, bool), Arc<Error>>;
+type Fetched = Result<Entry, Arc<Error>>;
 /// A body, and whether it came from the disk tier.
-type Landed = Result<(Bytes, bool), Arc<Error>>;
+type Landed = Result<(Entry, bool), Arc<Error>>;
 type Flight = Shared<BoxFuture<'static, Landed>>;
+
+/// A decoded body and where it is posted.
+#[derive(Clone, Debug)]
+struct Entry {
+    data: Bytes,
+    posted: Posted,
+}
+
+impl Entry {
+    fn new(body: &Body) -> Self {
+        Self {
+            data: body.data.clone(),
+            posted: Posted {
+                offset: body.offset,
+                announced: body.announced,
+            },
+        }
+    }
+
+    /// Check placement against the decoded bytes kept in the cache.
+    fn fits(&self, expect: Option<Expect>) -> bool {
+        expect.is_none_or(|expect| expect.admits(self.posted.offset, self.data.len() as u64))
+    }
+}
 
 #[derive(Clone)]
 struct ByLength;
 
-impl Weighter<Arc<str>, Bytes> for ByLength {
-    fn weight(&self, _: &Arc<str>, data: &Bytes) -> u64 {
-        (data.len() as u64).max(1)
+impl Weighter<Arc<str>, Entry> for ByLength {
+    fn weight(&self, _: &Arc<str>, entry: &Entry) -> u64 {
+        (entry.data.len() as u64).max(1)
     }
 }
 
 type Memory = quick_cache::sync::Cache<
     Arc<str>,
-    Bytes,
+    Entry,
     ByLength,
     RandomState,
-    DefaultLifecycle<Arc<str>, Bytes>,
+    DefaultLifecycle<Arc<str>, Entry>,
 >;
 
 struct Stamped {
@@ -94,6 +125,9 @@ pub struct Cache {
     disk: RwLock<Option<Arc<Disk>>>,
     /// The directory and reason the configured disk tier did not start.
     disk_failure: Mutex<Option<(PathBuf, String)>>,
+    /// A failed startup open must keep eviction gated even if a settings
+    /// apply reopens the directory before the pin worker retries.
+    retry_restore: AtomicBool,
     inflight: Mutex<Inflight>,
     lineage: tokio::sync::Mutex<Option<([u8; 16], u64)>>,
     lineage_sealed: AtomicBool,
@@ -102,23 +136,77 @@ pub struct Cache {
     joined: AtomicU64,
     playback_warming_overlaps: AtomicU64,
     misses: AtomicU64,
+    bypassed: AtomicU64,
     bytes_served: AtomicU64,
+}
+
+/// Permit and flight priority for a body fetch.
+#[derive(Clone, Debug)]
+pub(crate) enum Priority {
+    Stream(Demand),
+    Background(Workload),
+}
+
+impl Priority {
+    pub(crate) const fn workload(&self) -> Workload {
+        match self {
+            Self::Stream(_) => Workload::Stream,
+            Self::Background(workload) => *workload,
+        }
+    }
+
+    const fn demand(&self) -> Option<&Demand> {
+        match self {
+            Self::Stream(demand) => Some(demand),
+            Self::Background(_) => None,
+        }
+    }
+
+    pub(crate) async fn provider_body(
+        &self,
+        client: &Client,
+        message_id: &str,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
+        if client.repair_revision(message_id) != RepairRevision::Base {
+            return client
+                .body_with(message_id, self.workload(), probe, None, expect)
+                .await;
+        }
+        match self {
+            Self::Stream(demand) => {
+                client
+                    .provider_stream_body(message_id, probe, progress, expect, demand)
+                    .await
+            }
+            Self::Background(workload) => {
+                client
+                    .provider_body_with(message_id, *workload, probe, progress, expect)
+                    .await
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct Inflight {
     generation: u64,
     /// Weak, so a fetch every reader abandoned is dropped (and its request cancelled).
-    flights: HashMap<Arc<str>, WeakFlight>,
+    flights: HashMap<Arc<str>, FlightEntry>,
 }
 
-/// A flight's generation, future, leader wait and starting workload.
-type WeakFlight = (
-    u64,
-    WeakShared<BoxFuture<'static, Landed>>,
-    Option<Arc<Wait>>,
-    Workload,
-);
+/// A flight's generation, future, leader wait, leader demand, starting workload and the
+/// expectation it fetches with.
+struct FlightEntry {
+    generation: u64,
+    future: WeakShared<BoxFuture<'static, Landed>>,
+    leader: Option<Arc<Wait>>,
+    demand: Option<Demand>,
+    workload: Workload,
+    expect: Option<Expect>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheConfig {
@@ -153,8 +241,93 @@ pub struct CacheStats {
     pub joined: u64,
     /// Segments fetched from providers.
     pub misses: u64,
+    /// Bodies held for an article but posted elsewhere than a reader's layout expects,
+    /// so that reader asked providers.
+    pub bypassed: u64,
     /// Bytes served without a provider request of their own.
     pub bytes_served: u64,
+}
+
+impl Cache {
+    pub async fn reserve_pin(
+        &self,
+        articles: &[PinArticle],
+        mode: PinMode,
+    ) -> Result<PinLease, PinError> {
+        let Some(disk) = self.disk() else {
+            return Err(if self.retrying_restore() {
+                PinError::Unavailable
+            } else {
+                PinError::Disabled
+            });
+        };
+        disk.reserve(articles, mode).await
+    }
+
+    #[must_use]
+    pub fn retrying_restore(&self) -> bool {
+        self.retry_restore.load(Ordering::Acquire)
+    }
+
+    pub fn finish_restoring_pins(&self) {
+        self.retry_restore.store(false, Ordering::Release);
+        if let Some(disk) = self.disk() {
+            disk.restoring.store(false, Ordering::Release);
+        }
+    }
+
+    #[must_use]
+    pub fn damage_epoch(&self) -> u64 {
+        self.disk().map_or(0, |d| d.damage.load(Ordering::Acquire))
+    }
+
+    /// Foreground readers never wait for a pin. A pin may reuse an existing
+    /// flight or memory hit but must still wait for the disk acknowledgment.
+    pub async fn fill_pin(&self, client: &Client, article: &PinArticle) -> Result<(), PinError> {
+        let disk = self.disk().ok_or(PinError::Disabled)?;
+        if disk.verify(article).await? {
+            return Ok(());
+        }
+        let fits = |entry: &Entry| entry.fits(Some(article.expect));
+        let mut local = self.memory.get(&article.id).filter(fits);
+        if local.is_none() {
+            let flight = self
+                .inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .flights
+                .get(&article.id)
+                .and_then(|f| f.future.upgrade());
+            if let Some(flight) = flight
+                && let Ok((entry, _)) = flight.await
+                && fits(&entry)
+            {
+                local = Some(entry);
+            }
+        }
+        let entry = if let Some(entry) = local {
+            entry
+        } else {
+            let body = client
+                .provider_body_with(
+                    &article.id,
+                    Workload::Health,
+                    None,
+                    None,
+                    Some(article.expect),
+                )
+                .await
+                .map_err(|e| {
+                    if matches!(e, Error::NotFound) || e.is_bad_copy() {
+                        PinError::Missing
+                    } else {
+                        PinError::Provider
+                    }
+                })?;
+            Entry::new(&body)
+        };
+        disk.write_pin(article, entry.posted, entry.data).await
+    }
 }
 
 impl Cache {
@@ -180,6 +353,7 @@ impl Cache {
             pause: Mutex::default(),
             disk: RwLock::default(),
             disk_failure: Mutex::default(),
+            retry_restore: AtomicBool::new(false),
             inflight: Mutex::default(),
             lineage: tokio::sync::Mutex::new(None),
             lineage_sealed: AtomicBool::new(false),
@@ -188,6 +362,7 @@ impl Cache {
             joined: AtomicU64::new(0),
             playback_warming_overlaps: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            bypassed: AtomicU64::new(0),
             bytes_served: AtomicU64::new(0),
         }
     }
@@ -196,6 +371,12 @@ impl Cache {
     /// in memory. A new disk directory starts empty; one that cannot be written leaves
     /// the disk tier off with a warning.
     pub async fn configure(&self, config: &CacheConfig) {
+        self.configure_for_start(config, self.retrying_restore())
+            .await;
+    }
+
+    /// Keep startup eviction behind the restoration of persisted reservations.
+    pub async fn configure_for_start(&self, config: &CacheConfig, restoring: bool) {
         let lineage = self.lineage.lock().await;
         self.set_memory(config.memory_enabled, config.memory_bytes);
         let current = self.disk();
@@ -207,7 +388,14 @@ impl Cache {
                 Some(disk)
             }
             (Some(want), current) => {
-                match Disk::open(want.dir.clone(), want.max_bytes, want.max_age.as_secs()).await {
+                match Disk::open_for_cache(
+                    want.dir.clone(),
+                    want.max_bytes,
+                    want.max_age.as_secs(),
+                    restoring,
+                )
+                .await
+                {
                     Ok(disk) => {
                         // A symlinked or relative path reopens the same instance.
                         if current.is_some_and(|current| !Arc::ptr_eq(&current, &disk)) {
@@ -220,11 +408,14 @@ impl Cache {
                         Some(disk)
                     }
                     Err(error) => {
-                        tracing::warn!(
-                            dir = %want.dir.display(),
-                            reason = %error,
-                            "disk cache disabled: directory is not writable"
-                        );
+                        if !self.retrying_restore() {
+                            tracing::warn!(
+                                dir = %want.dir.display(),
+                                reason = %error,
+                                "disk cache disabled: directory is not writable"
+                            );
+                        }
+                        self.retry_restore.store(restoring, Ordering::Release);
                         failure = Some((want.dir.clone(), error.to_string()));
                         None
                     }
@@ -326,31 +517,68 @@ impl Cache {
             .clone()
     }
 
-    /// Keeps an original decoded body. Admission-stamped sinks use `insert_revision`.
-    pub fn insert(&self, message_id: &str, data: Bytes) {
-        self.insert_revision(message_id, RepairRevision::Base, data);
-    }
-    /// Uses the revision captured before the provider request, never the revision
-    /// current when a cancelled or delayed response finally reaches the sink.
-    pub fn insert_revision(&self, message_id: &str, revision: RepairRevision, data: Bytes) {
-        if let Some(key) = cache_key(message_id, revision) {
-            self.insert_key(&key, data);
-        }
-    }
-    fn insert_key(&self, key: &str, data: Bytes) {
-        if let Some(disk) = self.disk() {
-            disk.offer(key, data.clone());
-        }
-        self.remember(key, data);
+    /// Keeps a decoded body for later readers, unless one is held: a body no layout
+    /// checked never replaces one.
+    pub fn insert(&self, message_id: &str, body: &Body) {
+        self.insert_revision(message_id, RepairRevision::Base, body);
     }
 
-    fn remember(&self, message_id: &str, data: Bytes) {
+    /// Store only under the revision captured at request admission.
+    pub fn insert_revision(&self, id: &str, revision: RepairRevision, body: &Body) {
+        let Some(key) = cache_key(id, revision) else {
+            return;
+        };
+        let message_id = key.as_ref();
+        let entry = Entry::new(body);
+        if let Some(disk) = self.disk() {
+            disk.offer(message_id, entry.posted, entry.data.clone());
+        }
+        self.remember(message_id, entry, false);
+    }
+
+    /// Keeps `entry` in memory; `replace` drops a body held for the article.
+    fn remember(&self, message_id: &str, entry: Entry, replace: bool) {
         let _toggle = self.toggle.read().unwrap_or_else(PoisonError::into_inner);
         if self.enabled.load(Ordering::Relaxed) {
             #[cfg(test)]
             self.paused();
-            self.memory.insert(message_id.into(), data);
+            if replace {
+                self.memory.insert(message_id.into(), entry);
+            } else {
+                // Insert-if-absent in one step: a checked insert that lands first wins.
+                let key: Arc<str> = message_id.into();
+                let _ = self
+                    .memory
+                    .get_or_insert_with(&key, || Ok::<_, Infallible>(entry));
+            }
         }
+    }
+
+    /// Keeps a body a provider served. One that fit the caller's layout replaces what
+    /// is held, on disk too when the caller found that copy there and passed it over.
+    fn keep(&self, message_id: &str, entry: &Entry, checked: bool, replace_disk: bool) {
+        if let Some(disk) = self.disk() {
+            if checked && replace_disk {
+                disk.replace(message_id, entry.posted, entry.data.clone());
+            } else {
+                disk.offer(message_id, entry.posted, entry.data.clone());
+            }
+        }
+        self.remember(message_id, entry.clone(), checked);
+    }
+
+    /// Counts and traces a held body a reader passed over.
+    fn bypass(&self, message_id: &str, entry: &Entry, expect: Option<Expect>, tier: Tier) {
+        self.bypassed.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            message_id,
+            ?tier,
+            offset = entry.posted.offset,
+            announced = entry.posted.announced,
+            len = entry.data.len(),
+            ?expect,
+            "passing over a cached copy posted elsewhere"
+        );
     }
 
     #[cfg(test)]
@@ -388,111 +616,151 @@ impl Cache {
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
             joined: self.joined.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            bypassed: self.bypassed.load(Ordering::Relaxed),
             bytes_served: self.bytes_served.load(Ordering::Relaxed),
         }
     }
 
-    /// Verified retained memory only: maintenance must not join/start a playback
-    /// provider flight, which would bypass its own workload and wire admission.
-    pub(crate) fn retained(
-        &self,
-        client: &Client,
-        id: &str,
-        begin: Option<u64>,
-        probe: Option<&Probe>,
-    ) -> Result<Option<bytes::Bytes>, Arc<Error>> {
-        let revision = client.repair_revision(id);
-        let key = cache_key(id, revision).ok_or_else(|| Arc::new(Error::Unavailable))?;
-        let data = self
-            .enabled
-            .load(Ordering::Relaxed)
-            .then(|| self.memory.get(key.as_ref()))
-            .flatten();
-        if let Some(data) = &data {
-            if client.repair_revision(id) != revision {
-                return Err(Arc::new(Error::Unavailable));
-            }
-            client
-                .check_cached_repair(id, revision, begin, data.len())
-                .map_err(Arc::new)?;
-            self.served(&self.memory_hits, data, Tier::Memory, probe);
-        }
-        Ok(data)
-    }
     /// The article's body from memory, another reader's fetch in flight, or providers.
     /// Only a fetch this call starts sends to `progress`.
     pub(crate) async fn body(
         self: &Arc<Self>,
         client: &Arc<Client>,
         message_id: &str,
-        workload: Workload,
-        begin: Option<u64>,
+        priority: &Priority,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
-    ) -> Body {
+    ) -> Served {
         for _ in 0..2 {
             let revision = client.repair_revision(message_id);
-            let key =
-                cache_key(message_id, revision).ok_or_else(|| Arc::new(Error::Unavailable))?;
-            let cached = self
-                .enabled
-                .load(Ordering::Relaxed)
-                .then(|| self.memory.get(key.as_ref()))
-                .flatten();
-            if let Some(data) = cached {
-                if client.repair_revision(message_id) != revision {
-                    continue;
-                }
-                client
-                    .check_cached_repair(message_id, revision, begin, data.len())
-                    .map_err(Arc::new)?;
-                self.served(&self.memory_hits, &data, Tier::Memory, probe);
-                return Ok(data);
+            let stamp = Stamped::new(message_id, revision)?;
+            let result = self
+                .body_at_revision(client, stamp, priority, expect, probe, progress.clone())
+                .await;
+            if client.repair_revision(message_id) == revision {
+                return result;
             }
-            let stamped = Stamped {
-                message: message_id.into(),
-                key: key.as_ref().into(),
-                revision,
-            };
-            let (flight, joined) =
-                self.flight(client, stamped, workload, begin, probe, progress.clone());
-            let result = flight.await;
-            if client.repair_revision(message_id) != revision {
-                continue;
-            }
-            let (data, from_disk) = result?;
-            client
-                .check_cached_repair(message_id, revision, begin, data.len())
-                .map_err(Arc::new)?;
-            if joined {
-                self.served(&self.joined, &data, Tier::Shared, probe);
-            } else if from_disk {
-                self.served(&self.disk_hits, &data, Tier::Disk, probe);
-            }
-            return Ok(data);
+            leave(probe);
         }
-        Err(Arc::new(Error::Unavailable))
+        Err(Arc::new(Error::RepairUnavailable))
     }
 
-    async fn fetch(
+    async fn body_at_revision(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        stamp: Stamped,
+        priority: &Priority,
+        expect: Option<Expect>,
+        probe: Option<&Probe>,
+        progress: Option<Progress>,
+    ) -> Served {
+        let message = Arc::clone(&stamp.message);
+        let message_id = message.as_ref();
+        let cached = self
+            .enabled
+            .load(Ordering::Relaxed)
+            .then(|| self.memory.get(&stamp.key))
+            .flatten();
+        if let Some(entry) = cached {
+            if entry.fits(expect) {
+                client
+                    .check_cached_repair(
+                        message_id,
+                        stamp.revision,
+                        expect.map(|e| e.offset),
+                        entry.data.len(),
+                    )
+                    .map_err(Arc::new)?;
+                self.served(&self.memory_hits, &entry.data, Tier::Memory, probe);
+                return Ok((entry.data, false));
+            }
+            self.bypass(message_id, &entry, expect, Tier::Memory);
+        }
+        let (flight, joined) =
+            self.flight(client, stamp, priority, expect, probe, progress.clone());
+        let landed = flight.await;
+        let Some(Joined {
+            expect: theirs,
+            follow,
+        }) = joined
+        else {
+            let (entry, from_disk) = landed?;
+            if from_disk {
+                self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
+            }
+            return Ok((entry.data, !from_disk));
+        };
+        drop(follow);
+        // Another reader's fetch checked its own layout, not this one.
+        match landed {
+            Ok((entry, _)) if entry.fits(expect) => {
+                self.served(&self.joined, &entry.data, Tier::Shared, probe);
+                Ok((entry.data, false))
+            }
+            Ok((entry, _)) => {
+                self.bypass(message_id, &entry, expect, Tier::Shared);
+                leave(probe);
+                let fetched = self
+                    .direct(
+                        client,
+                        message_id,
+                        priority,
+                        expect,
+                        probe,
+                        progress.as_ref(),
+                    )
+                    .await;
+                fetched.map(|entry| (entry.data, true))
+            }
+            // A fetch with another expectation may have rejected a copy that fits this
+            // one, as misplaced or behind a provider that failed after it. Only a miss
+            // everywhere holds for every expectation.
+            Err(error) if theirs != expect && !matches!(*error, Error::NotFound) => {
+                leave(probe);
+                let fetched = self
+                    .direct(
+                        client,
+                        message_id,
+                        priority,
+                        expect,
+                        probe,
+                        progress.as_ref(),
+                    )
+                    .await;
+                fetched.map(|entry| (entry.data, true))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Fetches from providers outside any shared flight, keeping the result.
+    async fn direct(
         &self,
         client: &Client,
-        stamp: &Stamped,
-        workload: Workload,
-        begin: Option<u64>,
+        message_id: &str,
+        priority: &Priority,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
-    ) -> Body {
+    ) -> Fetched {
+        let stamp = Stamped::new(message_id, client.repair_revision(message_id))?;
+        self.provided(&stamp.key, expect, false, async {
+            let body = priority
+                .provider_body(client, message_id, probe, progress, expect)
+                .await?;
+            if client.repair_revision(message_id) != stamp.revision {
+                return Err(Error::RepairUnavailable);
+            }
+            Ok(body)
+        })
+        .await
+    }
+
+    /// Keep only an accepted early winner, without replacing the shared flight.
+    pub(super) fn early_winner(&self, message_id: &str, body: &Body, checked: bool) {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let body = client
-            .body_with(&stamp.message, workload, probe, progress, begin)
-            .await;
-        if client.repair_revision(&stamp.message) != stamp.revision {
-            return Err(Arc::new(Error::Unavailable));
-        }
-        let data = body.map_err(Arc::new)?.data;
-        self.insert_key(&stamp.key, data.clone());
-        Ok(data)
+        self.keep(message_id, &Entry::new(body), checked, false);
     }
 
     /// Races a slow fetch from providers outside any shared flight, keeping the result.
@@ -500,18 +768,33 @@ impl Cache {
         &self,
         client: &Client,
         message_id: &str,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
-    ) -> Body {
-        let stamp = Stamped::new(message_id, client.repair_revision(message_id))?;
+        hint: HedgeHint,
+    ) -> Served {
+        let fetched = self
+            .provided(message_id, expect, false, async {
+                client
+                    .provider_hedge_with(message_id, probe, None, expect, hint)
+                    .await
+            })
+            .await;
+        fetched.map(|entry| (entry.data, true))
+    }
+
+    /// The body `request` gets from providers, kept for later readers.
+    async fn provided(
+        &self,
+        message_id: &str,
+        expect: Option<Expect>,
+        replace_disk: bool,
+        request: impl Future<Output = Result<Body, Error>>,
+    ) -> Fetched {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let body = client.hedge(message_id, probe, begin).await;
-        if client.repair_revision(message_id) != stamp.revision {
-            return Err(Arc::new(Error::Unavailable));
-        }
-        let data = body.map_err(Arc::new)?.data;
-        self.insert_key(&stamp.key, data.clone());
-        Ok(data)
+        let body = request.await.map_err(Arc::new)?;
+        let entry = Entry::new(&body);
+        self.keep(message_id, &entry, expect.is_some(), replace_disk);
+        Ok(entry)
     }
 
     fn served(&self, counter: &AtomicU64, data: &Bytes, tier: Tier, probe: Option<&Probe>) {
@@ -526,43 +809,56 @@ impl Cache {
         }
     }
 
-    /// The fetch in flight for `message_id`, and whether it was already running.
+    /// The fetch in flight for `message_id`, and the expectation it was started with when
+    /// it was already running.
     fn flight(
         self: &Arc<Self>,
         client: &Arc<Client>,
         stamp: Stamped,
-        workload: Workload,
-        begin: Option<u64>,
+        priority: &Priority,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
-    ) -> (Flight, bool) {
+    ) -> (Flight, Option<Joined>) {
+        let workload = priority.workload();
         let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((generation, flight, leader)) = inflight
+        if let Some((generation, flight, leader, leader_demand, theirs)) = inflight
             .flights
             .get(&stamp.key)
-            .filter(|(_, _, _, started)| {
-                workload != Workload::Stream || *started == Workload::Stream
-            })
-            .and_then(|(generation, weak, leader, _)| {
-                Some((*generation, weak.upgrade()?, leader.clone()))
+            .filter(|entry| workload != Workload::Stream || entry.workload == Workload::Stream)
+            .and_then(|entry| {
+                Some((
+                    entry.generation,
+                    entry.future.upgrade()?,
+                    entry.leader.clone(),
+                    entry.demand.clone(),
+                    entry.expect,
+                ))
             })
         {
             drop(inflight);
+            let follow = match (priority.demand(), leader_demand) {
+                (Some(demand), Some(leader_demand)) => Some(demand.follow(&leader_demand)),
+                _ => None,
+            };
             if let Some(probe) = probe {
                 probe.step(Step::Joined { flight: generation });
                 if let (Some(wait), Some(leader)) = (&probe.wait, leader) {
                     wait.follow(leader);
                 }
             }
-            return (flight, true);
+            return (
+                flight,
+                Some(Joined {
+                    expect: theirs,
+                    follow,
+                }),
+            );
         }
         if workload == Workload::Stream
-            && inflight
-                .flights
-                .get(&stamp.key)
-                .is_some_and(|(_, flight, _, started)| {
-                    *started == Workload::Warm && flight.upgrade().is_some()
-                })
+            && inflight.flights.get(&stamp.key).is_some_and(|entry| {
+                entry.workload == Workload::Warm && entry.future.upgrade().is_some()
+            })
         {
             self.playback_warming_overlaps
                 .fetch_add(1, Ordering::Relaxed);
@@ -579,26 +875,50 @@ impl Cache {
             generation,
         };
         let key = Arc::clone(&stamp.key);
-        let (cache, client, probe) = (Arc::clone(self), Arc::clone(client), probe.cloned());
+        let (cache, client, probe, owned_priority) = (
+            Arc::clone(self),
+            Arc::clone(client),
+            probe.cloned(),
+            priority.clone(),
+        );
         let flight = async move {
+            let mut passed_over = false;
             if let Some(disk) = cache.disk()
-                && let Some(data) = disk.get(&landing.key, probe.as_ref()).await
+                && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
-                client
-                    .check_cached_repair(&stamp.message, stamp.revision, begin, data.len())
-                    .map_err(Arc::new)?;
-                cache.remember(&landing.key, data.clone());
-                return Ok((data, true));
+                let entry = Entry { data, posted };
+                if entry.fits(expect) {
+                    client
+                        .check_cached_repair(
+                            &stamp.message,
+                            stamp.revision,
+                            expect.map(|e| e.offset),
+                            entry.data.len(),
+                        )
+                        .map_err(Arc::new)?;
+                    // Only a checked hit replaces what a concurrent fetch kept meanwhile.
+                    cache.remember(&landing.key, entry.clone(), expect.is_some());
+                    return Ok((entry, true));
+                }
+                cache.bypass(&landing.key, &entry, expect, Tier::Disk);
+                passed_over = true;
             }
             let body = cache
-                .fetch(
-                    &client,
-                    &stamp,
-                    workload,
-                    begin,
-                    probe.as_ref(),
-                    progress.as_ref(),
-                )
+                .provided(&landing.key, expect, passed_over, async {
+                    let body = owned_priority
+                        .provider_body(
+                            &client,
+                            &stamp.message,
+                            probe.as_ref(),
+                            progress.as_ref(),
+                            expect,
+                        )
+                        .await?;
+                    if client.repair_revision(&stamp.message) != stamp.revision {
+                        return Err(Error::RepairUnavailable);
+                    }
+                    Ok(body)
+                })
                 .await;
             drop(landing);
             Ok((body?, false))
@@ -606,12 +926,35 @@ impl Cache {
         .boxed()
         .shared();
         if let Some(weak) = flight.downgrade() {
-            inflight
-                .flights
-                .insert(key, (generation, weak, leader, workload));
+            inflight.flights.insert(
+                key,
+                FlightEntry {
+                    generation,
+                    future: weak,
+                    leader,
+                    demand: priority.demand().cloned(),
+                    workload,
+                    expect,
+                },
+            );
         }
         drop(inflight);
-        (flight, false)
+        (flight, None)
+    }
+}
+
+/// A fetch another reader had already started, the expectation it fetches with, and
+/// the follow guard that releases our blocking claim on it when this wait ends.
+struct Joined {
+    expect: Option<Expect>,
+    follow: Option<FollowGuard>,
+}
+
+/// A reader that joined a flight and now fetches on its own waits on its own fetch, so
+/// its hedging sees that fetch's stage instead of the finished leader's.
+fn leave(probe: Option<&Probe>) {
+    if let Some(wait) = probe.and_then(|probe| probe.wait.as_ref()) {
+        wait.leave();
     }
 }
 
@@ -635,7 +978,7 @@ impl Drop for Landing {
         if inflight
             .flights
             .get(&self.key)
-            .is_some_and(|(generation, _, _, _)| *generation == self.generation)
+            .is_some_and(|entry| entry.generation == self.generation)
         {
             inflight.flights.remove(&self.key);
         }
@@ -654,40 +997,55 @@ mod tests {
 
     use super::*;
 
+    fn entry(data: &'static [u8]) -> Entry {
+        Entry {
+            data: Bytes::from_static(data),
+            posted: Posted {
+                offset: 0,
+                announced: data.len() as u64,
+            },
+        }
+    }
+
     #[test]
     fn replacing_background_flights_preserves_sharing_and_cleanup() {
         for background in [Workload::Health, Workload::Queue, Workload::Warm] {
             let client = Arc::new(Client::new([]));
             let cache = Arc::new(Cache::new(true, 1 << 20));
-            let flight = |workload| {
+            let flight = |priority: &Priority| {
                 cache.flight(
                     &client,
                     Stamped::new("priority@test", RepairRevision::Base).unwrap(),
-                    workload,
+                    priority,
                     None,
                     None,
                     None,
                 )
             };
-            let (original, joined) = flight(background);
-            assert!(!joined);
-            let (follower, joined) = flight(background);
-            assert!(joined, "background readers still share");
-            let (playback, joined) = flight(Workload::Stream);
-            assert!(!joined, "playback replaces the background flight");
+            let bg = Priority::Background(background);
+            let stream = Priority::Stream(Demand::read_ahead());
+            let (original, joined) = flight(&bg);
+            assert!(joined.is_none());
+            let (follower, joined) = flight(&bg);
+            assert!(joined.is_some(), "background readers still share");
+            let (playback, joined) = flight(&stream);
+            assert!(joined.is_none(), "playback replaces the background flight");
             drop((original, follower));
-            assert!(flight(Workload::Stream).1, "old cleanup preserves playback");
-            assert!(flight(background).1, "background can join playback");
+            assert!(
+                flight(&stream).1.is_some(),
+                "old cleanup preserves playback"
+            );
+            assert!(flight(&bg).1.is_some(), "background can join playback");
             drop(playback);
             assert!(cache.inflight.lock().unwrap().flights.is_empty());
             assert_eq!(
                 cache.playback_warming_overlaps(),
                 u64::from(background == Workload::Warm)
             );
-            let (abandoned, _) = flight(Workload::Warm);
+            let (abandoned, _) = flight(&Priority::Background(Workload::Warm));
             drop(abandoned);
-            let (fresh_playback, joined) = flight(Workload::Stream);
-            assert!(!joined);
+            let (fresh_playback, joined) = flight(&stream);
+            assert!(joined.is_none());
             drop(fresh_playback);
             assert_eq!(
                 cache.playback_warming_overlaps(),
@@ -707,7 +1065,7 @@ mod tests {
         });
         let inserting = std::thread::spawn({
             let cache = Arc::clone(&cache);
-            move || cache.remember("<old@test>", Bytes::from_static(b"old"))
+            move || cache.remember("<old@test>", entry(b"old"), false)
         });
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -723,7 +1081,7 @@ mod tests {
 
         cache.set_memory(true, 1 << 20);
         assert!(cache.memory.get("<old@test>").is_none());
-        cache.remember("<new@test>", Bytes::from_static(b"new"));
+        cache.remember("<new@test>", entry(b"new"), false);
         assert!(cache.memory.get("<new@test>").is_some());
     }
 

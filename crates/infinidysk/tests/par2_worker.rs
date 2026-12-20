@@ -539,6 +539,29 @@ async fn provider_outages_keep_urgent_attempts_deferred_without_replacing_the_so
         .report(fixture.item.id, &[1], &[])
         .await
         .expect("fault");
+    let job = fixture
+        .db
+        .repair_attempts(1)
+        .await
+        .expect("attempt")
+        .remove(0);
+    let mut payload: serde_json::Value = serde_json::from_str(&job.payload).expect("payload");
+    payload["timeouts"] = 2.into();
+    let now = infinidysk_db::now_ms();
+    assert!(
+        fixture
+            .db
+            .update_repair_attempt(
+                &job,
+                &job.state,
+                job.priority,
+                now,
+                now,
+                &payload.to_string(),
+            )
+            .await
+            .expect("seed prior timeouts")
+    );
     assert!(
         fixture
             .worker
@@ -548,6 +571,21 @@ async fn provider_outages_keep_urgent_attempts_deferred_without_replacing_the_so
     );
     let jobs = fixture.worker.status().await.expect("status");
     assert_eq!(jobs[0].state, "deferred");
+    let saved = fixture
+        .db
+        .repair_attempts(1)
+        .await
+        .expect("attempt")
+        .remove(0);
+    let saved: serde_json::Value = serde_json::from_str(&saved.payload).expect("payload");
+    assert_eq!(
+        saved["timeouts"], 2,
+        "the next timeout must exhaust the limit"
+    );
+    assert_eq!(
+        jobs[0].reason.as_deref(),
+        Some("provider or execution unavailable; urgency retained")
+    );
     assert!(jobs[0].urgent);
     assert!(jobs[0].next_attempt <= infinidysk_db::now_ms() + 301_000);
     assert!(

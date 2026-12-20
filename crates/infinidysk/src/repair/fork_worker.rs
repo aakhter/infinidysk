@@ -779,8 +779,8 @@ impl Worker {
                         .disposition_with_timeouts(&row, "deferred", reason, next, Some(timeouts))
                         .await;
                 }
-                self.disposition_with_timeouts(&row, "deferred", reason, next, Some(0))
-                    .await
+                // A transient failure does not erase the timeouts already spent.
+                self.disposition(&row, "deferred", reason, next).await
             }
         }
     }

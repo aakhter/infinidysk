@@ -301,6 +301,9 @@ impl Health {
                         )
                         .await;
                 }
+                if self.unowned_release(item, status, writing).await? {
+                    return Ok(());
+                }
                 return match settings.unowned_action {
                     UnownedAction::Delete => {
                         let _source = self.mutation_gate.read().await;
@@ -1578,6 +1581,145 @@ impl Health {
             }
         }
         failure
+    }
+
+    /// Asks a configured Arr to replace a damaged file that no import history names,
+    /// using the media its release title parses to: fails a matching grab, searches
+    /// missing media, or deletes the file when the Arr already holds one. `false` when
+    /// no Arr recognizes the release, so the unowned policy decides.
+    async fn unowned_release(
+        &self,
+        item: &Item,
+        status: HealthStatus,
+        writing: &mut Writing,
+    ) -> Result<bool, Error> {
+        let Some(release) = item
+            .path
+            .strip_prefix("/content/")
+            .and_then(|path| path.split('/').nth(1))
+        else {
+            return Ok(false);
+        };
+        let arrs: Vec<Arr> = self
+            .arr
+            .borrow()
+            .iter()
+            .filter(|arr| arr.profile.repairs())
+            .cloned()
+            .collect();
+        if arrs.is_empty() {
+            return Ok(false);
+        }
+        if let Some(until) = self.playback_retry(item, status) {
+            self.defer_repair(item, status, until).await?;
+            return Ok(true);
+        }
+        let mut held: Option<String> = None;
+        let mut failures = Vec::new();
+        let mut transient = true;
+        for arr in arrs {
+            let found = self
+                .released(writing, arr::unowned_media(&self.http, &arr, release))
+                .await;
+            let media = match found {
+                Ok(Some(media)) => media,
+                Ok(None) => continue,
+                Err(error) => {
+                    transient &= error.is_transient();
+                    failures.push(format!("{}: {error}", arr.name));
+                    continue;
+                }
+            };
+            let step = media.step();
+            if step == arr::UnownedStep::Held {
+                held = Some(arr.name);
+                continue;
+            }
+            if !matches!(step, arr::UnownedStep::Underway) {
+                let (kind, ids) = media.searches();
+                let reserved = self
+                    .released(
+                        writing,
+                        self.db.reserve_searches(arr.id, kind, ids, now_ms()),
+                    )
+                    .await?;
+                if !reserved {
+                    self.search_limited(item, &arr, status).await?;
+                    return Ok(true);
+                }
+            }
+            let asked = self.released(writing, media.ask(&self.http, &arr)).await;
+            let (repair, message) = match asked {
+                Ok(()) => match step {
+                    arr::UnownedStep::Fail(_) => (
+                        Repair::ReplacementRequested,
+                        format!(
+                            "{}: failed the release and is searching for a replacement",
+                            arr.name
+                        ),
+                    ),
+                    arr::UnownedStep::Search => (
+                        Repair::ReplacementRequested,
+                        format!("{} is searching for a replacement", arr.name),
+                    ),
+                    arr::UnownedStep::Underway => (
+                        Repair::ReplacementRequested,
+                        format!("{} is already searching for a replacement", arr.name),
+                    ),
+                    arr::UnownedStep::Held => unreachable!("handled above"),
+                },
+                Err(error) => {
+                    let message = format!("{}: {error}", arr.name);
+                    self.retry(item, status, &message, error.is_transient())
+                        .await?;
+                    return Ok(true);
+                }
+            };
+            self.delete_unowned(item, status, repair, &message).await?;
+            return Ok(true);
+        }
+        if let Some(name) = held {
+            let message = format!("{name} already holds a file for this media; deleted");
+            self.delete_unowned(item, status, Repair::Deleted, &message)
+                .await?;
+            return Ok(true);
+        }
+        if !failures.is_empty() {
+            let message = failures.join("; ");
+            self.retry(item, status, &message, transient).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Deletes a broken unowned file after its Arr accepted the request, with the same
+    /// playback and overlay guards as the configured delete action.
+    async fn delete_unowned(
+        &self,
+        item: &Item,
+        status: HealthStatus,
+        repair: Repair,
+        message: &str,
+    ) -> Result<(), Error> {
+        let check = history_row(item, HealthResult::Missing, repair, message);
+        let _source = self.mutation_gate.read().await;
+        if self.observe_overlay(item, status).await? {
+            return Ok(());
+        }
+        if let Some(until) = self.playback_retry(item, status) {
+            self.defer_repair(item, status, until).await?;
+            return Ok(());
+        }
+        if self
+            .db
+            .delete_after_check(&check, status.repair_request, || {
+                self.playback_retry(item, status)
+            })
+            .await?
+        {
+            tracing::warn!(target: TARGET, path = %item.path, reason = %message, "deleted a broken file without an import owner");
+        }
+        Ok(())
     }
 
     /// Remembers the release so the queue refuses it if the Arr grabs it again.

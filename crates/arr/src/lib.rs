@@ -21,8 +21,9 @@ pub use repair::tracked::{
     replace_tracked, search_again_tracked,
 };
 pub use repair::{
-    FailedReplacement, Grabbed, Import, Owner, Plan, Replacement, Requested, Underway, all_imports,
-    current_download, imports, owner, owner_of_file, replace, replacement_failed, resume_search,
+    FailedReplacement, Grabbed, Import, Owner, Plan, Replacement, Requested, Underway,
+    UnownedMedia, UnownedStep, all_imports, current_download, imports, owner, owner_of_file,
+    replace, replacement_failed, resume_search, unowned_media,
 };
 
 /// What the Arr shows in place of a stored secret.

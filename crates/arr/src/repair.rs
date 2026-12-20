@@ -280,6 +280,7 @@ struct Page {
 struct Record {
     id: i64,
     download_id: Option<String>,
+    source_title: Option<String>,
     episode_id: Option<i64>,
     movie_id: Option<i64>,
     track_id: Option<i64>,
@@ -753,6 +754,226 @@ pub enum Requested {
     Asked,
 }
 
+/// What an Arr can do for a damaged file that no import history lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnownedStep {
+    /// The Arr already holds a file for every episode or movie the title names.
+    Held,
+    /// A search or replacement for the missing media is already running or queued.
+    Underway,
+    /// Mark grab `id` failed: the Arr blocklists the release and searches again.
+    Fail(i64),
+    /// No grab of the release is in its history; search the missing media.
+    Search,
+}
+
+/// Media an Arr's parser recognizes from a release title, and how to replace it.
+pub struct UnownedMedia {
+    search: Media,
+    step: UnownedStep,
+}
+
+impl UnownedMedia {
+    #[must_use]
+    pub const fn step(&self) -> UnownedStep {
+        self.step
+    }
+
+    /// The media kind and ids a replacement search covers, for the shared search limit.
+    #[must_use]
+    pub fn searches(&self) -> (&'static str, &[i64]) {
+        match &self.search {
+            Media::Episodes { ids, .. } => ("episode", ids),
+            Media::Movie(id) => ("movie", std::slice::from_ref(id)),
+            Media::Album { id, .. } => ("album", std::slice::from_ref(id)),
+            Media::Book { id, .. } => ("book", std::slice::from_ref(id)),
+        }
+    }
+
+    /// Marks the matching grab failed or searches the missing media, according to
+    /// [`Self::step`]; no call for a held or already-searching media.
+    pub async fn ask(&self, http: &reqwest::Client, arr: &Arr) -> Result<(), Error> {
+        let s = Session::open(http, arr).await?;
+        match self.step {
+            UnownedStep::Held | UnownedStep::Underway => Ok(()),
+            UnownedStep::Fail(grab) => {
+                send(
+                    s.call(Method::POST, &format!("history/failed/{grab}"))
+                        .json(&json!({})),
+                )
+                .await
+            }
+            UnownedStep::Search => send_search(&s, &self.search).await,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ParsedTitle {
+    #[serde(default)]
+    series: Option<ParsedSeries>,
+    #[serde(default)]
+    episodes: Option<Vec<ParsedEpisode>>,
+    #[serde(default)]
+    movie: Option<ParsedMovie>,
+}
+
+#[derive(Deserialize)]
+struct ParsedSeries {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct ParsedMovie {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParsedEpisode {
+    id: i64,
+    #[serde(default)]
+    has_file: bool,
+    #[serde(default)]
+    episode_file_id: i64,
+    #[serde(default)]
+    season_number: i64,
+}
+
+/// The media an Arr's parser recognizes for release `release`, and what its library holds
+/// for it; `None` for an unrecognized release or a profile without a parser.
+pub async fn unowned_media(
+    http: &reqwest::Client,
+    arr: &Arr,
+    release: &str,
+) -> Result<Option<UnownedMedia>, Error> {
+    let Some(shape) = shape(http, arr).await? else {
+        return Ok(None);
+    };
+    if !matches!(shape, Shape::Series | Shape::Movies) {
+        return Ok(None);
+    }
+    let s = Session::open(http, arr).await?;
+    let parsed: ParsedTitle =
+        fetch(s.call(Method::GET, "parse").query(&[("title", release)])).await?;
+    let (media, missing) = match shape {
+        Shape::Series => {
+            let Some(series) = parsed.series else {
+                return Ok(None);
+            };
+            let Some(episodes) = parsed.episodes.filter(|episodes| !episodes.is_empty()) else {
+                return Ok(None);
+            };
+            let season = episodes.first().map_or(0, |episode| episode.season_number);
+            let ids: Vec<i64> = episodes.iter().map(|episode| episode.id).collect();
+            let missing: Vec<i64> = episodes
+                .iter()
+                .filter(|episode| !(episode.has_file || episode.episode_file_id != 0))
+                .map(|episode| episode.id)
+                .collect();
+            (
+                Media::Episodes {
+                    ids,
+                    series: series.id,
+                    season,
+                },
+                (!missing.is_empty()).then_some(Media::Episodes {
+                    ids: missing,
+                    series: series.id,
+                    season,
+                }),
+            )
+        }
+        Shape::Movies => {
+            let Some(movie) = parsed.movie else {
+                return Ok(None);
+            };
+            let found: Movie = fetch(s.call(Method::GET, &format!("movie/{}", movie.id))).await?;
+            (
+                Media::Movie(movie.id),
+                found.movie_file.is_none().then_some(Media::Movie(movie.id)),
+            )
+        }
+        Shape::Music | Shape::Books => return Ok(None),
+    };
+    let Some(search) = missing else {
+        return Ok(Some(UnownedMedia {
+            search: media,
+            step: UnownedStep::Held,
+        }));
+    };
+    let holder = Owner {
+        imported_path: String::new(),
+        media: search.clone(),
+        imported_at: None,
+        recorded_file: None,
+        current: None,
+        download_id: None,
+    };
+    let commands: Vec<Command> = fetch(s.call(Method::GET, "command")).await?;
+    if commands.iter().any(|command| searching(&search, command))
+        || !queued(&s, None, &holder).await?.is_empty()
+    {
+        return Ok(Some(UnownedMedia {
+            search,
+            step: UnownedStep::Underway,
+        }));
+    }
+    let (scope, id) = match &media {
+        Media::Episodes { series, .. } => ("seriesIds", *series),
+        Media::Movie(id) => ("movieIds", *id),
+        Media::Album { .. } | Media::Book { .. } => return Ok(None),
+    };
+    let mut grab: Option<(i64, String)> = None;
+    let size = PAGE.to_string();
+    let id = id.to_string();
+    for page in 1_u32.. {
+        let page = page.to_string();
+        let found: Page = fetch(s.call(Method::GET, "history").query(&[
+            ("eventType", GRABBED),
+            ("pageSize", size.as_str()),
+            ("page", page.as_str()),
+            (scope, id.as_str()),
+            ("sortKey", "date"),
+            ("sortDirection", "descending"),
+        ]))
+        .await?;
+        let last = found.records.len() < PAGE;
+        for record in found.records {
+            let matches = record
+                .source_title
+                .as_deref()
+                .is_some_and(|title| title.trim().eq_ignore_ascii_case(release.trim()));
+            if matches
+                && let Some(download) = record.download_id.filter(|id| !id.trim().is_empty())
+                && grab.as_ref().is_none_or(|(known, _)| record.id > *known)
+            {
+                grab = Some((record.id, download));
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    let step = if let Some((id, download)) = grab {
+        let failures: Page = fetch(s.call(Method::GET, "history").query(&[
+            ("downloadId", download.as_str()),
+            ("eventType", FAILED),
+            ("pageSize", "1"),
+        ]))
+        .await?;
+        let failed = failures.records.iter().any(|failure| failure.id > id);
+        if failed {
+            UnownedStep::Search
+        } else {
+            UnownedStep::Fail(id)
+        }
+    } else {
+        UnownedStep::Search
+    };
+    Ok(Some(UnownedMedia { search, step }))
+}
+
 /// Gets `owner` a replacement for download `job`: [`Replacement::underway`], then
 /// [`Replacement::plan`], [`Replacement::blocklist`] and [`Replacement::finish`]. `resume` is the `since` of an earlier blocklist, and holds the
 /// new one once the blocklist succeeds.
@@ -1097,7 +1318,11 @@ async fn delete(s: &Session<'_>, owner: &Owner) -> Result<(), Error> {
 
 /// Makes the Arr search the owner's media.
 async fn search(s: &Session<'_>, owner: &Owner) -> Result<(), Error> {
-    let search = match &owner.media {
+    send_search(s, &owner.media).await
+}
+
+async fn send_search(s: &Session<'_>, media: &Media) -> Result<(), Error> {
+    let search = match media {
         Media::Episodes { ids, .. } => json!({ "name": "EpisodeSearch", "episodeIds": ids }),
         Media::Movie(id) => json!({ "name": "MoviesSearch", "movieIds": [id] }),
         // Lidarr searches whole albums; one bad track gets the album searched.

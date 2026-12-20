@@ -5080,3 +5080,150 @@ async fn journal_failed_replacement(queued: bool, lost_ack: u8) {
         "{checks:?}"
     );
 }
+
+#[derive(Clone, Copy)]
+enum UnownedArr {
+    Held,
+    Search,
+    Fail,
+}
+
+/// A broken file no import history lists is failed or searched through its Arr, then
+/// deleted; `Held` deletes it because the Arr already has a file for the media.
+#[tokio::test(flavor = "multi_thread")]
+async fn unowned_damage_is_failed_or_searched_through_a_matching_arr() {
+    use axum::response::IntoResponse as _;
+    async fn arr(
+        State((kind, log)): State<(UnownedArr, Log)>,
+        req: Request,
+    ) -> axum::response::Response {
+        let call = format!("{} {}", req.method(), req.uri());
+        log.0.lock().unwrap().push(call.clone());
+        let path = req.uri().path();
+        let query = req.uri().query().unwrap_or_default();
+        if path == "/api/v3/command" && req.method() == axum::http::Method::POST {
+            let body = axum::body::to_bytes(req.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let command: Value = serde_json::from_slice(&body).unwrap();
+            log.0.lock().unwrap().push(format!("{call} {command}"));
+            return Json(json!({})).into_response();
+        }
+        Json(match path {
+            "/api" => json!({ "current": "v3", "deprecated": [] }),
+            "/api/v3/history" if query.contains("eventType=1") => {
+                if matches!(kind, UnownedArr::Fail) {
+                    json!({ "records": [{
+                        "id": 55,
+                        "downloadId": "old",
+                        "sourceTitle": "job",
+                        "data": {},
+                    }] })
+                } else {
+                    json!({ "records": [] })
+                }
+            }
+            "/api/v3/history" => json!({ "records": [] }),
+            "/api/v3/parse" => {
+                let held = matches!(kind, UnownedArr::Held);
+                json!({
+                    "series": { "id": 9 },
+                    "episodes": [
+                        { "id": 101, "seasonNumber": 1, "hasFile": held, "episodeFileId": if held { 7 } else { 6 } },
+                        { "id": 102, "seasonNumber": 1, "hasFile": held, "episodeFileId": if held { 8 } else { 0 } },
+                    ],
+                })
+            }
+            "/api/v3/queue/details" | "/api/v3/command" => json!([]),
+            _ => json!({}),
+        })
+        .into_response()
+    }
+
+    let cases = [
+        (
+            UnownedArr::Held,
+            Repair::Deleted,
+            "sonarr already holds a file for this media; deleted",
+            false,
+            false,
+        ),
+        (
+            UnownedArr::Search,
+            Repair::ReplacementRequested,
+            "sonarr is searching for a replacement",
+            true,
+            false,
+        ),
+        (
+            UnownedArr::Fail,
+            Repair::ReplacementRequested,
+            "sonarr: failed the release and is searching for a replacement",
+            false,
+            true,
+        ),
+    ];
+    for (kind, repair, message, searches, fails) in cases {
+        let (articles, len) = mkv("unowned");
+        let full = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, _) = import(&full, &articles, len).await;
+        db.write_config(&[(infinidysk_health::BACKFILLED_KEY, "1")], &[])
+            .await
+            .unwrap();
+        let log: Log = Arc::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .fallback(arr)
+            .with_state((kind, Arc::clone(&log)));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (_arr_tx, arr) = watch::channel(vec![Arr {
+            id: uuid::Uuid::nil(),
+            name: "sonarr".to_owned(),
+            profile: Profile::Sonarr,
+            url,
+            api_key: "k".to_owned(),
+        }]);
+        let (_settings_tx, settings) = watch::channel(Settings {
+            unowned_action: infinidysk_health::UnownedAction::ActionNeeded,
+            ..Settings::default()
+        });
+        let health = Health::new(db.clone(), client(&full), arr, settings).unwrap();
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        status.state = HealthState::Repairing;
+        status.next_check = Some(0);
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+        assert!(health.step().await.unwrap());
+        assert!(db.item(item.id).await.unwrap().is_none(), "{message}");
+        let checks = db.item_checks(item.id, 5).await.unwrap();
+        assert_eq!(checks[0].repair, repair);
+        assert_eq!(checks[0].message.as_deref(), Some(message));
+        let calls = log.0.lock().unwrap().clone();
+        assert_eq!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("POST /api/v3/command ")),
+            searches,
+            "{calls:?}"
+        );
+        if searches {
+            let search = calls
+                .iter()
+                .find(|call| call.starts_with("POST /api/v3/command "))
+                .expect("a search command");
+            assert!(
+                search.contains("[102]") && !search.contains("101"),
+                "only the missing episode is searched: {calls:?}"
+            );
+        }
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == "POST /api/v3/history/failed/55")
+                == fails,
+            "{calls:?}"
+        );
+    }
+}

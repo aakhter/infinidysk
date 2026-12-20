@@ -51,6 +51,8 @@ impl Drop for Race {
 
 pub(super) struct Completed {
     pub(super) fetched: Fetched,
+    /// Whether bytes came from a provider transfer (including early rescue), not a cache hit.
+    pub(super) from_provider: bool,
     /// Only a successful direct primary can set the delay or justify another hedge.
     pub(super) provider: Option<(Instant, Duration)>,
 }
@@ -61,7 +63,11 @@ impl Completed {
             let at = Instant::now();
             (at, at.duration_since(started))
         });
-        Self { fetched, provider }
+        Self {
+            fetched,
+            from_provider,
+            provider,
+        }
     }
 }
 
@@ -342,7 +348,7 @@ impl SegmentReader {
             target,
             generation: Arc::clone(wait),
             expect,
-            task: tokio::spawn(async move {
+            task: infinidysk_nntp::spawn_named("read-ahead-hedge", async move {
                 let body = tokio::time::timeout_at(deadline, reply)
                     .await
                     .map_err(|_| Rescue::Expired)?
@@ -430,6 +436,7 @@ impl SegmentReader {
                 }
                 primary.task = FetchTask::Ready(Box::new(Ok(Completed {
                     fetched: (body.data, Some(held), false),
+                    from_provider: true,
                     provider: None,
                 })));
                 self.note(Event::HedgeWon {

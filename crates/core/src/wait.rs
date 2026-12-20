@@ -1,22 +1,56 @@
 //! Always-on state of reads in progress: what each one waits on right now, so a stall
 //! can be explained while it lasts. Fed by the same steps as traces.
 
+#[cfg(all(infinidysk_loom, test))]
+use loom::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+#[cfg(not(all(infinidysk_loom, test)))]
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(turmoil))]
+use std::time::Instant;
 
 use serde::Serialize;
+#[cfg(turmoil)]
+use tokio::time::Instant;
 
 use crate::trace::{Outcome, Step};
+
+#[cfg(test)]
+#[cfg(infinidysk_loom)]
+mod loom_models;
 
 /// Monotonic nanoseconds since the first call; never 0, which stands for "never".
 #[must_use]
 pub fn now_ns() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let epoch = *EPOCH.get_or_init(Instant::now);
+    // loom does not model clocks: inside a model, time is the model's tick counter.
+    #[cfg(all(infinidysk_loom, test))]
+    {
+        if let Some(tick) = loom_models::tick() {
+            return tick;
+        }
+    }
+    let epoch = *EPOCH.get_or_init(epoch);
     u64::try_from(epoch.elapsed().as_nanos())
         .unwrap_or(u64::MAX)
         .max(1)
+}
+
+#[cfg(not(turmoil))]
+fn epoch() -> Instant {
+    Instant::now()
+}
+
+/// Every simulated host has its own paused clock, and each starts at the real time of its
+/// creation. The epoch lies an hour before the first call in real time, so no clock of the
+/// process reads a time before it. The subtraction also works on a machine that booted
+/// less than an hour ago: an `Instant` on Unix counts signed seconds and can lie before
+/// the boot.
+#[cfg(turmoil)]
+fn epoch() -> Instant {
+    let now = std::time::Instant::now();
+    Instant::from_std(now.checked_sub(Duration::from_secs(3600)).unwrap_or(now))
 }
 
 /// Time since a [`now_ns`] stamp; `None` for 0.
@@ -112,6 +146,10 @@ const NONE32: u32 = u32::MAX;
 const PACING: u64 = u64::MAX;
 
 /// What one segment fetch waits on now. Hedges keep none, so they never hide it.
+///
+/// The wire clock requires one writer at a time across `step`, `progressed` and `pacing`.
+/// A connection can still write while draining an abandoned reply, so do not reuse
+/// its `Wait` for a new attempt until the drain finishes. `view` may run at any time.
 pub struct Wait {
     stage: AtomicU8,
     since: AtomicU64,

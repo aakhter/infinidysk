@@ -730,7 +730,11 @@ function Attention() {
 
 const REJECTED_ROWS = 10;
 
-/** Releases health asked an Arr to replace; matching NZBs fail to import until each expires. */
+/**
+ * Releases health asked an Arr to replace. Until each expires, an NZB fails to import if a single
+ * file's first article ID matches a remembered ID; other positions are not compared. An NZB
+ * matching only a name imports with a 100% availability check, never during an inspection.
+ */
 function Rejected() {
   const { t } = useTranslation();
   const [limit, setLimit] = useState(REJECTED_ROWS);
@@ -742,7 +746,7 @@ function Rejected() {
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("health.rejected.title")}</h2>
-      <p className="text-muted-foreground mb-3 text-pretty">{t("health.rejected.description")}</p>
+      <p className="text-muted-foreground mb-3 text-pretty">{t("health.rejected.summary")}</p>
       <Panel>
         <Table>
           <TableHeader>
@@ -835,7 +839,7 @@ function Schedule() {
       ) : (
         <Panel>
           <Table>
-            <TableHeader className={cn(schedule.data.length === 0 && "opacity-50")}>
+            <TableHeader>
               <TableRow>
                 <TableHead>{t("health.column.item")}</TableHead>
                 <TableHead className="w-32">{t("health.schedule.state")}</TableHead>
@@ -941,7 +945,7 @@ export function Health() {
           <Panel>
             {/* Fixed, so a long result cannot take the file names' width; the result wraps instead. */}
             <Table className="table-fixed">
-              <TableHeader className={cn(health.data.length === 0 && "opacity-50")}>
+              <TableHeader>
                 <TableRow>
                   <TableHead>{t("health.column.item")}</TableHead>
                   <TableHead className="w-36 sm:w-48">{t("health.history.result")}</TableHead>

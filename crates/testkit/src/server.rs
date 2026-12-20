@@ -9,7 +9,6 @@ use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -17,6 +16,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use tokio_rustls::TlsAcceptor;
 
 use crate::Article;
+use crate::net::{LISTEN, TcpListener};
 
 /// Simulated provider latency and per-connection bandwidth.
 #[derive(Debug, Clone, Copy, Default)]
@@ -87,6 +87,7 @@ struct Sessions {
     /// Slots taken by open connections plus closed ones not yet released.
     held_slots: AtomicUsize,
     refusals: AtomicUsize,
+    body_drops: AtomicUsize,
     limit: Mutex<SlotLimit>,
     release_delay: Mutex<Duration>,
     release_now: watch::Sender<()>,
@@ -101,6 +102,7 @@ impl Default for Sessions {
             peak_authenticated: AtomicUsize::new(0),
             held_slots: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
+            body_drops: AtomicUsize::new(0),
             limit: Mutex::new(SlotLimit {
                 max: usize::MAX,
                 refusal: Refusal::default(),
@@ -491,7 +493,7 @@ impl LoopbackServer {
                 .map(|a| (a.message_id, a.wire))
                 .collect(),
         );
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = TcpListener::bind((LISTEN, 0)).await?;
         let addr = listener.local_addr()?;
         let acceptor = Acceptor {
             articles,
@@ -641,6 +643,12 @@ impl LoopbackServer {
     #[must_use]
     pub fn body_commands(&self) -> usize {
         self.bodies.load(Ordering::SeqCst)
+    }
+
+    /// Connections closed by [`Self::start_dropping`] on the first BODY beyond the limit.
+    #[must_use]
+    pub fn body_drops(&self) -> usize {
+        self.acceptor.sessions.body_drops.load(Ordering::SeqCst)
     }
 
     /// Encoded payload bytes written for all BODYs, including partial writes
@@ -933,7 +941,10 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     }
                 }
             }
-            "BODY" if remaining == 0 => return write.flush().await,
+            "BODY" if remaining == 0 => {
+                limit.sessions.body_drops.fetch_add(1, Ordering::SeqCst);
+                return write.flush().await;
+            }
             "BODY" => {
                 remaining -= 1;
                 let nth = limit.bodies.fetch_add(1, Ordering::SeqCst);
@@ -1101,17 +1112,25 @@ async fn serve<S: AsyncRead + AsyncWrite>(
     write.flush().await
 }
 
-/// A TLS acceptor with a fresh self-signed certificate for `localhost`.
-pub(crate) fn self_signed() -> io::Result<TlsAcceptor> {
+/// A self-signed TLS server config for `localhost` supporting the given protocol versions.
+pub fn self_signed_server_config_for(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> io::Result<Arc<ServerConfig>> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .map_err(io::Error::other)?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .and_then(|b| {
             b.with_no_client_auth()
                 .with_single_cert(vec![cert.cert.der().clone()], key)
         })
         .map_err(io::Error::other)?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    Ok(Arc::new(config))
+}
+
+/// A TLS acceptor with a fresh self-signed certificate for `localhost`.
+pub(crate) fn self_signed() -> io::Result<TlsAcceptor> {
+    let config = self_signed_server_config_for(rustls::DEFAULT_VERSIONS)?;
+    Ok(TlsAcceptor::from(config))
 }

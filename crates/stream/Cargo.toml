@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-# Expose the head-only control and observation mode to stall-bench.
+# Expose the stall controls and disk timestamp activity to the benchmark binaries.
 bench = []
 
 [dependencies]
@@ -30,6 +30,9 @@ infinidysk-native-cache.workspace = true
 infinidysk-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
 tokio-util.workspace = true
+
+[target.'cfg(turmoil)'.dev-dependencies]
+turmoil.workspace = true
 
 [lints]
 workspace = true

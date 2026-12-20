@@ -15,16 +15,32 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+#[cfg(feature = "tokio-console")]
+mod console;
+
 fn main() -> anyhow::Result<()> {
     // Tune glibc arenas and thresholds before Tokio spawns worker threads.
     let allocator = infinidysk_allocator::configure();
-    tokio::runtime::Builder::new_multi_thread()
+    // Run the primary Tokio runtime on one `current_thread` reactor wired as shard 0 of
+    // `IoRuntime` so NNTP I/O, streaming, cache, and WebDAV/FUSE stay cache-hot without
+    // cross-core work-stealing contention; overflow shards spill onto dedicated OS threads
+    // if shard 0 saturates, while blocking work still uses `spawn_blocking` across all cores.
+    let config = infinidysk_nntp::IoRuntimeConfig::default();
+    let hooks = infinidysk_nntp::PrimaryHooks::new(config);
+    let park = hooks.clone();
+    let unpark = hooks.clone();
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .on_thread_park(move || park.on_park())
+        .on_thread_unpark(move || unpark.on_unpark())
         .build()?
-        .block_on(run(allocator))
+        .block_on(run(allocator, hooks))
 }
 
-async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
+async fn run(
+    allocator: infinidysk_allocator::Applied,
+    primary: infinidysk_nntp::PrimaryHooks,
+) -> anyhow::Result<()> {
     // Asked now: once an update or an admin replaces the file, the system no longer
     // knows this path.
     let exe = std::env::current_exe();
@@ -241,6 +257,12 @@ async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
         };
         (instance, start)
     };
+    // Declared after `_instance` and before `candidate`. Locals drop in reverse order, so on
+    // every return and unwind the start of a new version is settled first, then the log
+    // queue is closed, and only then may a waiting server take the config folder. A close
+    // that ran out of time on a stalled log folder leaves the writer thread running: it may
+    // write its queued lines after that, for as long as this process lives.
+    let _logs = logs::CloseOnDrop;
     // The new version of an update, until it is ready: a start that ends early puts the
     // old version back.
     let (candidate, settled) = match start {
@@ -269,11 +291,14 @@ async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
         Err(error) => (Capture::MEMORY, Some(error)),
     };
     let filter = logs::filter(std::env::var("RUST_LOG").ok().as_deref());
+    #[cfg(not(feature = "tokio-console"))]
     tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer())
         .with(capture)
         .init();
+    #[cfg(feature = "tokio-console")]
+    console::init(filter, capture);
     tracing::info!(dir = %boot.home.display(), "using the config folder");
     if infinidysk_allocator::SUPPORTED {
         tracing::info!(
@@ -309,7 +334,7 @@ async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
     let stopped = candidate
         .as_ref()
         .map(|guard| Arc::clone(guard.candidate()));
-    tokio::spawn(async move {
+    infinidysk_nntp::spawn_named("shutdown-signal", async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
@@ -333,7 +358,16 @@ async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
             }
         }
     };
-    let exit = match app::serve_with(listener, &boot, std::env::vars(), cancel, ready).await {
+    let served = app::serve_with_primary(
+        listener,
+        &boot,
+        std::env::vars(),
+        cancel,
+        ready,
+        Some(primary),
+    )
+    .await;
+    let exit = match served {
         Ok(exit) => exit,
         // Invalid settings are a known failure: one line, no backtrace.
         Err(error)
@@ -354,6 +388,9 @@ async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
                 eprintln!("{message}: {reason}");
             }
             failed_start(candidate.as_ref(), &error);
+            // `exit` runs no destructors: the queued lines, the warning above among them, are
+            // written here, on a best effort.
+            logs::close();
             std::process::exit(1);
         }
         Err(error) => {
@@ -369,6 +406,12 @@ async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
     // Serving ended in order. Before a new version was ready, that is a stop or a restart
     // someone asked for, not a failed start.
     excuse(candidate.as_ref());
+    // The update swap and the restart below end the process without destructors. `close`
+    // comes after the start of a new version is settled, so its wait cannot run into the
+    // start timer. It writes the queued lines on a best effort (it waits about 1.1 s at
+    // most). Every line logged from here on is in the log file before the call that logs it
+    // returns; that call waits while the writer thread is still in a write.
+    logs::close();
     if exit == Exit::Update {
         let exe = exe.context("finding the binary to update")?;
         let stopping = || signalled.load(Ordering::Relaxed);

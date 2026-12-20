@@ -4,7 +4,7 @@
 use std::future::Future;
 
 use infinidysk_core::trace::Probe;
-use infinidysk_nntp::{Body, Workload};
+use infinidysk_nntp::{Body, Expect, Workload};
 use tokio::task::JoinSet;
 
 use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
@@ -49,21 +49,43 @@ where
         .collect()
 }
 
-/// A body, or `None` when every provider lacks it or holds it corrupt. With `begin`, an
-/// article for another part of the posted file counts as corrupt.
+/// A body, or `None` when every provider lacks a usable copy matching `begin`.
 pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, Error> {
+    read(job, id, begin.map(Expect::at), false).await
+}
+
+/// Only offset verification skips caching these bodies, including alternate
+/// copies. The head, tail and metadata reads still warm the playback cache.
+pub(super) async fn position(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+) -> Result<Option<(u64, u64)>, Error> {
+    Ok(read(job, id, expect, job.verify_article_offsets)
+        .await?
+        .map(|b| (b.offset, b.data.len() as u64)))
+}
+
+async fn read(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+    scan: bool,
+) -> Result<Option<Body>, Error> {
     use infinidysk_nntp::Error as E;
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
     job.charge()?;
     job.progress.request();
-    let body = if job.inspected() {
+    let body = if scan {
+        job.client.scan_body(id, &probe, job.lane, expect).await
+    } else if job.inspected() {
         job.client
-            .body_unremembered_in_lane(id, job.lane, Workload::Queue, Some(&probe), begin)
+            .body_unremembered_in_lane(id, job.lane, Workload::Queue, Some(&probe), expect)
             .await
     } else {
         job.client
-            .body_in_lane(id, job.lane, Workload::Queue, Some(&probe), begin)
+            .body_in_lane(id, job.lane, Workload::Queue, Some(&probe), expect)
             .await
     };
     job.progress.answer();

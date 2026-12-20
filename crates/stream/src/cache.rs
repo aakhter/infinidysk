@@ -143,21 +143,21 @@ pub struct Cache {
 /// Permit and flight priority for a body fetch.
 #[derive(Clone, Debug)]
 pub(crate) enum Priority {
-    Stream(Demand),
+    Stream { demand: Demand, ramping: bool },
     Background(Workload),
 }
 
 impl Priority {
     pub(crate) const fn workload(&self) -> Workload {
         match self {
-            Self::Stream(_) => Workload::Stream,
+            Self::Stream { .. } => Workload::Stream,
             Self::Background(workload) => *workload,
         }
     }
 
     const fn demand(&self) -> Option<&Demand> {
         match self {
-            Self::Stream(demand) => Some(demand),
+            Self::Stream { demand, .. } => Some(demand),
             Self::Background(_) => None,
         }
     }
@@ -176,9 +176,11 @@ impl Priority {
                 .await;
         }
         match self {
-            Self::Stream(demand) => {
+            Self::Stream { demand, ramping } => {
                 client
-                    .provider_stream_body(message_id, probe, progress, expect, demand)
+                    .provider_stream_body_ramping(
+                        message_id, probe, progress, expect, demand, *ramping,
+                    )
                     .await
             }
             Self::Background(workload) => {
@@ -332,11 +334,22 @@ impl Cache {
 
 impl Cache {
     pub fn new(memory_enabled: bool, memory_bytes: u64) -> Self {
-        let options = OptionsBuilder::new()
-            .shards(4)
-            .estimated_items_capacity(
-                usize::try_from(memory_bytes / TYPICAL_SEGMENT).unwrap_or(usize::MAX) + 16,
-            )
+        let items = usize::try_from(memory_bytes / TYPICAL_SEGMENT)
+            .unwrap_or(usize::MAX)
+            .saturating_add(16);
+        let mut options = OptionsBuilder::new();
+        // quick_cache reduces the shard count below 32 estimated items per
+        // shard. Keep the old hot target then. The hot budget per
+        // shard also caps article size, and resizing keeps the shard count.
+        if items.div_ceil(4) < 32 {
+            options.shards(4);
+        } else {
+            // A scan can fill the hot list with one-off reads. Leave half
+            // for recent imports and halve the shards to preserve admission.
+            options.shards(2).hot_allocation(0.5);
+        }
+        let options = options
+            .estimated_items_capacity(items)
             .weight_capacity(memory_bytes)
             .build()
             .expect("both required options are set");
@@ -517,6 +530,13 @@ impl Cache {
             .clone()
     }
 
+    /// After the benchmark's readers stop, check for detached timestamp updates.
+    #[cfg(feature = "bench")]
+    pub fn disk_touches_pending(&self) -> bool {
+        self.disk()
+            .is_some_and(|disk| Arc::strong_count(&disk.touches) > 1)
+    }
+
     /// Keeps a decoded body for later readers, unless one is held: a body no layout
     /// checked never replaces one.
     pub fn insert(&self, message_id: &str, body: &Body) {
@@ -619,6 +639,15 @@ impl Cache {
             bypassed: self.bypassed.load(Ordering::Relaxed),
             bytes_served: self.bytes_served.load(Ordering::Relaxed),
         }
+    }
+
+    /// Side-effect-free check for whether a fitting copy sits in the memory tier right now.
+    pub(crate) fn has_memory_hit(&self, message_id: &str, expect: Option<Expect>) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+            && self
+                .memory
+                .peek(message_id)
+                .is_some_and(|entry| entry.fits(expect))
     }
 
     /// The article's body from memory, another reader's fetch in flight, or providers.
@@ -997,13 +1026,46 @@ mod tests {
 
     use super::*;
 
-    fn entry(data: &'static [u8]) -> Entry {
+    fn entry(data: Bytes) -> Entry {
         Entry {
-            data: Bytes::from_static(data),
             posted: Posted {
                 offset: 0,
                 announced: data.len() as u64,
             },
+            data,
+        }
+    }
+
+    #[test]
+    fn small_caches_still_admit_large_articles_after_resize() {
+        // The shard count is fixed at creation, even when the budget shrinks.
+        for (initial_mb, article_mb) in [(64, 6), (16, 12)] {
+            let cache = Cache::new(true, initial_mb * 1_000_000);
+            if initial_mb > 16 {
+                cache.set_memory(true, 16_000_000);
+            }
+            let body = entry(vec![0; article_mb * 1_000_000].into());
+            cache.remember("large", body, false);
+            assert!(
+                cache.has_memory_hit("large", None),
+                "initial {initial_mb} MB"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scan_leaves_room_for_the_next_import() {
+        let cache = Cache::new(true, 128_000_000);
+        let body = entry(vec![0; 1_000_000].into());
+        for i in 0..512 {
+            cache.remember(&format!("scan-{i}"), body.clone(), true);
+        }
+        // Even if they all land in the same shard, the recent articles must fit.
+        for i in 0..32 {
+            cache.remember(&format!("import-{i}"), body.clone(), false);
+        }
+        for i in 0..32 {
+            assert!(cache.has_memory_hit(&format!("import-{i}"), None));
         }
     }
 
@@ -1023,7 +1085,10 @@ mod tests {
                 )
             };
             let bg = Priority::Background(background);
-            let stream = Priority::Stream(Demand::read_ahead());
+            let stream = Priority::Stream {
+                demand: Demand::read_ahead(),
+                ramping: false,
+            };
             let (original, joined) = flight(&bg);
             assert!(joined.is_none());
             let (follower, joined) = flight(&bg);
@@ -1065,7 +1130,7 @@ mod tests {
         });
         let inserting = std::thread::spawn({
             let cache = Arc::clone(&cache);
-            move || cache.remember("<old@test>", entry(b"old"), false)
+            move || cache.remember("<old@test>", entry("old".into()), false)
         });
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -1081,7 +1146,7 @@ mod tests {
 
         cache.set_memory(true, 1 << 20);
         assert!(cache.memory.get("<old@test>").is_none());
-        cache.remember("<new@test>", entry(b"new"), false);
+        cache.remember("<new@test>", entry("new".into()), false);
         assert!(cache.memory.get("<new@test>").is_some());
     }
 

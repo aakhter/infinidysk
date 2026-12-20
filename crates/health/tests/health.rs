@@ -548,6 +548,14 @@ async fn import_at(
     name: &str,
     percent: u8,
 ) -> (Db, Item, JobId) {
+    let (db, queue) = checking_queue(server, percent).await;
+    let (item, job) = import_through(&queue, &db, articles, len, name).await;
+    (db, item, job)
+}
+
+/// A queue on a fresh database, sampling `percent` and running the first health check of
+/// a 100 % import.
+async fn checking_queue(server: &LoopbackServer, percent: u8) -> (Db, Queue) {
     let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
@@ -555,6 +563,17 @@ async fn import_at(
     let queue = Queue::new(db.clone(), client(server));
     queue.set_verifier(Arc::new(FirstCheck));
     queue.update_rules(|r| r.check_percent = percent);
+    (db, queue)
+}
+
+/// Imports `articles` of file `name` through `queue` as `/content/tv/job/job.<ext>`.
+async fn import_through(
+    queue: &Queue,
+    db: &Db,
+    articles: &[Article],
+    len: usize,
+    name: &str,
+) -> (Item, JobId) {
     let job = Submission {
         file_name: "job.nzb",
         category: "tv",
@@ -572,7 +591,7 @@ async fn import_at(
         .await
         .unwrap()
         .unwrap();
-    (db, item, job)
+    (item, job)
 }
 
 #[tokio::test]
@@ -602,6 +621,24 @@ async fn a_full_import_is_the_first_health_check() {
             .requested_at
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_name_matched_import_is_the_first_health_check() {
+    let (articles, len) = mkv("name-matched");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, queue) = checking_queue(&server, 5).await;
+    db.reject_release("job", &["replaced-0@loopback"], 0, i64::MAX)
+        .await
+        .unwrap();
+    let (item, _) = import_through(&queue, &db, &articles, len, "a.mkv").await;
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        status.state,
+        HealthState::Healthy,
+        "the name forced a full check"
+    );
+    assert!(status.last_check.is_some());
 }
 
 /// A running [`sonarr`], as the only Arr instance.
@@ -1991,7 +2028,11 @@ struct FakeArr {
     during_wait: Option<Db>,
 }
 
-async fn failed_replacement(scenario: Scenario) {
+fn failed_replacement(scenario: Scenario) -> Pin<Box<impl Future<Output = ()>>> {
+    Box::pin(run_failed_replacement(scenario))
+}
+
+async fn run_failed_replacement(scenario: Scenario) {
     // Phase 0 is before the blocklist, phase 1 has the replacement grabbed, phase 2 failed.
     async fn arr(State(fake): State<FakeArr>, req: Request) -> axum::response::Response {
         use axum::response::IntoResponse as _;
@@ -2821,6 +2862,68 @@ async fn a_repair_requested_during_a_container_walk_leaves_no_hold() {
     assert_eq!(status.state, HealthState::Repairing);
     let probe = db.media_probe(item.id).await.unwrap();
     assert_eq!((probe.defect, probe.structural_hold), (None, false));
+}
+
+#[tokio::test]
+async fn a_full_import_places_articles_before_publishing_the_mp4() {
+    // The second box starts in article two. Either a spot check or the box
+    // walk will read the conflicting copy, regardless of the random sample.
+    let mut bytes = vec![0; 5 * ARTICLE];
+    bytes[..8].copy_from_slice(b"\0\0\x40\0ftyp");
+    bytes[ARTICLE..ARTICLE + 8].copy_from_slice(b"\0\0\0\0mdat");
+    let parts = post("p", "a.mp4", &bytes, ARTICLE);
+    let xml = nzb(&parts, bytes.len(), "a.mp4");
+    for order in [
+        [0, 4, 1, 3, 4],
+        [0, 2, 3, 0, 4],
+        [0, 4, 0, 3, 4],
+        [0, 2, 1, 3, 4],
+    ] {
+        let mut served = parts.clone();
+        for (article, i) in served.iter_mut().zip(order) {
+            article.wire.clone_from(&parts[i].wire);
+        }
+        let server = LoopbackServer::start(served).await.unwrap();
+        let (db, queue) = checking_queue(&server, 100).await;
+        let job = queue
+            .enqueue(
+                &Submission {
+                    file_name: "job.nzb",
+                    category: "tv",
+                    priority: 0,
+                    post_processing: 0,
+                },
+                &xml,
+            )
+            .await
+            .unwrap();
+        assert!(queue.process_next().await);
+        let history = db.history_entry(job).await.unwrap().unwrap();
+        let item = db.item_by_path("/content/tv/job/job.mp4").await.unwrap();
+        if order == [0, 2, 1, 3, 4] {
+            let raw = db
+                .blob(item.unwrap().meta_blob.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let infinidysk_core::FileMeta::Nzb(file) =
+                infinidysk_core::blob::decode_meta(&raw).unwrap()
+            else {
+                panic!("plain file")
+            };
+            assert!(file.segments.sizes_trusted);
+            assert_eq!(file.segments.items[1].id, parts[2].message_id);
+            assert_eq!(file.segments.items[2].id, parts[1].message_id);
+        } else {
+            assert_eq!(history.status, JobStatus::Failed, "{order:?}");
+            let reason = history.fail_message.unwrap();
+            assert!(
+                reason.contains("the NZB lacks segments"),
+                "{order:?}: {reason}"
+            );
+            assert!(item.is_none());
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5079,4 +5182,41 @@ async fn journal_failed_replacement(queued: bool, lost_ack: u8) {
             .is_some_and(|m| m.contains("replacement failed")),
         "{checks:?}"
     );
+}
+
+#[tokio::test]
+async fn a_playback_report_of_a_shifted_run_queues_one_repair_during_confirmation() {
+    let mut data = vec![1; 5 * ARTICLE];
+    data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let mut parts = post("repost", "a.mkv", &data, ARTICLE);
+    let mut extra = parts[4].clone();
+    extra.message_id = "extra@test".to_owned();
+    parts.remove(2);
+    parts.insert(1, extra);
+    let server = LoopbackServer::start(parts.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &parts, data.len()).await;
+    let (calls, arr) = fake_sonarr().await;
+    let (_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    let owner = infinidysk_db::repair::Owner::Item(item.id);
+    health.report(item.id, &[], &[1, 2]).await.unwrap();
+    assert!(health.step().await.unwrap());
+    assert!(db.par2_result(owner, false).await.unwrap().is_none());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Suspect
+    );
+
+    let health = health.with_par2();
+    let mut job = None;
+    for _ in 0..2 {
+        health.report(item.id, &[], &[1, 2]).await.unwrap();
+        assert!(health.step().await.unwrap());
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(status.state, HealthState::Suspect);
+        let repair = db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!(repair.state, 0);
+        assert_eq!(*job.get_or_insert(repair.id), repair.id);
+    }
+    assert!(calls.0.lock().unwrap().is_empty());
 }

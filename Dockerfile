@@ -28,9 +28,16 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Dependencies build in their own layer, reused until Cargo.lock, a manifest or a vendored
 # crate changes. The recipe keeps the `[patch]` paths into vendor/ but not the crates there.
 FROM rust AS build
+# Set to 1 (`--build-arg TOKIO_CONSOLE=1`) for the developer diagnostics build: the `tokio-console`
+# feature, which needs the `tokio_unstable` cfg. Release, nightly and edge builds leave it empty.
+ARG TOKIO_CONSOLE=""
+# The steps below test for a non-empty value, so `0` or `false` would build the diagnostics build.
+RUN case "$TOKIO_CONSOLE" in ""|1) ;; *) echo "TOKIO_CONSOLE must be empty or 1, not '$TOKIO_CONSOLE'" >&2; exit 1 ;; esac
 COPY --from=plan /src/recipe.json ./
 COPY vendor/ vendor/
-RUN cargo chef cook --release --locked -p infinidysk --recipe-path recipe.json
+RUN if [ -n "$TOKIO_CONSOLE" ]; then export RUSTFLAGS="--cfg tokio_unstable"; fi \
+    && cargo chef cook --release --locked -p infinidysk ${TOKIO_CONSOLE:+--features tokio-console} \
+        --recipe-path recipe.json
 COPY . .
 COPY --from=ui /ui/dist ui/dist
 # The full commit hash, so the server can tell when `main` has moved on.
@@ -38,7 +45,9 @@ ARG COMMIT=""
 ARG SOURCE_REPOSITORY="johoja12/infinidysk"
 # The name of an unreleased build (`edge-<YYYYMMDD>.<HHMM>`), shown in the UI; empty for a release.
 ARG BUILD=""
-RUN INFINIDYSK_COMMIT="$COMMIT" INFINIDYSK_BUILD="$BUILD" INFINIDYSK_SOURCE_REPOSITORY="$SOURCE_REPOSITORY" cargo build --release --locked -p infinidysk \
+RUN if [ -n "$TOKIO_CONSOLE" ]; then export RUSTFLAGS="--cfg tokio_unstable"; fi \
+    && INFINIDYSK_COMMIT="$COMMIT" INFINIDYSK_BUILD="$BUILD" INFINIDYSK_SOURCE_REPOSITORY="$SOURCE_REPOSITORY" cargo build --release --locked -p infinidysk \
+        ${TOKIO_CONSOLE:+--features tokio-console} \
     && cp target/release/infinidysk /usr/local/bin/infinidysk \
     && rm -rf target
 
@@ -47,9 +56,17 @@ FROM scratch AS binary
 COPY --from=build /usr/local/bin/infinidysk /infinidysk
 
 FROM ubuntu:26.04
+# `upgrade` installs the Ubuntu security updates published since the base image was built.
+# A build reuses this layer from the cache, so the packages are as old as that layer. Move
+# the date to make every later build install them again; the image scan
+# (.github/workflows/image-scan.yml) says when that is needed.
+# /usr/bin/pebble is the base image's own service manager. This image never runs it, and no
+# package owns it, so `upgrade` cannot update it.
+ARG PACKAGES_REFRESHED=2026-12-20
 RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates ffmpeg fuse3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/bin/pebble
 COPY --from=build /usr/local/bin/infinidysk /usr/local/bin/infinidysk
 # Declared after the layers above so a new commit does not rebuild them.
 ARG COMMIT=""

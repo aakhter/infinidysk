@@ -117,7 +117,10 @@ async fn a_new_repair_never_joins_an_old_provider_flight_or_reuses_its_cached_bo
         cache.body(
             &client,
             &id,
-            &Priority::Stream(Demand::read_ahead()),
+            &Priority::Stream {
+                demand: Demand::read_ahead(),
+                ramping: false,
+            },
             Some(Expect::at(0)),
             None,
             None,
@@ -143,7 +146,10 @@ async fn a_new_repair_never_joins_an_old_provider_flight_or_reuses_its_cached_bo
             .body(
                 &client,
                 &id,
-                &Priority::Stream(Demand::read_ahead()),
+                &Priority::Stream {
+                    demand: Demand::read_ahead(),
+                    ramping: false
+                },
                 Some(Expect::at(0)),
                 None,
                 None
@@ -159,7 +165,10 @@ async fn a_new_repair_never_joins_an_old_provider_flight_or_reuses_its_cached_bo
             .body(
                 &client,
                 "untouched@fixture",
-                &Priority::Stream(Demand::read_ahead()),
+                &Priority::Stream {
+                    demand: Demand::read_ahead(),
+                    ramping: false
+                },
                 None,
                 None,
                 None
@@ -175,7 +184,10 @@ async fn a_new_repair_never_joins_an_old_provider_flight_or_reuses_its_cached_bo
             .body(
                 &client,
                 &id,
-                &Priority::Stream(Demand::read_ahead()),
+                &Priority::Stream {
+                    demand: Demand::read_ahead(),
+                    ramping: false
+                },
                 Some(Expect::at(1)),
                 None,
                 None
@@ -191,7 +203,10 @@ async fn a_new_repair_never_joins_an_old_provider_flight_or_reuses_its_cached_bo
             .body(
                 &client,
                 &poison,
-                &Priority::Stream(Demand::read_ahead()),
+                &Priority::Stream {
+                    demand: Demand::read_ahead(),
+                    ramping: false
+                },
                 None,
                 None,
                 None
@@ -233,7 +248,10 @@ async fn abandoned_original_bodies_keep_their_admission_stamp_after_publication(
                 .body(
                     &client,
                     &id,
-                    &Priority::Stream(Demand::read_ahead()),
+                    &Priority::Stream {
+                        demand: Demand::read_ahead(),
+                        ramping: false,
+                    },
                     Some(Expect::at(0)),
                     None,
                     None,
@@ -265,7 +283,10 @@ async fn abandoned_original_bodies_keep_their_admission_stamp_after_publication(
             .body(
                 &client,
                 &id,
-                &Priority::Stream(Demand::read_ahead()),
+                &Priority::Stream {
+                    demand: Demand::read_ahead(),
+                    ramping: false
+                },
                 Some(Expect::at(0)),
                 None,
                 None
@@ -308,7 +329,10 @@ async fn versioned_disk_keys_survive_reopen_and_never_fall_back_to_old_base_byte
             .body(
                 &client,
                 "disk@fixture",
-                &Priority::Stream(Demand::read_ahead()),
+                &Priority::Stream {
+                    demand: Demand::read_ahead(),
+                    ramping: false
+                },
                 Some(Expect::at(0)),
                 None,
                 None
@@ -338,7 +362,10 @@ async fn versioned_disk_keys_survive_reopen_and_never_fall_back_to_old_base_byte
             .body(
                 &client,
                 "disk@fixture",
-                &Priority::Stream(Demand::read_ahead()),
+                &Priority::Stream {
+                    demand: Demand::read_ahead(),
+                    ramping: false
+                },
                 Some(Expect::at(0)),
                 None,
                 None
@@ -363,7 +390,10 @@ async fn versioned_disk_keys_survive_reopen_and_never_fall_back_to_old_base_byte
             .body(
                 &client,
                 "disk@fixture",
-                &Priority::Stream(Demand::read_ahead()),
+                &Priority::Stream {
+                    demand: Demand::read_ahead(),
+                    ramping: false
+                },
                 Some(Expect::at(0)),
                 None,
                 None

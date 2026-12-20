@@ -8,14 +8,18 @@ mod client;
 mod connection;
 mod downloads;
 pub mod framing;
+mod io_runtime;
 mod missing;
 pub mod patch;
 mod pool;
 mod resolve;
+mod sim;
 mod socks;
 mod stall;
 mod stats;
+mod task;
 mod tls;
+mod transport;
 mod usage;
 pub mod wire;
 
@@ -41,11 +45,15 @@ pub use connection::{
     Timing, TlsMode,
 };
 pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
+pub use io_runtime::{IoRuntime, IoRuntimeConfig, IoRuntimeStats, PrimaryHooks};
 pub use pool::{Completion, DialFailure, DialProblem, Goodbye, Pool, PoolConfig};
 pub use socks::Proxy;
 pub use stats::{
     LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
 };
+pub use task::{TASK_SPAN_TARGET, spawn_named, spawn_named_in, spawn_named_on};
+#[cfg(fuzzing)]
+pub use transport::fuzz_transport;
 pub use usage::{RunBudget, Usage};
 
 /// Provider login. `Debug` never prints the password.

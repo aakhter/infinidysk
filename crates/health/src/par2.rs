@@ -3,13 +3,15 @@
 //! proof without changing source or cache state.
 mod articles;
 mod discovery;
+mod pause;
 mod scratch;
 pub use articles::{ArticleOutcome, ArticleProof, VerifiedArticle};
 pub use discovery::{
     Anchor, DiscoveryBudget, DiscoveryInput, Posted, discover, discover_buffered,
-    discover_with_geometry, discover_with_spans,
+    discover_buffered_with_pause, discover_with_geometry, discover_with_spans,
 };
 
+pub use pause::Pause;
 use scratch::Scratch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -141,6 +143,7 @@ pub struct Plan {
     volumes: Vec<Bound>,
     budget: Budget,
     scratch: Option<Scratch>,
+    pause: Pause,
 }
 impl Plan {
     pub fn new(
@@ -266,6 +269,7 @@ impl Plan {
             volumes,
             budget,
             scratch: None,
+            pause: Pause::default(),
         })
     }
     pub async fn execute(
@@ -291,6 +295,7 @@ impl Plan {
             last: None,
             lane: Lane::default(),
             scratch: self.scratch.take(),
+            pause: self.pause.clone(),
         };
         let mut inspection = Inspection::new(self.set.clone(), self.budget.reconstruction.missing)?;
         for (index, at) in self.set.locations().iter().enumerate() {
@@ -444,6 +449,7 @@ struct Reads {
     budget: Budget,
     last: Option<Remembered>,
     scratch: Option<Scratch>,
+    pause: Pause,
 }
 struct Remembered {
     id: String,
@@ -454,9 +460,7 @@ struct Remembered {
 }
 impl Reads {
     async fn article(&mut self, source: &Bound, index: usize) -> Result<Option<Bytes>, Error> {
-        if self.cancel.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
+        self.pause.ready(&self.cancel).await?;
         let segment = &source.segments.items[index];
         if segment.id.is_empty() {
             return Ok(None);
@@ -497,6 +501,7 @@ impl Reads {
     }
 
     async fn fetch(&mut self, source: &Bound, index: usize) -> Result<Option<Bytes>, Error> {
+        self.pause.ready(&self.cancel).await?;
         let segment = &source.segments.items[index];
         self.requests = self
             .requests

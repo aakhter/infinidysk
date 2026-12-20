@@ -2,8 +2,8 @@
 //! exact article IDs bind damaged sources. A damaged span without an imported
 //! proof also needs a unique decoded length and prefix hash match.
 use super::{
-    Budget, Error, MAX_ARTICLE, MAX_ARTICLES, MAX_PATCH, MAX_RECOVERY, MAX_RELEASE, Plan, Scratch,
-    Source,
+    Budget, Error, MAX_ARTICLE, MAX_ARTICLES, MAX_PATCH, MAX_RECOVERY, MAX_RELEASE, Pause, Plan,
+    Scratch, Source,
 };
 use futures_util::{StreamExt as _, stream};
 use infinidysk_core::{Par2Proof, Segment, Segments};
@@ -449,6 +449,7 @@ pub async fn discover_with_geometry(
         budget,
         cancel,
         None,
+        Pause::default(),
     )
     .await
 }
@@ -470,12 +471,35 @@ pub async fn discover_buffered(
     file: std::fs::File,
     available_bytes: u64,
 ) -> Result<Plan, Error> {
+    discover_buffered_with_pause(
+        client,
+        input,
+        budget,
+        cancel,
+        file,
+        available_bytes,
+        Pause::default(),
+    )
+    .await
+}
+
+/// Run buffered discovery with the same foreground gate used by execution.
+pub async fn discover_buffered_with_pause(
+    client: Arc<Client>,
+    input: DiscoveryInput,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+    file: std::fs::File,
+    available_bytes: u64,
+    pause: Pause,
+) -> Result<Plan, Error> {
     discover_plan(
         client,
         input,
         budget,
         cancel,
         Some(Scratch::new(file, available_bytes)),
+        pause,
     )
     .await
 }
@@ -486,6 +510,7 @@ async fn discover_plan(
     budget: DiscoveryBudget,
     cancel: CancellationToken,
     scratch: Option<Scratch>,
+    pause: Pause,
 ) -> Result<Plan, Error> {
     let DiscoveryInput {
         mut posts,
@@ -501,9 +526,10 @@ async fn discover_plan(
         budget,
         cancel: token.clone(),
         scratch,
+        pause: pause.clone(),
     };
     let (mut recovery, mut captures, pending, anchors, source_spans, trusted) =
-        tokio::time::timeout(budget.binding_timeout, async {
+        Pause::timeout(&pause, budget.binding_timeout, async {
             let token_check = token.clone();
             let buffered = reads.scratch.is_some();
             let (posts, anchors, source_spans, trusted, scratch_memory) =
@@ -596,9 +622,9 @@ async fn discover_plan(
             Ok::<_, Error>((recovery, captures, pending, anchors, source_spans, trusted))
         })
         .await
-        .map_err(|_| Error::DiscoveryTimeout)??;
+        .ok_or(Error::DiscoveryTimeout)??;
 
-    tokio::time::timeout(Duration::from_mins(28), async {
+    Pause::timeout(&pause, Duration::from_mins(28), async {
         let mut source_bytes = 0u64;
         let maximum = reads.budget.execution.reconstruction.missing;
         let early = reads.scratch.is_some();
@@ -684,10 +710,11 @@ async fn discover_plan(
         .await
         .map_err(|_| Error::Worker)??;
         plan.scratch = reads.scratch;
+        plan.pause = reads.pause;
         Ok(plan)
     })
     .await
-    .map_err(|_| Error::GeometryTimeout)?
+    .ok_or(Error::GeometryTimeout)?
 }
 
 #[derive(Default)]
@@ -747,6 +774,7 @@ struct DiscoveryReads {
     budget: DiscoveryBudget,
     cancel: CancellationToken,
     scratch: Option<Scratch>,
+    pause: Pause,
 }
 
 impl DiscoveryReads {
@@ -771,9 +799,11 @@ impl DiscoveryReads {
             }
             self.budget.requests -= width;
             self.budget.read_bytes -= width as u64 * MAX_ARTICLE as u64;
-            let (client, lane, cancel) = (&self.client, self.lane, &self.cancel);
+            let (client, lane, cancel, pause) =
+                (&self.client, self.lane, &self.cancel, &self.pause);
             let mut batch = stream::iter(next..next + width)
                 .map(|index| async move {
+                    pause.ready(cancel).await?;
                     let result = tokio::select! {
                         () = cancel.cancelled() => return Err(Error::Cancelled),
                         result = client.body_checked_in_lane(

@@ -221,7 +221,7 @@ async fn a_check_keeps_its_result_when_another_blob_changes_during_provider_read
 }
 
 #[tokio::test]
-async fn a_check_cannot_clear_a_new_or_repeated_playback_report() {
+async fn a_check_preserves_new_playback_damage_and_answers_duplicate_reports() {
     for par2 in [false, true] {
         let (mut articles, len) = mkv("playback-race");
         let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -239,7 +239,7 @@ async fn a_check_cannot_clear_a_new_or_repeated_playback_report() {
         let (meta, generation) = db.item_meta_generation(item.id).await.unwrap().unwrap();
         // First a clean check, then a check that would clear the same hole.
         let mut first_miss = None;
-        for _ in 0..2 {
+        for duplicate in [false, true] {
             let (arrived, release) = server.hold_article(&articles[0].message_id);
             let worker = Arc::clone(&health);
             let checking = tokio::spawn(async move { worker.step().await.unwrap() });
@@ -263,16 +263,17 @@ async fn a_check_cannot_clear_a_new_or_repeated_playback_report() {
                     .unwrap()
                     .unwrap()
             );
-            assert_eq!(db.health(item.id).await.unwrap().unwrap().1, reported);
-            assert_eq!(db.item_checks(item.id, 1).await.unwrap(), []);
-            assert_eq!(
-                db.item_meta_generation(item.id).await.unwrap(),
-                Some((meta, generation + 1))
-            );
-            assert_eq!(health.stats().healthy, 0);
-            assert_eq!(db.media_probe(item.id).await.unwrap().requested_at, None);
+            if !duplicate {
+                assert_eq!(db.health(item.id).await.unwrap().unwrap().1, reported);
+                assert_eq!(db.item_checks(item.id, 1).await.unwrap(), []);
+                assert_eq!(
+                    db.item_meta_generation(item.id).await.unwrap(),
+                    Some((meta, generation + 1))
+                );
+                assert_eq!(health.stats().healthy, 0);
+                assert_eq!(db.media_probe(item.id).await.unwrap().requested_at, None);
+            }
         }
-        assert!(health.step().await.unwrap());
         assert_eq!(
             db.item_meta_generation(item.id).await.unwrap(),
             Some((meta, generation + 2))

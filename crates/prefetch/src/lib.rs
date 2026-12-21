@@ -647,7 +647,10 @@ impl Queue {
                 && job.family == family
                 && matches!(job.state, State::Queued | State::Paused)
                 && (scope != Some(owner.as_str())
-                    || wanted.is_some_and(|ids| !ids.contains(&job.intent)))
+                    // A live playback warm can finish after the viewer leaves. Only
+                    // other predictions depend on remaining in each snapshot.
+                    || !plex_playback_full_file(job)
+                        && wanted.is_some_and(|ids| !ids.contains(&job.intent)))
             {
                 job.state = State::Cancelled;
                 job.updated_at = now_ms();
@@ -1510,20 +1513,21 @@ const AUTOMATIC_TURNS: [AutomaticLane; 7] = [
     AutomaticLane::Playback,
 ];
 
+fn plex_playback_full_file(job: &Job) -> bool {
+    job.family == Family::Plex
+        && full_file_warm(job)
+        && job
+            .attribution
+            .policy
+            .as_ref()
+            .is_some_and(|origin| origin.source == "playback")
+}
+
 fn automatic_lane(job: &Job) -> AutomaticLane {
     match job.family {
         Family::Backfill => AutomaticLane::Gap,
         Family::Read => AutomaticLane::Playback,
-        Family::Plex
-            if full_file_warm(job)
-                && job
-                    .attribution
-                    .policy
-                    .as_ref()
-                    .is_some_and(|origin| origin.source == "playback") =>
-        {
-            AutomaticLane::Playback
-        }
+        Family::Plex if plex_playback_full_file(job) => AutomaticLane::Playback,
         Family::Plex => AutomaticLane::Prediction,
     }
 }

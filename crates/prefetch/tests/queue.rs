@@ -1004,6 +1004,76 @@ async fn playback_full_file_warm_saves_a_future_block_before_verifying_the_prefi
 }
 
 #[tokio::test]
+async fn plex_reconciliation_keeps_playback_full_file_warms_in_the_same_scope() {
+    let t = Temp::new();
+    let (vfs, item, _, _, _, _) = fixture(&t, false).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let scope = "b".repeat(64);
+    let enqueue = |ranges| Automatic {
+        item: item.id,
+        ranges,
+        priority: 90,
+        intent: Uuid::new_v4(),
+        revision: key.revision(),
+        scope: &scope,
+    };
+    let full = [Range {
+        start: 0,
+        end: key.size(),
+    }];
+    let partial = [Range {
+        start: 0,
+        end: BLOCK,
+    }];
+    let origin = PolicyOrigin {
+        viewer_name: None,
+        source_title: None,
+        source_path: None,
+        source: "playback".into(),
+        server: "fixture-server".into(),
+        viewer: "fixture-viewer".into(),
+        observed_at: 0,
+    };
+    let playback = queue
+        .enqueue_automatic_origin(enqueue(&full), origin.clone())
+        .await
+        .unwrap();
+    let preview = queue
+        .enqueue_automatic_origin(enqueue(&partial), origin)
+        .await
+        .unwrap();
+    let speculative = queue.enqueue_automatic(enqueue(&full)).await.unwrap();
+
+    queue
+        .reconcile_automatic(Some(&scope), Some(&std::collections::HashSet::new()))
+        .await
+        .unwrap();
+    let status = queue.status().await;
+    let state = |id| status.jobs.iter().find(|job| job.id == id).unwrap().state;
+    assert_eq!(state(playback.id), State::Queued);
+    assert_eq!(state(preview.id), State::Cancelled);
+    assert_eq!(state(speculative.id), State::Cancelled);
+
+    queue
+        .reconcile_automatic(Some(&"c".repeat(64)), None)
+        .await
+        .unwrap();
+    let status = queue.status().await;
+    assert_eq!(
+        status
+            .jobs
+            .iter()
+            .find(|job| job.id == playback.id)
+            .unwrap()
+            .state,
+        State::Cancelled
+    );
+}
+
+#[tokio::test]
 async fn cache_recovery_holds_warming_without_provider_or_daily_allowance_consumption() {
     let t = Temp::new();
     let (vfs, item, cache, _corpus, server, client) = fixture(&t, false).await;

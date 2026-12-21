@@ -76,6 +76,10 @@ impl Writer {
         context: Maintenance,
         deadline: Duration,
     ) -> Result<(), Error> {
+        if context.cache.settings.recovery_mode {
+            return Ok(());
+        }
+        self.recover_pending().await?;
         if !self.settings.folders.iter().any(|f| f.eviction.is_some()) {
             return Ok(());
         }

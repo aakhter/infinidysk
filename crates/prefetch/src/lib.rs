@@ -31,6 +31,9 @@ use uuid::Uuid;
 
 const MAX_JOBS: usize = 1000;
 const SHARED_WARM_ARTICLES: usize = 8;
+const REDUCED_WARM_ARTICLES: usize = 2;
+const REDUCE_WARMING_AFTER: Duration = Duration::from_millis(25);
+const HOLD_WARMING_AFTER: Duration = Duration::from_millis(250);
 const SHARED_WARM_BLOCKS: u64 = 2;
 const MAX_RANGES: usize = 64;
 const RETRY_MS: i64 = 5 * 60 * 1000;
@@ -281,6 +284,32 @@ enum WarmingMode {
     Idle,
     Shared(usize),
     Held,
+}
+impl WarmingMode {
+    fn for_playback(
+        playback_demand: bool,
+        waiting: Option<Duration>,
+        available_window: impl FnOnce(usize) -> usize,
+    ) -> Self {
+        if !playback_demand {
+            return Self::Idle;
+        }
+        let waiting = waiting.unwrap_or_default();
+        if waiting >= HOLD_WARMING_AFTER {
+            return Self::Held;
+        }
+        let ceiling = if waiting >= REDUCE_WARMING_AFTER {
+            REDUCED_WARM_ARTICLES
+        } else {
+            SHARED_WARM_ARTICLES
+        };
+        let window = available_window(ceiling);
+        if window == 0 {
+            Self::Held
+        } else {
+            Self::Shared(window)
+        }
+    }
 }
 
 pub struct Queue {
@@ -965,21 +994,10 @@ impl Queue {
             .iter()
             .filter_map(|session| session.waiting())
             .max();
-        if waiting.is_some_and(|age| age >= Duration::from_millis(25)) {
-            return WarmingMode::Held;
-        }
-        let demand = waiting.is_some() || (!only_bulk && self.vfs.foreground_pending());
-        if demand || !sessions.is_empty() {
-            let window = self.vfs.shared_warming_window(SHARED_WARM_ARTICLES);
-            if window > 0 {
-                return WarmingMode::Shared(window);
-            }
-        }
-        if demand {
-            WarmingMode::Held
-        } else {
-            WarmingMode::Idle
-        }
+        let playback_demand = !sessions.is_empty() || (!only_bulk && self.vfs.foreground_pending());
+        WarmingMode::for_playback(playback_demand, waiting, |ceiling| {
+            self.vfs.shared_warming_window(ceiling)
+        })
     }
 
     fn playback_position(&self, item: ItemId, size: u64) -> Option<u64> {
@@ -2096,5 +2114,26 @@ mod scheduling_tests {
         job.state = State::Queued;
         job.verified_bytes = BLOCK;
         assert!(merge_pending_gap(&job, &touching).is_none());
+    }
+}
+
+#[cfg(test)]
+mod warming_mode_tests {
+    use super::*;
+
+    #[test]
+    fn brief_playback_waits_reduce_the_next_window_and_sustained_waits_hold() {
+        let mode = |ms| WarmingMode::for_playback(true, Some(Duration::from_millis(ms)), |n| n);
+        assert!(mode(24) == WarmingMode::Shared(8));
+        assert!(mode(25) == WarmingMode::Shared(2));
+        assert!(mode(249) == WarmingMode::Shared(2));
+        assert!(mode(250) == WarmingMode::Held);
+    }
+
+    #[test]
+    fn live_playback_can_share_only_with_capacity_after_the_foreground_reserve() {
+        assert!(WarmingMode::for_playback(false, None, |_| 0) == WarmingMode::Idle);
+        assert!(WarmingMode::for_playback(true, None, |_| 0) == WarmingMode::Held);
+        assert!(WarmingMode::for_playback(true, None, |n| n.min(1)) == WarmingMode::Shared(1));
     }
 }

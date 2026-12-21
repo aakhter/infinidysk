@@ -965,6 +965,12 @@ mod tests {
                 if mode == 1 {
                     return Response::builder().status(503).body(Body::empty()).unwrap();
                 }
+                if mode == 9 {
+                    return xml(format!(
+                        "<MediaContainer totalSize=\"1\" offset=\"0\"><Video ratingKey=\"current\" key=\"/library/metadata/current\" type=\"episode\" title=\"Fixture episode\" grandparentKey=\"/library/metadata/show\" parentIndex=\"1\" index=\"1\" accountID=\"7\" viewedAt=\"{}\"/></MediaContainer>",
+                        now_ms() / 1000
+                    ));
+                }
                 return xml(format!(
                     "<MediaContainer totalSize=\"1\" offset=\"0\">{} </MediaContainer>",
                     video("current", 1, "/media/current.mkv", Some(now_ms() / 1000), 0)
@@ -1774,5 +1780,33 @@ mod tests {
             live.playback.is_empty(),
             "a missing session Part must not use metadata's first Part"
         );
+    }
+    #[tokio::test]
+    async fn history_episodes_with_only_grandparent_key_predict_next_episode() {
+        let f = fixture().await;
+        {
+            let mut config = f.config.write().await;
+            let mut settings = config.settings().clone();
+            settings.prefetch.enabled = true;
+            settings.prefetch.plex.enabled = true;
+            settings.prefetch.plex.history = true;
+            settings.prefetch.plex.realtime = false;
+            settings.prefetch.plex.policy.min_distinct_episodes = 1;
+            config.save(settings).await.unwrap();
+            drop(config);
+        }
+        f.state.mode.store(9, Ordering::SeqCst);
+        f.service.tick(true).await.unwrap();
+        let snapshot = f.service.snapshot().await;
+        assert!(!snapshot.stale);
+        assert!(snapshot.error.is_none());
+        assert_eq!(snapshot.predictions.len(), 1);
+        let next = &snapshot.predictions[0];
+        assert_eq!(next.source, Source::NextEpisode);
+        assert_eq!(next.item, Some(f.files[1].id.0));
+        assert!(next.warning.is_none());
+        let jobs = f.queue.status().await.jobs;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].intent, next.id);
     }
 }

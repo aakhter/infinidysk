@@ -1141,6 +1141,10 @@ fn pin(value: &Value) -> Result<Pin, Error> {
         token: text(value, "authToken").map(Token),
     })
 }
+fn metadata_key_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/library/metadata/")?;
+    identity(id).is_ok().then_some(id)
+}
 fn media(node: &xml::Node) -> Result<Media, Error> {
     let rating_key = node
         .text("ratingKey")
@@ -1168,7 +1172,11 @@ fn media(node: &xml::Node) -> Result<Media, Error> {
         rating_key,
         kind: node.text("type").unwrap_or_default().into(),
         title: node.text("title").unwrap_or_default().into(),
-        show: node.text("grandparentRatingKey").map(str::to_owned),
+        show: node
+            .text("grandparentRatingKey")
+            .filter(|id| !id.is_empty())
+            .or_else(|| node.text("grandparentKey").and_then(metadata_key_id))
+            .map(str::to_owned),
         show_title: node.text("grandparentTitle").map(str::to_owned),
         season: node.number("parentIndex"),
         episode: node.number("index"),
@@ -1805,6 +1813,34 @@ mod tests {
                 .len(),
             2
         );
+    }
+    #[tokio::test]
+    async fn history_derives_show_from_grandparent_key_when_rating_key_is_absent() {
+        let xml = concat!(
+            r#"<MediaContainer totalSize="8" offset="0">"#,
+            r#"<Video ratingKey="97062" type="episode" title="Chapter thirty six" grandparentKey="/library/metadata/97022" parentIndex="1" index="36" accountID="1" viewedAt="1000"/>"#,
+            r#"<Video ratingKey="97063" type="episode" title="Empty rating key" grandparentRatingKey="" grandparentKey="/library/metadata/97022" parentIndex="1" index="37" accountID="1" viewedAt="1001"/>"#,
+            r#"<Video ratingKey="97064" type="episode" title="Precedence" grandparentRatingKey="555" grandparentKey="/library/metadata/97022" parentIndex="1" index="38" accountID="1" viewedAt="1002"/>"#,
+            r#"<Video ratingKey="97065" type="episode" title="Section" grandparentKey="/library/sections/2" accountID="1" viewedAt="1003"/>"#,
+            r#"<Video ratingKey="97066" type="episode" title="Children" grandparentKey="/library/metadata/97022/children" accountID="1" viewedAt="1004"/>"#,
+            r#"<Video ratingKey="97067" type="episode" title="Empty" grandparentKey="/library/metadata/" accountID="1" viewedAt="1005"/>"#,
+            r#"<Video ratingKey="97068" type="episode" title="Query" grandparentKey="/library/metadata/97022?x=1" accountID="1" viewedAt="1006"/>"#,
+            r#"<Video ratingKey="97069" type="episode" title="Traversal" grandparentKey="/library/metadata/../97022" accountID="1" viewedAt="1007"/>"#,
+            r#"</MediaContainer>"#,
+        );
+        let f = fixture(move |_, _| response(200, xml)).await;
+        let items = f
+            .client
+            .recent_history(&f.server)
+            .await
+            .expect("history items");
+        assert_eq!(items.len(), 8);
+        assert_eq!(items[0].show.as_deref(), Some("97022"));
+        assert_eq!(items[1].show.as_deref(), Some("97022"));
+        assert_eq!(items[2].show.as_deref(), Some("555"));
+        for item in &items[3..] {
+            assert_eq!(item.show, None, "unexpected show for {}", item.title);
+        }
     }
     #[tokio::test]
     async fn malformed_watched_state_cannot_be_treated_as_unwatched() {

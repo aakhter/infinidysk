@@ -34,24 +34,27 @@ fn short(position: Option<u64>, seen: i64, now: i64, size: u64, ranges: &[Covera
     let needed = RATE.saturating_mul(MINIMUM_MS.saturating_add(age)) / 1000;
     end.saturating_sub(position) < needed
 }
-/// First missing whole block beyond the reader's immediate read-ahead. Limit
-/// speculative work so the normal full-file cursor can keep verifying the prefix.
-pub(super) fn ahead(position: u64, cursor: u64, size: u64, coverage: &[Coverage]) -> Option<u64> {
-    const READ_AHEAD_MARGIN: u64 = 16 * BLOCK;
+/// Extend the cached range that serves the reader. On a cold seek, leave
+/// only the block under the read position to foreground playback.
+pub(super) fn ahead(position: u64, size: u64, coverage: &[Coverage]) -> Option<u64> {
     const LOOKAHEAD: u64 = 64 * BLOCK;
-    let start = position
-        .saturating_add(READ_AHEAD_MARGIN)
-        .saturating_add(BLOCK - 1)
-        / BLOCK
-        * BLOCK;
-    let end = position.saturating_add(LOOKAHEAD).min(size);
-    if cursor >= start {
+    let limit = position.saturating_add(LOOKAHEAD).min(size);
+    let next_block = (position / BLOCK).saturating_add(1).saturating_mul(BLOCK);
+    let end = coverage
+        .iter()
+        .find(|r| r.start <= position && position < r.end)
+        .map_or(next_block, |r| r.end);
+    if end >= limit {
         return None;
     }
-    (start..end).step_by(BLOCK_BYTES).find(|&offset| {
-        !coverage.iter().any(|range| {
-            range.start <= offset && range.end >= offset.saturating_add(BLOCK).min(size)
-        })
+    // A legacy range can end inside a block. Complete that block unless it
+    // contains the current read position, where foreground owns the fill.
+    let start = (end / BLOCK * BLOCK).max(next_block);
+    (start..limit).step_by(BLOCK_BYTES).find(|&offset| {
+        let block_end = offset.saturating_add(BLOCK).min(size);
+        !coverage
+            .iter()
+            .any(|r| r.start <= offset && r.end >= block_end)
     })
 }
 
@@ -110,29 +113,62 @@ impl Lead {
 mod tests {
     use super::*;
     #[test]
-    fn lookahead_skips_cached_blocks_and_preserves_the_ordered_cursor() {
+    fn lookahead_extends_contiguous_coverage_before_later_islands() {
         let size = 200 * BLOCK;
         let coverage = [
             Coverage {
                 start: 0,
-                end: 39 * BLOCK,
+                end: 24 * BLOCK,
             },
             Coverage {
-                start: 40 * BLOCK,
+                start: 38 * BLOCK,
                 end: 42 * BLOCK,
             },
         ];
+        assert_eq!(ahead(20 * BLOCK + 1, size, &coverage), Some(24 * BLOCK));
+        assert_eq!(ahead(30 * BLOCK + 1, size, &coverage), Some(31 * BLOCK));
+        assert_eq!(ahead(37 * BLOCK + 1, size, &coverage), Some(42 * BLOCK));
+        assert_eq!(ahead(38 * BLOCK, size, &coverage), Some(42 * BLOCK));
+        assert_eq!(ahead(size - 1, size, &coverage), None);
         assert_eq!(
-            ahead(20 * BLOCK + 1, 10 * BLOCK, size, &coverage),
-            Some(39 * BLOCK)
+            ahead(
+                0,
+                size,
+                &[Coverage {
+                    start: 0,
+                    end: 65 * BLOCK
+                }]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn lookahead_uses_whole_blocks_at_partial_legacy_edges() {
+        let size = 100 * BLOCK + 10;
+        assert_eq!(
+            ahead(
+                20 * BLOCK,
+                size,
+                &[Coverage {
+                    start: 0,
+                    end: 24 * BLOCK + 1,
+                }]
+            ),
+            Some(24 * BLOCK)
         );
         assert_eq!(
-            ahead(80 * BLOCK, 10 * BLOCK, size, &coverage),
-            Some(96 * BLOCK)
+            ahead(
+                20 * BLOCK,
+                size,
+                &[Coverage {
+                    start: 0,
+                    end: 20 * BLOCK + 1,
+                }]
+            ),
+            Some(21 * BLOCK)
         );
-        assert_eq!(ahead(20 * BLOCK, 39 * BLOCK, size, &coverage), None);
-        assert_eq!(ahead(size - BLOCK, 10 * BLOCK, size, &coverage), None);
-        assert_eq!(ahead(0, 65 * BLOCK, size, &coverage), None);
+        assert_eq!(ahead(99 * BLOCK, size, &[]), Some(100 * BLOCK));
     }
 
     #[test]

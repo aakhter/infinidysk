@@ -112,6 +112,24 @@ async fn fixture_geometry(
     } else {
         LoopbackServer::start(articles).await.unwrap()
     };
+    fixture_with_server(t, missing, corpus, server, article_bytes, connections).await
+}
+
+async fn fixture_with_server(
+    t: &Temp,
+    missing: bool,
+    corpus: Corpus,
+    server: LoopbackServer,
+    article_bytes: usize,
+    connections: usize,
+) -> (
+    Arc<Vfs>,
+    Item,
+    Arc<Cache>,
+    Corpus,
+    LoopbackServer,
+    Arc<Client>,
+) {
     let db = Db::connect(&format!("sqlite:{}", t.0.join("data.sqlite").display()))
         .await
         .unwrap();
@@ -497,8 +515,13 @@ async fn foreground_wait_interrupts_warming_but_idle_open_does_not_block_it() {
 #[tokio::test]
 async fn warming_with_an_open_reader_respects_the_shared_article_window() {
     let t = Temp::new();
+    let article_bytes = 716_800;
+    let corpus = Corpus::generate(1025, 24, article_bytes);
+    let (server, mut gates) = LoopbackServer::start_gated_many(corpus.articles.clone(), 17)
+        .await
+        .unwrap();
     let (vfs, item, cache, _corpus, server, _) =
-        fixture_geometry(&t, false, 2, 24, 716_800, 64).await;
+        fixture_with_server(&t, false, corpus, server, article_bytes, 64).await;
     let _foreground = vfs
         .open(
             &Node::Item(item.clone()),
@@ -520,19 +543,21 @@ async fn warming_with_an_open_reader_respects_the_shared_article_window() {
         let queue = Arc::clone(&queue);
         tokio::spawn(async move { queue.tick_window(&settings()).await })
     };
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while server.body_commands() < 8 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(75)).await;
-    assert_eq!(
-        server.body_commands(),
-        8,
-        "shared warming cannot fetch beyond eight overlapping articles"
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), gates[0].blocked())
+            .await
+            .unwrap()
+            .is_some()
     );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), gates[16].blocked())
+            .await
+            .is_err()
+    );
+    assert!((1..=16).contains(&server.body_commands()));
+    for gate in gates {
+        gate.release();
+    }
     assert!(
         tokio::time::timeout(Duration::from_secs(5), running)
             .await
@@ -540,8 +565,8 @@ async fn warming_with_an_open_reader_respects_the_shared_article_window() {
             .unwrap()
             .unwrap()
     );
-    assert_eq!(cache.stats().await.unwrap().bytes, 2 * BLOCK);
-    assert_eq!(queue.status().await.charged_fill_bytes, 2 * BLOCK);
+    assert_eq!(cache.stats().await.unwrap().bytes, 4 * BLOCK);
+    assert_eq!(queue.status().await.charged_fill_bytes, 4 * BLOCK);
 }
 
 async fn member_warming_case(encrypted: bool) {
@@ -927,10 +952,10 @@ async fn watched_full_file_keeps_its_lane_until_all_remaining_bytes_are_cached()
 }
 
 #[tokio::test]
-async fn playback_full_file_warm_saves_a_future_block_before_verifying_the_prefix() {
+async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_the_prefix() {
     let t = Temp::new();
     let (vfs, item, cache, corpus, _server, _) =
-        fixture_geometry(&t, false, 0, 80, 1024 * 1024, 32).await;
+        fixture_geometry(&t, false, 0, 52, 1024 * 1024, 32).await;
     let key = vfs.cache_key(&item).await.unwrap();
     let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
         .await
@@ -961,6 +986,21 @@ async fn playback_full_file_warm_saves_a_future_block_before_verifying_the_prefi
         .await
         .unwrap();
 
+    let lease = cache.lease(key.clone()).unwrap();
+    for index in 1..4 {
+        let start = index * BLOCK_BYTES;
+        assert!(
+            cache
+                .put(
+                    &lease,
+                    u64::try_from(index).unwrap(),
+                    bytes::Bytes::copy_from_slice(&corpus.data[start..start + BLOCK_BYTES],)
+                )
+                .await
+                .unwrap()
+        );
+    }
+
     let mut reader = vfs
         .open(
             &Node::Item(item.clone()),
@@ -983,19 +1023,37 @@ async fn playback_full_file_warm_saves_a_future_block_before_verifying_the_prefi
     .await
     .unwrap();
 
-    let lease = cache.lease(key).unwrap();
-    let future_block = 18;
-    let start = usize::try_from(future_block).unwrap() * BLOCK_BYTES;
-    assert_eq!(
-        cache.get(&lease, future_block).await.unwrap().as_ref(),
-        &corpus.data[start..start + BLOCK_BYTES]
-    );
+    for index in 4..8 {
+        let start = usize::try_from(index).unwrap() * BLOCK_BYTES;
+        assert_eq!(
+            cache.get(&lease, index).await.unwrap().as_ref(),
+            &corpus.data[start..start + BLOCK_BYTES]
+        );
+    }
     assert!(cache.get(&lease, 0).await.is_none());
     let status = queue.status().await;
     assert_eq!(status.jobs[0].id, job.id);
     assert_eq!(status.jobs[0].state, State::Queued);
     assert_eq!(status.jobs[0].verified_bytes, 0);
-    assert_eq!(status.charged_fill_bytes, BLOCK);
+    assert_eq!(status.charged_fill_bytes, 4 * BLOCK);
+
+    // The reader advances through two cached blocks while the next warming
+    // turn adds four adjacent blocks, extending the lead again.
+    let mut consumed = vec![0; 2 * BLOCK_BYTES - 1];
+    reader.read_exact(&mut consumed).await.unwrap();
+    assert_eq!(consumed, corpus.data[BLOCK_BYTES + 1..3 * BLOCK_BYTES]);
+    assert!(queue.tick_window(&settings()).await.unwrap());
+    assert_eq!(
+        cache
+            .coverage(&vfs.cache_key(&item).await.unwrap())
+            .await
+            .unwrap()
+            .iter()
+            .map(|range| (range.start, range.end))
+            .collect::<Vec<_>>(),
+        [(BLOCK, 12 * BLOCK)]
+    );
+    assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
 
     drop(reader);
     assert!(queue.tick(&settings()).await.unwrap());

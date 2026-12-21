@@ -30,11 +30,13 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 const MAX_JOBS: usize = 1000;
-const SHARED_WARM_ARTICLES: usize = 8;
+// The shared reader retains the provider and permit reserve, and its ceiling
+// drops when a playback read starts waiting.
+const SHARED_WARM_ARTICLES: usize = 16;
 const REDUCED_WARM_ARTICLES: usize = 2;
 const REDUCE_WARMING_AFTER: Duration = Duration::from_millis(25);
 const HOLD_WARMING_AFTER: Duration = Duration::from_millis(250);
-const SHARED_WARM_BLOCKS: u64 = 2;
+const SHARED_WARM_BLOCKS: u64 = 4;
 const MAX_RANGES: usize = 64;
 const RETRY_MS: i64 = 5 * 60 * 1000;
 const EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -1153,7 +1155,7 @@ impl Queue {
             && automatic_lane(&job) == AutomaticLane::Playback
             && let Some(position) = self.playback_position(ItemId(job.item), job.size)
             && let Ok(coverage) = cache.coverage(&key).await
-            && let Some(ahead) = lead::ahead(position, offset, job.size, &coverage)
+            && let Some(ahead) = lead::ahead(position, job.size, &coverage)
         {
             offset = ahead;
         }
@@ -1184,9 +1186,6 @@ impl Queue {
             WarmingMode::Shared(window) => (Some(window), blocks.min(SHARED_WARM_BLOCKS)),
             _ => (None, blocks),
         };
-        // Speculative fills use one block. Re-evaluate the active read position
-        // and catalogue coverage before selecting the next one.
-        let blocks = if ahead { 1 } else { blocks };
         let mut end = job.ranges[job.range]
             .end
             .min(offset.saturating_add(blocks * BLOCK));
@@ -1198,8 +1197,9 @@ impl Queue {
                 .await?
                 .iter()
                 .filter_map(|r| {
-                    let start = r.start.max(next);
-                    (start < r.end).then_some(start)
+                    let start = r.start.max(next).div_ceil(BLOCK).saturating_mul(BLOCK);
+                    let block_end = start.saturating_add(BLOCK).min(job.size);
+                    (start < block_end && block_end <= r.end).then_some(start)
                 })
                 .min()
             {
@@ -2128,7 +2128,7 @@ mod warming_mode_tests {
     #[test]
     fn brief_playback_waits_reduce_the_next_window_and_sustained_waits_hold() {
         let mode = |ms| WarmingMode::for_playback(true, Some(Duration::from_millis(ms)), |n| n);
-        assert!(mode(24) == WarmingMode::Shared(8));
+        assert!(mode(24) == WarmingMode::Shared(16));
         assert!(mode(25) == WarmingMode::Shared(2));
         assert!(mode(249) == WarmingMode::Shared(2));
         assert!(mode(250) == WarmingMode::Held);

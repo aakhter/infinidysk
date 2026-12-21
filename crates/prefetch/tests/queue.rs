@@ -3,7 +3,9 @@ use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, NzbFile, Segment, Segm
 use infinidysk_db::{Db, Item};
 use infinidysk_native_cache::{BLOCK, BLOCK_BYTES, Cache, FolderSettings, Settings};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_prefetch::{Operation, Queue, Range, Settings as WarmSettings, State};
+use infinidysk_prefetch::{
+    Automatic, Operation, PolicyOrigin, Queue, Range, Settings as WarmSettings, State,
+};
 use infinidysk_stream::Budget;
 use infinidysk_testkit::{Corpus, LoopbackServer};
 use infinidysk_vfs::{Delivery, Node, Origin, Vfs};
@@ -922,6 +924,83 @@ async fn watched_full_file_keeps_its_lane_until_all_remaining_bytes_are_cached()
             .verified_bytes,
         BLOCK
     );
+}
+
+#[tokio::test]
+async fn playback_full_file_warm_saves_a_future_block_before_verifying_the_prefix() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 80, 1024 * 1024, 32).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let job = queue
+        .enqueue_automatic_origin(
+            Automatic {
+                item: item.id,
+                ranges: &[Range {
+                    start: 0,
+                    end: key.size(),
+                }],
+                priority: 90,
+                intent: Uuid::new_v4(),
+                revision: key.revision(),
+                scope: &"a".repeat(64),
+            },
+            PolicyOrigin {
+                viewer_name: None,
+                source_title: None,
+                source_path: None,
+                source: "playback".into(),
+                server: "fixture-server".into(),
+                viewer: "fixture-viewer".into(),
+                observed_at: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut reader = vfs
+        .open(
+            &Node::Item(item.clone()),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reader.seek(SeekFrom::Start(BLOCK)).await.unwrap();
+    reader.read_exact(&mut [0]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !queue.tick_window(&settings()).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let lease = cache.lease(key).unwrap();
+    let future_block = 18;
+    let start = usize::try_from(future_block).unwrap() * BLOCK_BYTES;
+    assert_eq!(
+        cache.get(&lease, future_block).await.unwrap().as_ref(),
+        &corpus.data[start..start + BLOCK_BYTES]
+    );
+    assert!(cache.get(&lease, 0).await.is_none());
+    let status = queue.status().await;
+    assert_eq!(status.jobs[0].id, job.id);
+    assert_eq!(status.jobs[0].state, State::Queued);
+    assert_eq!(status.jobs[0].verified_bytes, 0);
+    assert_eq!(status.charged_fill_bytes, BLOCK);
+
+    drop(reader);
+    assert!(queue.tick(&settings()).await.unwrap());
+    assert!(cache.get(&lease, 0).await.is_some());
+    assert_eq!(queue.status().await.jobs[0].verified_bytes, BLOCK);
 }
 
 #[tokio::test]

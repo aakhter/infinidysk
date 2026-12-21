@@ -21,7 +21,7 @@ use anyhow::{Context as _, bail, ensure};
 use bytes::Bytes;
 use infinidysk_core::ItemId;
 use infinidysk_db::{Db, Recheck, now_ms};
-use infinidysk_native_cache::BLOCK;
+use infinidysk_native_cache::{BLOCK, Error as CacheError};
 use infinidysk_vfs::Vfs;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
@@ -982,6 +982,23 @@ impl Queue {
         }
     }
 
+    fn playback_position(&self, item: ItemId, size: u64) -> Option<u64> {
+        let reads = self.vfs.sessions().open();
+        let demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        reads
+            .iter()
+            .filter(|read| {
+                read.item == item
+                    && read.size == size
+                    && read.served() > 0
+                    && !demand.bulk(&read.client, item, now)
+            })
+            .map(|read| read.pos())
+            .filter(|&position| position < size)
+            .min()
+    }
+
     fn warming_interrupted(&self, started: WarmingMode) -> bool {
         match self.warming_mode() {
             WarmingMode::Held => true,
@@ -1110,8 +1127,17 @@ impl Queue {
             self.update_unstarted_gap(&job, ranges).await?;
             return Ok(true);
         }
-        let block = job.offset / BLOCK;
-        if let Some(bytes) = cache.get(&lease, block).await {
+        let mut offset = job.offset;
+        if full_file_warm(&job)
+            && automatic_lane(&job) == AutomaticLane::Playback
+            && let Some(position) = self.playback_position(ItemId(job.item), job.size)
+            && let Ok(coverage) = cache.coverage(&key).await
+            && let Some(ahead) = lead::ahead(position, offset, job.size, &coverage)
+        {
+            offset = ahead;
+        }
+        let ahead = offset != job.offset;
+        if !ahead && let Some(bytes) = cache.get(&lease, offset / BLOCK).await {
             self.checkpoint(&job, bytes.len() as u64, false).await?;
             return Ok(true);
         }
@@ -1137,12 +1163,15 @@ impl Queue {
             WarmingMode::Shared(window) => (Some(window), blocks.min(SHARED_WARM_BLOCKS)),
             _ => (None, blocks),
         };
+        // Speculative fills use one block. Re-evaluate the active read position
+        // and catalogue coverage before selecting the next one.
+        let blocks = if ahead { 1 } else { blocks };
         let mut end = job.ranges[job.range]
             .end
-            .min(job.offset.saturating_add(blocks * BLOCK));
+            .min(offset.saturating_add(blocks * BLOCK));
         if blocks > 1 {
             // A cached block starts a new step: cache hits never consume source allowance.
-            let next = job.offset.saturating_add(BLOCK);
+            let next = offset.saturating_add(BLOCK);
             if let Some(cached) = cache
                 .coverage(&key)
                 .await?
@@ -1172,17 +1201,14 @@ impl Queue {
                 return Ok(false);
             }
             let available = settings.daily_fill_bytes.saturating_sub(current.charged);
-            if end - job.offset > available {
-                end = job
-                    .offset
-                    .saturating_add(available / BLOCK * BLOCK)
-                    .min(end);
+            if end - offset > available {
+                end = offset.saturating_add(available / BLOCK * BLOCK).min(end);
             }
-            if end <= job.offset {
+            if end <= offset {
                 return Ok(false);
             }
             let mut next = current.clone();
-            next.charged = next.charged.saturating_add(end - job.offset);
+            next.charged = next.charged.saturating_add(end - offset);
             self.save(&mut current, next).await?;
             drop(current);
         }
@@ -1198,11 +1224,11 @@ impl Queue {
         let mut seek = true;
         let mut permit = Some(permit);
         let mut progressed = false;
-        while job.offset < end {
+        while offset < end {
             if self.warming_interrupted(mode) {
                 return Ok(progressed);
             }
-            let length = BLOCK.min(end - job.offset);
+            let length = BLOCK.min(end - offset);
             let Some(reserved) = permit.take().or_else(|| cache.try_buffer()) else {
                 return Ok(progressed);
             };
@@ -1210,7 +1236,7 @@ impl Queue {
             let mut bytes = vec![0; usize::try_from(length)?];
             let transfer = async {
                 if seek {
-                    reader.seek(std::io::SeekFrom::Start(job.offset)).await?;
+                    reader.seek(std::io::SeekFrom::Start(offset)).await?;
                     seek = false;
                 }
                 reader.read_exact(&mut bytes).await?;
@@ -1285,7 +1311,7 @@ impl Queue {
                     let published = cache
                         .put_reserved_background(
                             &lease,
-                            job.offset / BLOCK,
+                            offset / BLOCK,
                             Bytes::from(bytes),
                             reserved,
                         )
@@ -1298,22 +1324,37 @@ impl Queue {
             rate = active_rate;
             if matches!(published, Ok(true)) {
                 let checkpoint_started = std::time::Instant::now();
-                self.checkpoint(&job, length, true).await?;
-                tracing::debug!(job=%job.id, offset=job.offset, bytes=length, source_ms,
+                if ahead {
+                    // Keep the durable full-file cursor in place. It still verifies
+                    // this block when it arrives here, as it does playback writes.
+                    self.rates
+                        .record(job.id, job.run, length, Instant::now(), now_ms());
+                } else {
+                    self.checkpoint(&job, length, true).await?;
+                    job.offset += length;
+                }
+                tracing::debug!(job=%job.id, offset, ahead, bytes=length, source_ms,
                     publication_ms=checkpoint_started.duration_since(publication_started).as_millis(),
                     checkpoint_ms=checkpoint_started.elapsed().as_millis(),
                     total_ms=started.elapsed().as_millis(), "warming block committed");
-                job.offset += length;
+                offset += length;
                 progressed = true;
             } else {
-                let reason = match published {
+                let (delay_ms, reason) = match published {
+                    Err(CacheError::WriteInProgress) => {
+                        (1000, "Cache block is already being written")
+                    }
                     Err(error) => {
                         tracing::warn!(job=%job.id, reason=%std::error::Error::source(&error).unwrap_or(&error), "Warming cache publication failed");
-                        "Cache publication failed; check storage diagnostics"
+                        (
+                            RETRY_MS,
+                            "Cache publication failed; check storage diagnostics",
+                        )
                     }
-                    Ok(_) => {
-                        "Cache publication declined; check writable cache folders and storage policy"
-                    }
+                    Ok(_) => (
+                        RETRY_MS,
+                        "Cache publication declined; check writable cache folders and storage policy",
+                    ),
                 };
                 let mut current = self.lock_ledger().await?;
                 let mut next = current.clone();
@@ -1322,8 +1363,8 @@ impl Queue {
                     .iter_mut()
                     .find(|j| j.id == job.id && j.state == State::Queued)
                 {
-                    j.next_attempt = now_ms() + RETRY_MS;
                     j.updated_at = now_ms();
+                    j.next_attempt = j.updated_at + delay_ms;
                     j.reason = Some(reason.to_owned());
                 }
                 self.save(&mut current, next).await?;
@@ -1433,7 +1474,7 @@ impl Queue {
         result
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AutomaticLane {
     Playback,
     Gap,

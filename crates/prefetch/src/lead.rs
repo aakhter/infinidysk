@@ -2,7 +2,7 @@
 //! Positions are evidence of where to retain bytes, never watched-progress evidence.
 use infinidysk_core::ItemId;
 use infinidysk_db::{Db, now_ms};
-use infinidysk_native_cache::Coverage;
+use infinidysk_native_cache::{BLOCK, BLOCK_BYTES, Coverage};
 use infinidysk_vfs::Vfs;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +34,27 @@ fn short(position: Option<u64>, seen: i64, now: i64, size: u64, ranges: &[Covera
     let needed = RATE.saturating_mul(MINIMUM_MS.saturating_add(age)) / 1000;
     end.saturating_sub(position) < needed
 }
+/// First missing whole block beyond the reader's immediate read-ahead. Limit
+/// speculative work so the normal full-file cursor can keep verifying the prefix.
+pub(super) fn ahead(position: u64, cursor: u64, size: u64, coverage: &[Coverage]) -> Option<u64> {
+    const READ_AHEAD_MARGIN: u64 = 16 * BLOCK;
+    const LOOKAHEAD: u64 = 64 * BLOCK;
+    let start = position
+        .saturating_add(READ_AHEAD_MARGIN)
+        .saturating_add(BLOCK - 1)
+        / BLOCK
+        * BLOCK;
+    let end = position.saturating_add(LOOKAHEAD).min(size);
+    if cursor >= start {
+        return None;
+    }
+    (start..end).step_by(BLOCK_BYTES).find(|&offset| {
+        !coverage.iter().any(|range| {
+            range.start <= offset && range.end >= offset.saturating_add(BLOCK).min(size)
+        })
+    })
+}
+
 impl Lead {
     pub(super) async fn protected(&mut self, db: &Db, vfs: &Vfs) -> HashSet<ItemId> {
         let now = now_ms();
@@ -88,6 +109,32 @@ impl Lead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lookahead_skips_cached_blocks_and_preserves_the_ordered_cursor() {
+        let size = 200 * BLOCK;
+        let coverage = [
+            Coverage {
+                start: 0,
+                end: 39 * BLOCK,
+            },
+            Coverage {
+                start: 40 * BLOCK,
+                end: 42 * BLOCK,
+            },
+        ];
+        assert_eq!(
+            ahead(20 * BLOCK + 1, 10 * BLOCK, size, &coverage),
+            Some(39 * BLOCK)
+        );
+        assert_eq!(
+            ahead(80 * BLOCK, 10 * BLOCK, size, &coverage),
+            Some(96 * BLOCK)
+        );
+        assert_eq!(ahead(20 * BLOCK, 39 * BLOCK, size, &coverage), None);
+        assert_eq!(ahead(size - BLOCK, 10 * BLOCK, size, &coverage), None);
+        assert_eq!(ahead(0, 65 * BLOCK, size, &coverage), None);
+    }
+
     #[test]
     fn cached_lead_ages_across_bursts_and_unknown_positions_stay_protected() {
         let ranges = vec![Coverage {

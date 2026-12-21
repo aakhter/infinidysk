@@ -43,6 +43,8 @@ const SCHEMA: i64 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("native cache block is already being written")]
+    WriteInProgress,
     #[error("native cache I/O failed")]
     Io(#[from] io::Error),
     #[error("native cache filesystem operation failed")]
@@ -870,7 +872,7 @@ impl Cache {
                 .await
             {
                 Ok(true) => cache.io.playback_published(len),
-                Ok(false) => cache.io.playback_write_bypass(),
+                Ok(false) | Err(Error::WriteInProgress) => cache.io.playback_write_bypass(),
                 Err(error) => {
                     cache.io.playback_write_bypass();
                     tracing::debug!(reason=%error, "native cache playback publication failed");
@@ -892,8 +894,13 @@ impl Cache {
         data: Bytes,
         permit: OwnedSemaphorePermit,
     ) -> Result<bool, Error> {
-        self.publish_reserved(lease, block, data, permit, Some(self.deadline()), false)
+        match self
+            .publish_reserved(lease, block, data, permit, Some(self.deadline()), false)
             .await
+        {
+            Err(Error::WriteInProgress) => Ok(false),
+            result => result,
+        }
     }
     /// Await durable publication for background warming, including slow owned writes.
     /// Callers must not hold control locks while waiting. Dropping this future does
@@ -916,8 +923,13 @@ impl Cache {
         data: Bytes,
         permit: OwnedSemaphorePermit,
     ) -> Result<bool, Error> {
-        self.publish_reserved(lease, block, data, permit, None, true)
+        match self
+            .publish_reserved(lease, block, data, permit, None, true)
             .await
+        {
+            Err(Error::WriteInProgress) => Ok(false),
+            result => result,
+        }
     }
     async fn publish_reserved(
         &self,
@@ -960,7 +972,7 @@ impl Cache {
         }
         let Ok(guard) = self.entry_lock(key, Some(block)).try_lock_owned() else {
             self.skipped.fetch_add(1, Ordering::Relaxed);
-            return Ok(false);
+            return Err(Error::WriteInProgress);
         };
         let existing: Option<(String, i64)> =
             sqlx::query_as("SELECT folder,chunk FROM entries WHERE key=$1")

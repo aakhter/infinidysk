@@ -2,7 +2,7 @@
 use super::*;
 use bytes::Bytes;
 use infinidysk_native_cache::{Error, legacy};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 struct SlowStorage {
@@ -10,6 +10,7 @@ struct SlowStorage {
     started: Arc<Notify>,
     release: Arc<Semaphore>,
     writes: Arc<AtomicUsize>,
+    busy_once: AtomicBool,
 }
 impl legacy::Reader for SlowStorage {
     fn writable(&self) -> bool {
@@ -36,6 +37,9 @@ impl legacy::Reader for SlowStorage {
         data: Bytes,
         permit: OwnedSemaphorePermit,
     ) -> legacy::WriteFuture<'a> {
+        if self.busy_once.swap(false, Ordering::Relaxed) {
+            return Box::pin(async { Err(Error::WriteInProgress) });
+        }
         let (cache, key, started, release, writes) = (
             self.cache.clone(),
             key.clone(),
@@ -81,6 +85,7 @@ async fn storage(t: &Temp, cache: &Cache) -> Arc<SlowStorage> {
         started: Arc::new(Notify::new()),
         release: Arc::new(Semaphore::new(0)),
         writes: Arc::new(AtomicUsize::new(0)),
+        busy_once: AtomicBool::new(false),
     });
     cache.set_legacy_reader(storage.clone()).unwrap();
     storage
@@ -98,6 +103,28 @@ async fn first_block(q: &Queue, item: &Item) -> infinidysk_prefetch::Job {
     .await
     .unwrap()
 }
+#[tokio::test]
+async fn a_competing_cache_write_gets_a_short_retry() {
+    let t = Temp::new();
+    let (vfs, item, cache, _corpus, _server, _client) = fixture(&t, false).await;
+    let storage = storage(&t, &cache).await;
+    storage.busy_once.store(true, Ordering::Relaxed);
+    let queue = Queue::load(vfs.db().clone(), vfs).await.unwrap();
+    let job = first_block(&queue, &item).await;
+
+    assert!(!queue.tick(&settings()).await.unwrap());
+    let status = queue.status().await;
+    let pending = status.jobs.iter().find(|entry| entry.id == job.id).unwrap();
+    assert_eq!(
+        pending.reason.as_deref(),
+        Some("Cache block is already being written")
+    );
+    assert_eq!(pending.state, State::Queued);
+    assert_eq!(pending.verified_bytes, 0);
+    assert_eq!(pending.attempts, 0);
+    assert_eq!(pending.next_attempt - pending.updated_at, 1000);
+}
+
 #[tokio::test]
 async fn warming_awaits_slow_publication_without_false_deferral_or_duplicate_source_reads() {
     let t = Temp::new();

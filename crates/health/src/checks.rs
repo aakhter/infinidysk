@@ -152,10 +152,13 @@ impl Health {
         // write of the blob, such as a playback report, makes this check stale: skip the
         // container walk. The step's write still rejects a write that lands after this.
         // The epoch is read after the query, so an eviction during it is seen.
-        if self.db.item_meta_generation(item.id).await? != Some((blob_id, generation))
-            || self.db.repair_epoch() != repair_epoch
-            || self.client.repair_generation() != fork_generation
-        {
+        let metadata_changed =
+            self.db.item_meta_generation(item.id).await? != Some((blob_id, generation));
+        let repair_changed = self.db.repair_epoch() != repair_epoch
+            || self.client.repair_generation() != fork_generation;
+        if metadata_changed || repair_changed {
+            tracing::debug!(target: TARGET, item = %item.id, metadata_changed, repair_changed,
+                "health check superseded during the article probe");
             return Ok(());
         }
         if let Some((source, original)) = original {

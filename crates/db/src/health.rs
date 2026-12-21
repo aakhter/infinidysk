@@ -538,6 +538,7 @@ impl Db {
 
     /// Record the first article miss and its recheck with the holes. A structural
     /// hold is not a prior article miss. A changed layout only needs a fresh check.
+    /// Repeated reports with no new damage share an already pending confirmation.
     /// Return false if the caller must merge against newer metadata.
     pub async fn report_playback(
         &self,
@@ -549,7 +550,8 @@ impl Db {
         // A reset saves the nonnegative revision of the interrupted repair.
         // Playback keeps only its right to acknowledge an Arr reply. Store the
         // bitwise complement (negative even for revision zero) once so another
-        // report cannot restore the right to hide the file.
+        // report cannot restore the right to hide the file. When confirmation is already
+        // pending, only new evidence or an interrupted repair needs a new revision.
         let sql = "UPDATE items SET repair_request = repair_request + 1, \
                    reset_repair_request = CASE WHEN reset_repair_request >= 0 \
                        THEN ~reset_repair_request ELSE reset_repair_request END, \
@@ -560,7 +562,11 @@ impl Db {
                    suspect_since = CASE WHEN $3 AND health_state <> 6 AND \
                        (health_state <> 3 OR EXISTS (SELECT 1 FROM media_probes \
                        WHERE item_id = $1 AND structural_hold <> 0)) THEN $2 ELSE suspect_since END \
-                   WHERE id = $1 AND health_state IN (0, 1, 2, 3, 6) RETURNING health_state";
+                   WHERE id = $1 AND health_state IN (0, 1, 2, 3, 6) AND (\
+                       NOT $4 OR health_state <> 3 OR recheck_requested <> 2 \
+                       OR COALESCE(reset_repair_request, -1) >= 0 \
+                       OR EXISTS (SELECT 1 FROM media_probes WHERE item_id = $1 AND structural_hold <> 0)\
+                   ) RETURNING health_state";
         let updated = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             if matches!(self.pool, Pool::Postgres(_)) {
@@ -569,7 +575,9 @@ impl Db {
             }
             health_metadata!(self, tx, id, metadata, false);
             let state: Option<i16> = sqlx::query_scalar(sql).bind(id.0).bind(now_ms())
-                .bind(metadata.is_some()).fetch_optional(&mut *tx).await?;
+                .bind(metadata.is_some())
+                .bind(metadata.is_some_and(|meta| meta.changed.is_none()))
+                .fetch_optional(&mut *tx).await?;
             if state.is_some_and(|state| state != HealthState::ActionNeeded as i16) {
                 sqlx::query("INSERT INTO urgent_health(item_id) VALUES($1) ON CONFLICT(item_id) DO NOTHING")
                     .bind(id.0).execute(&mut *tx).await?;

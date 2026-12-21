@@ -161,6 +161,26 @@ pub(super) async fn first_checks(db: &Db) {
         b"hole"
     );
 
+    let (_, generation) = db
+        .item_meta_generation(id)
+        .await
+        .expect("query")
+        .expect("stored");
+    let duplicate = HealthMetadata {
+        generation,
+        changed: None,
+        ..observed
+    };
+    assert!(
+        db.report_playback(id, Some(duplicate))
+            .await
+            .expect("report")
+    );
+    assert_eq!(
+        db.health(id).await.expect("query").expect("stored").1,
+        reported
+    );
+
     // A failed step may defer its own check, never a newer playback request.
     db.postpone_health(id, 10, suspect.status.repair_request)
         .await
@@ -258,15 +278,40 @@ pub(super) async fn first_checks(db: &Db) {
             ..woken
         }
     );
-    // Playback can start while waiting for the row lock or while the
-    // deletion is in progress. Neither case may leave a deletion record.
+    // The confirmation takes its snapshot before a duplicate report arrives.
+    assert!(
+        db.report_playback(id, Some(duplicate))
+            .await
+            .expect("report")
+    );
+    let (_, confirming) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(confirming.recheck, Recheck::Playback);
+    assert!(
+        db.report_playback(id, Some(duplicate))
+            .await
+            .expect("report")
+    );
     let repairing = HealthStatus {
         state: HealthState::Repairing,
-        ..restored
+        ..confirming
     };
-    db.set_health(id, &repairing, Recheck::None)
+    assert!(
+        db.finish_health(
+            id,
+            &repairing,
+            Recheck::Playback,
+            Recheck::None,
+            Finish {
+                metadata: Some(duplicate),
+                ..Finish::default()
+            },
+        )
         .await
-        .expect("repair");
+        .expect("commit confirmation after duplicate playback report")
+    );
+
+    // Playback can start while waiting for the row lock or while the
+    // deletion is in progress. Neither case may leave a deletion record.
     let check = HealthCheck {
         created_at: now_ms(),
         item_id: id,

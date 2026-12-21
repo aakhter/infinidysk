@@ -943,6 +943,85 @@ async fn foreground_import_demand_prevents_new_repair_io_and_preserves_urgent_in
 }
 
 #[tokio::test]
+async fn foreground_demand_pauses_discovery_and_resumes_the_same_attempt() {
+    let fixture = setup(
+        Settings {
+            enabled: true,
+            ..Settings::default()
+        },
+        true,
+        None,
+    )
+    .await;
+    let busy = Arc::new(AtomicBool::new(false));
+    let foreground_seen = Arc::new(tokio::sync::Notify::new());
+    assert!(fixture.worker.set_busy(Arc::new({
+        let busy = busy.clone();
+        let foreground_seen = foreground_seen.clone();
+        move || {
+            let foreground = busy.load(Ordering::Acquire);
+            if foreground {
+                foreground_seen.notify_one();
+            }
+            foreground
+        }
+    })));
+    fixture
+        .health
+        .report(fixture.item.id, &[1], &[])
+        .await
+        .expect("fault");
+
+    let FileMeta::Nzb(source) = &fixture.meta else {
+        panic!("plain source fixture");
+    };
+    let (arrived, release) = fixture.server.hold_article(&source.segments.items[0].id);
+    let worker = fixture.worker.clone();
+    let settings = fixture.settings;
+    let run = tokio::spawn(async move { worker.tick(settings, CancellationToken::new()).await });
+    tokio::time::timeout(Duration::from_secs(5), arrived)
+        .await
+        .expect("discovery reaches the first source article")
+        .expect("article held");
+    busy.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), foreground_seen.notified())
+        .await
+        .expect("worker observes foreground demand");
+    let started = fixture.server.body_commands();
+    release.send(()).expect("release admitted repair read");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert_eq!(fixture.server.body_commands(), started);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.client.body(
+            &source.segments.items[2].id,
+            infinidysk_nntp::Workload::Stream,
+            None,
+        ),
+    )
+    .await
+    .expect("foreground read completes while repair is parked")
+    .expect("foreground article");
+    assert_eq!(fixture.server.body_commands(), started + 1);
+    assert!(!run.is_finished());
+    let jobs = fixture.worker.status().await.expect("status");
+    assert_eq!((jobs[0].state.as_str(), jobs[0].attempts), ("running", 1));
+
+    busy.store(false, Ordering::Release);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("same repair finishes after foreground clears")
+            .expect("worker task")
+            .expect("worker result")
+    );
+    let jobs = fixture.worker.status().await.expect("status");
+    assert_eq!((jobs[0].state.as_str(), jobs[0].attempts), ("repaired", 1));
+    fixture.cleanup();
+}
+
+#[tokio::test]
 async fn starting_a_run_refreshes_the_stored_faults_after_damage_changes() {
     let fixture = setup(
         Settings {

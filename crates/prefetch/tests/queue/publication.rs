@@ -104,6 +104,64 @@ async fn first_block(q: &Queue, item: &Item) -> infinidysk_prefetch::Job {
     .unwrap()
 }
 #[tokio::test]
+async fn cold_playback_warm_publishes_ahead_despite_a_competing_block_write() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 56, 1024 * 1024, 96).await;
+    let storage = storage(&t, &cache).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = storage.cache.lease(key.clone()).unwrap();
+    assert!(
+        storage
+            .cache
+            .put(
+                &lease,
+                1,
+                Bytes::copy_from_slice(&corpus.data[BLOCK_BYTES..2 * BLOCK_BYTES]),
+            )
+            .await
+            .unwrap()
+    );
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let job = enqueue(&queue, &item).await;
+    let mut player = vfs
+        .open(
+            &Node::Item(item),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    player.seek(SeekFrom::Start(BLOCK)).await.unwrap();
+    player.read_exact(&mut [0]).await.unwrap();
+
+    storage.busy_once.store(true, Ordering::Relaxed);
+    storage.release.add_permits(8);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(15), queue.tick_window(&settings()))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+
+    let covered = storage.cache.coverage(&key).await.unwrap();
+    assert_eq!(
+        covered.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+        [(BLOCK, 2 * BLOCK), (6 * BLOCK, 13 * BLOCK)]
+    );
+    let status = queue.status().await;
+    assert_eq!(status.jobs[0].id, job.id);
+    assert_eq!(status.jobs[0].verified_bytes, 0);
+    assert!(status.jobs[0].reason.is_none());
+}
+
+#[tokio::test]
 async fn a_competing_cache_write_gets_a_short_retry() {
     let t = Temp::new();
     let (vfs, item, cache, _corpus, _server, _client) = fixture(&t, false).await;

@@ -86,6 +86,16 @@ pub(super) fn full_file_ahead(
     if first.saturating_sub(position) >= 2 * BLOCK {
         return Some(first);
     }
+    // A nearby cached range makes a short gap worth filling first: a single
+    // block can join a large amount of already published data to playback.
+    if coverage.iter().any(|range| {
+        let start = range.start.div_ceil(BLOCK).saturating_mul(BLOCK);
+        start > first
+            && start - first <= 2 * BLOCK
+            && range.end >= start.saturating_add(BLOCK).min(size)
+    }) {
+        return Some(first);
+    }
     let distance = read_ahead_bytes
         .saturating_add(BLOCK)
         .clamp(PLAYBACK_RUNWAY, MAX_PLAYBACK_RUNWAY)
@@ -266,6 +276,24 @@ mod tests {
         assert_eq!(
             full_file_ahead(30 * BLOCK + 1, u64::MAX, size, &[]),
             Some(86 * BLOCK)
+        );
+    }
+
+    #[test]
+    fn full_file_warm_bridges_a_short_gap_before_a_cached_range() {
+        let coverage = [
+            Coverage {
+                start: 0,
+                end: 24 * BLOCK,
+            },
+            Coverage {
+                start: 25 * BLOCK,
+                end: 40 * BLOCK,
+            },
+        ];
+        assert_eq!(
+            full_file_ahead(23 * BLOCK + 1, 60_000_000, 100 * BLOCK, &coverage),
+            Some(24 * BLOCK)
         );
     }
 

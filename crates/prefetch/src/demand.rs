@@ -161,6 +161,7 @@ mod tests {
         Playback {
             id,
             item,
+            size: 1_000_000_000,
             delivery: Delivery::WebDav,
             client: client.to_owned(),
             player: None,

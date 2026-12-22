@@ -190,6 +190,7 @@ mod tests {
         let make = |id, at| Playback {
             id,
             item,
+            size: 1_000_000_000,
             delivery: Delivery::WebDav,
             client: "fixture".into(),
             player: Some("player".into()),
@@ -261,6 +262,7 @@ mod tests {
         let mut rows = grouped(vec![Playback {
             id: 1,
             item,
+            size: 1_000_000_000,
             delivery: Delivery::Fuse,
             client: "fixture-process".into(),
             player: None,

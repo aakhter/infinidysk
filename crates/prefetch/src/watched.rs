@@ -86,6 +86,7 @@ mod tests {
         Playback {
             id,
             item,
+            size: 1_000_000_000,
             delivery: Delivery::WebDav,
             client: "fixture".into(),
             player: None,

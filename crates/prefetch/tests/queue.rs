@@ -1056,9 +1056,62 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
     assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
 
     drop(reader);
+    // Fill the final block across a range reopen before returning to the
+    // ordered full-file checkpoint.
+    assert!(queue.tick(&settings()).await.unwrap());
+    assert!(cache.get(&lease, 36).await.is_some());
+    assert!(cache.get(&lease, 0).await.is_none());
     assert!(queue.tick(&settings()).await.unwrap());
     assert!(cache.get(&lease, 0).await.is_some());
     assert_eq!(queue.status().await.jobs[0].verified_bytes, BLOCK);
+}
+
+#[tokio::test]
+async fn full_file_warm_bridges_a_nearby_hole_to_extend_contiguous_playback() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 32, 1024 * 1024, 32).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    for block in [1, 3, 4] {
+        let start = usize::try_from(block).unwrap() * BLOCK_BYTES;
+        assert!(
+            cache
+                .put(
+                    &lease,
+                    block,
+                    bytes::Bytes::copy_from_slice(&corpus.data[start..start + BLOCK_BYTES]),
+                )
+                .await
+                .unwrap()
+        );
+    }
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let mut reader = vfs
+        .open(
+            &Node::Item(item),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reader.seek(SeekFrom::Start(BLOCK)).await.unwrap();
+    reader.read_exact(&mut [0]).await.unwrap();
+
+    assert!(queue.tick_window(&settings()).await.unwrap());
+    let ranges = cache.coverage(&key).await.unwrap();
+    assert_eq!(
+        ranges.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+        [(BLOCK, 5 * BLOCK)]
+    );
+    assert_eq!(queue.status().await.charged_fill_bytes, BLOCK);
 }
 
 #[tokio::test]

@@ -71,6 +71,7 @@ pub struct Tracing {
 pub struct Playback {
     pub id: u64,
     pub item: ItemId,
+    pub size: u64,
     pub delivery: Delivery,
     pub client: String,
     pub player: Option<String>,
@@ -85,6 +86,7 @@ impl Playback {
         Self {
             id: s.id,
             item: s.item,
+            size: s.size,
             delivery: s.delivery,
             client: s.client.chars().take(512).collect(),
             player: s.player.clone(),
@@ -719,6 +721,21 @@ impl Sessions {
 
     pub fn open(&self) -> Vec<Arc<Session>> {
         self.lock().open.clone()
+    }
+
+    /// Recently closed playback handles, most recently recorded first.
+    pub fn recently_closed_playback(&self, max_age: Duration) -> Vec<Playback> {
+        self.lock()
+            .recent
+            .iter()
+            .rev()
+            .filter(|r| {
+                r.closed_at
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age <= max_age)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Active and recently closed handles; metrics collection cannot consume this view.

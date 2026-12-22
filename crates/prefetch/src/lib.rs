@@ -42,6 +42,7 @@ const EXPANDED_LEAD_WARM_ARTICLES: usize = 64;
 const EXPANDED_LEAD_WARM_BLOCKS: u64 = 16;
 const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
+const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
 const LEAD_WARM_BLOCKS: u64 = 8;
 const MAX_LEAD_TURNS: usize = 3;
 const MAX_RANGES: usize = 64;
@@ -1043,6 +1044,25 @@ impl Queue {
                 {
                     *earliest = current;
                 }
+            }
+        }
+        // Short WebDAV range reopens should not send the warmer back to the
+        // beginning. Current handles always win over previously closed ones.
+        for read in self
+            .vfs
+            .sessions()
+            .recently_closed_playback(PLAYBACK_REOPEN_GRACE)
+        {
+            if read.served >= BLOCK
+                && read.position < read.size
+                && !demand.bulk(&read.client, read.item, now)
+            {
+                positions
+                    .entry((read.item, read.size))
+                    .or_insert(lead::PlaybackPosition {
+                        offset: read.position,
+                        read_ahead_bytes: 0,
+                    });
             }
         }
         positions

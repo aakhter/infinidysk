@@ -36,10 +36,15 @@ const SHARED_WARM_ARTICLES: usize = 16;
 const REDUCED_WARM_ARTICLES: usize = 2;
 const REDUCE_WARMING_AFTER: Duration = Duration::from_millis(25);
 const HOLD_WARMING_AFTER: Duration = Duration::from_millis(250);
+const MAX_LEAD_WAIT: Duration = Duration::from_secs(2);
 const SHARED_WARM_BLOCKS: u64 = 4;
 const LEAD_WARM_ARTICLES: usize = 32;
 const EXPANDED_LEAD_WARM_ARTICLES: usize = 64;
 const EXPANDED_LEAD_WARM_BLOCKS: u64 = 16;
+// A full-file job can use the idle reader's 128-article ceiling when
+// playback has room. Bound each turn so other jobs still get a share.
+const MAX_LEAD_WARM_ARTICLES: usize = 128;
+const MAX_LEAD_WARM_BLOCKS: u64 = 32;
 const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
@@ -320,6 +325,23 @@ impl WarmingMode {
         } else {
             Self::Shared(window)
         }
+    }
+}
+
+// A brief wait can be a local cache read. Pinning the whole next turn to
+// two articles can drain the very lead that keeps this reader off the wire.
+// New turns still hold at 250 ms. An admitted turn may finish through
+// a slower read only while the blocking lane and provider reserve are free.
+// Otherwise a provider slower than 250 ms can lose every attempted block.
+fn relevant_wait(
+    wait: Duration,
+    same_file_lead: bool,
+    spare: impl FnOnce() -> bool,
+) -> Option<Duration> {
+    if same_file_lead && (wait < HOLD_WARMING_AFTER || (wait < MAX_LEAD_WAIT && spare())) {
+        None
+    } else {
+        Some(wait)
     }
 }
 
@@ -987,11 +1009,15 @@ impl Queue {
     }
 
     fn warming_mode(&self) -> WarmingMode {
-        self.warming_mode_with_ceiling(SHARED_WARM_ARTICLES)
+        self.warming_mode_with_ceiling(SHARED_WARM_ARTICLES, None)
     }
 
-    fn warming_mode_with_ceiling(&self, ceiling: usize) -> WarmingMode {
-        let (playback_demand, reopening, waiting) = self.playback_pressure();
+    fn warming_mode_with_ceiling(
+        &self,
+        ceiling: usize,
+        full_file_lead: Option<ItemId>,
+    ) -> WarmingMode {
+        let (playback_demand, reopening, waiting) = self.playback_pressure(full_file_lead, false);
         let mode =
             WarmingMode::for_playback(playback_demand || reopening, waiting, ceiling, |ceiling| {
                 self.vfs.shared_warming_window(ceiling)
@@ -1005,7 +1031,11 @@ impl Queue {
         }
     }
 
-    fn playback_pressure(&self) -> (bool, bool, Option<Duration>) {
+    fn playback_pressure(
+        &self,
+        full_file_lead: Option<ItemId>,
+        in_flight: bool,
+    ) -> (bool, bool, Option<Duration>) {
         let now = Instant::now();
         let open = self.vfs.sessions().open();
         let any_open = !open.is_empty();
@@ -1036,7 +1066,14 @@ impl Queue {
         let only_bulk = any_open && sessions.is_empty();
         let waiting = sessions
             .iter()
-            .filter_map(|session| session.waiting())
+            .filter_map(|session| {
+                let wait = session.waiting()?;
+                relevant_wait(wait, full_file_lead == Some(session.item), || {
+                    in_flight
+                        && self.vfs.shared_warming_window(SHARED_WARM_ARTICLES)
+                            == SHARED_WARM_ARTICLES
+                })
+            })
             .max();
         let playback_demand = !sessions.is_empty() || (!only_bulk && self.vfs.foreground_pending());
         (playback_demand, reopening, waiting)
@@ -1097,8 +1134,8 @@ impl Queue {
         positions
     }
 
-    fn warming_interrupted(&self, started: WarmingMode) -> bool {
-        let (playback_demand, _, waiting) = self.playback_pressure();
+    fn warming_interrupted(&self, started: WarmingMode, lead: Option<ItemId>) -> bool {
+        let (playback_demand, _, waiting) = self.playback_pressure(lead, true);
         // A transient permit waiter can close admission for the next window
         // without discarding a block already in flight. The provider still
         // gives waiting foreground requests priority over warming.
@@ -1114,7 +1151,7 @@ impl Queue {
     /// Source and wire allowances are reserved before read-ahead; playback and controls
     /// interrupt the window without publishing a partial block.
     pub async fn tick_window(&self, settings: &Settings) -> anyhow::Result<bool> {
-        self.tick_bounded(settings, EXPANDED_LEAD_WARM_BLOCKS).await
+        self.tick_bounded(settings, MAX_LEAD_WARM_BLOCKS).await
     }
 
     async fn tick_bounded(&self, settings: &Settings, blocks: u64) -> anyhow::Result<bool> {
@@ -1310,18 +1347,27 @@ impl Queue {
             drop(current);
             return Ok(false);
         }
-        if self.warming_interrupted(mode) {
+        if self.warming_interrupted(mode, None) {
             return Ok(false);
         }
         let mode = if serving_lead && matches!(mode, WarmingMode::Shared(_)) {
-            self.warming_mode_with_ceiling(EXPANDED_LEAD_WARM_ARTICLES)
+            self.warming_mode_with_ceiling(
+                if full_file {
+                    MAX_LEAD_WARM_ARTICLES
+                } else {
+                    EXPANDED_LEAD_WARM_ARTICLES
+                },
+                full_file.then_some(ItemId(job.item)),
+            )
         } else {
             mode
         };
         let (shared_window, blocks) = match mode {
             WarmingMode::Held => return Ok(false),
             WarmingMode::Shared(window) => {
-                let limit = if window > LEAD_WARM_ARTICLES {
+                let limit = if window > EXPANDED_LEAD_WARM_ARTICLES {
+                    MAX_LEAD_WARM_BLOCKS
+                } else if window > LEAD_WARM_ARTICLES {
                     EXPANDED_LEAD_WARM_BLOCKS
                 } else if window > SHARED_WARM_ARTICLES {
                     LEAD_WARM_BLOCKS
@@ -1330,7 +1376,7 @@ impl Queue {
                 };
                 (Some(window), blocks.min(limit))
             }
-            WarmingMode::Idle => (None, blocks),
+            WarmingMode::Idle => (None, blocks.min(EXPANDED_LEAD_WARM_BLOCKS)),
         };
         let mut end = job.ranges[job.range]
             .end
@@ -1379,6 +1425,8 @@ impl Queue {
             self.save(&mut current, next).await?;
             drop(current);
         }
+        let active_lead =
+            (serving_lead && full_file && shared_window.is_some()).then_some(ItemId(job.item));
         let mut reader = self
             .vfs
             .open_warming(
@@ -1392,7 +1440,7 @@ impl Queue {
         let mut permit = Some(permit);
         let mut progressed = false;
         while offset < end {
-            if self.warming_interrupted(mode) {
+            if self.warming_interrupted(mode, active_lead) {
                 return Ok(progressed);
             }
             let length = BLOCK.min(end - offset);
@@ -1412,7 +1460,7 @@ impl Queue {
             let interrupted = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    if self.warming_interrupted(mode) {
+                    if self.warming_interrupted(mode, active_lead) {
                         break;
                     }
                     let ledger = self.ledger.lock().await;
@@ -2383,16 +2431,40 @@ mod warming_mode_tests {
         );
     }
     #[test]
+    fn only_the_matching_full_file_lead_can_ignore_a_brief_read_wait() {
+        let brief = Duration::from_millis(100);
+        assert_eq!(relevant_wait(brief, true, || false), None);
+        assert_eq!(relevant_wait(brief, false, || true), Some(brief));
+        assert_eq!(
+            relevant_wait(HOLD_WARMING_AFTER, true, || false),
+            Some(HOLD_WARMING_AFTER)
+        );
+    }
+
+    #[test]
+    fn a_slow_read_can_only_keep_an_admitted_lead_with_spare_capacity() {
+        let slow = Duration::from_millis(500);
+        assert_eq!(relevant_wait(slow, true, || true), None);
+        assert_eq!(relevant_wait(slow, true, || false), Some(slow));
+        assert_eq!(relevant_wait(slow, false, || true), Some(slow));
+        assert_eq!(
+            relevant_wait(MAX_LEAD_WAIT, true, || true),
+            Some(MAX_LEAD_WAIT)
+        );
+    }
+
+    #[test]
     fn larger_lead_window_respects_waits_and_provider_capacity() {
         let mode = |ms, slots| {
             WarmingMode::for_playback(
                 true,
                 Some(Duration::from_millis(ms)),
-                EXPANDED_LEAD_WARM_ARTICLES,
+                MAX_LEAD_WARM_ARTICLES,
                 |n| n.min(slots),
             )
         };
-        assert!(mode(0, 100) == WarmingMode::Shared(64));
+        assert!(mode(0, 200) == WarmingMode::Shared(128));
+        assert!(mode(0, 100) == WarmingMode::Shared(100));
         assert!(mode(0, 40) == WarmingMode::Shared(40));
         assert!(mode(0, 20) == WarmingMode::Shared(20));
         assert!(mode(25, 40) == WarmingMode::Shared(2));

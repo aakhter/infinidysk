@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Highest media bitrate playback needs (100 Mbit/s), the pace `lead` also assumes.
 const PLAYBACK_BYTES_PER_SECOND: u64 = 12_500_000;
-/// A reader becomes bulk after it averages more than the playback pace over a full
-/// window, and stops being bulk once it averages less than half of it.
+/// Confirm a fast window against up to one preceding window. A catch-up
+/// burst can otherwise outlive the stall that caused it in the moving sum.
 const WINDOW: Duration = Duration::from_secs(30);
 /// Snapshots closer together than this reuse the last classification.
 const SAMPLE: Duration = Duration::from_millis(500);
@@ -40,15 +40,29 @@ impl Reader {
 
     fn classify(&mut self, now: Instant) {
         let start = now.checked_sub(WINDOW).unwrap_or(self.since);
-        while self.samples.front().is_some_and(|(at, _)| *at <= start) {
+        let history = now.saturating_duration_since(self.since).min(2 * WINDOW);
+        let history_start = now.checked_sub(history).unwrap_or(self.since);
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| *at <= history_start)
+        {
             self.samples.pop_front();
         }
-        let bytes: u64 = self.samples.iter().map(|(_, n)| n).sum();
+        let bytes: u64 = self
+            .samples
+            .iter()
+            .rev()
+            .take_while(|(at, _)| *at > start)
+            .map(|(_, n)| n)
+            .sum();
         let pace = PLAYBACK_BYTES_PER_SECOND.saturating_mul(WINDOW.as_secs());
         if self.bulk {
             self.bulk = bytes >= pace / 2;
-        } else {
-            self.bulk = self.since <= start && bytes > pace;
+        } else if history >= WINDOW && bytes > pace {
+            let total: u64 = self.samples.iter().map(|(_, n)| n).sum();
+            self.bulk = u128::from(total) * 1000
+                > u128::from(PLAYBACK_BYTES_PER_SECOND) * history.as_millis();
         }
     }
 }
@@ -215,6 +229,25 @@ mod tests {
         run(&mut demand, &clock, item, 12 * MB, 0, 120);
         let (now, _) = clock.at(120_000);
         assert!(!demand.bulk("copier", item, now));
+    }
+
+    #[test]
+    fn catching_up_after_a_stall_does_not_turn_playback_into_a_copy() {
+        let clock = Clock::new();
+        let item = ItemId(Uuid::from_u128(6));
+        let mut demand = Demand::default();
+        let (_, opened) = clock.at(0);
+        // A 12 MB/s player stalls early and drains its buffer in a burst.
+        // Seconds 6 through 36 alone look like 408 MB of bulk traffic.
+        for second in 0..=75 {
+            let served = match second {
+                3..=6 => 24 * MB,
+                _ => second * 12 * MB,
+            };
+            let (now, wall) = clock.at(second * 1000);
+            demand.sample(&[read(1, "player", item, opened, served)], now, wall);
+            assert!(!demand.bulk("player", item, now), "second {second}");
+        }
     }
 
     #[test]

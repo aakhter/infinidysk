@@ -83,7 +83,12 @@ pub(super) fn full_file_ahead(
     coverage: &[Coverage],
 ) -> Option<u64> {
     let first = ahead(position, size, coverage)?;
-    if first.saturating_sub(position) >= 2 * BLOCK {
+    // Keep extending even a thin contiguous lead. Skipping a block here
+    // forces an otherwise cached reader to reopen the provider stream.
+    if coverage
+        .iter()
+        .any(|r| r.start <= position && r.end >= first)
+    {
         return Some(first);
     }
     // A nearby cached range makes a short gap worth filling first: a single
@@ -254,7 +259,7 @@ mod tests {
         );
         assert_eq!(
             full_file_ahead(23 * BLOCK, 0, 100 * BLOCK, &coverage),
-            Some(27 * BLOCK)
+            Some(24 * BLOCK)
         );
         assert_eq!(
             full_file_ahead(30 * BLOCK, 0, 100 * BLOCK, &coverage),

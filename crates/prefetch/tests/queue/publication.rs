@@ -104,7 +104,7 @@ async fn first_block(q: &Queue, item: &Item) -> infinidysk_prefetch::Job {
     .unwrap()
 }
 #[tokio::test]
-async fn cold_playback_warm_publishes_ahead_despite_a_competing_block_write() {
+async fn thin_playback_lead_continues_past_a_competing_block_write() {
     let t = Temp::new();
     let (vfs, item, cache, corpus, _server, _) =
         fixture_geometry(&t, false, 0, 56, 1024 * 1024, 96).await;
@@ -153,7 +153,7 @@ async fn cold_playback_warm_publishes_ahead_despite_a_competing_block_write() {
     let covered = storage.cache.coverage(&key).await.unwrap();
     assert_eq!(
         covered.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
-        [(BLOCK, 2 * BLOCK), (6 * BLOCK, 13 * BLOCK)]
+        [(BLOCK, 2 * BLOCK), (3 * BLOCK, 10 * BLOCK)]
     );
     let status = queue.status().await;
     assert_eq!(status.jobs[0].id, job.id);

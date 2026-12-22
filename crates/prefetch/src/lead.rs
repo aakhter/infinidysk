@@ -10,10 +10,22 @@ const RATE: u64 = 12_500_000;
 const MINIMUM_MS: u64 = 600_000;
 const RETAIN_MS: i64 = 120_000;
 const CHECK_MS: i64 = 5_000;
+#[derive(Clone, Copy)]
+pub(super) struct Frontier {
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub protected: HashSet<ItemId>,
+    pub frontiers: HashMap<ItemId, Frontier>,
+}
+
 #[derive(Default)]
 pub(super) struct Lead {
     checked: Option<i64>,
-    protected: HashSet<ItemId>,
+    snapshot: Snapshot,
 }
 fn ms(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
@@ -59,16 +71,21 @@ pub(super) fn ahead(position: u64, size: u64, coverage: &[Coverage]) -> Option<u
 }
 
 impl Lead {
-    pub(super) async fn protected(&mut self, db: &Db, vfs: &Vfs) -> HashSet<ItemId> {
+    pub(super) async fn refresh(
+        &mut self,
+        db: &Db,
+        vfs: &Vfs,
+        positions: &HashMap<(ItemId, u64), u64>,
+    ) -> &Snapshot {
         let now = now_ms();
         if self
             .checked
             .is_some_and(|last| now >= last && now - last < CHECK_MS)
         {
-            return self.protected.clone();
+            return &self.snapshot;
         }
         self.checked = Some(now);
-        self.protected.clear();
+        self.snapshot = Snapshot::default();
         let reads = vfs.sessions().playback();
         // An incomplete snapshot cannot justify yielding a watched file. On overflow
         // protect every observed item, without NAS reads.
@@ -84,11 +101,11 @@ impl Lead {
                 .push(((r.served > 0).then_some(r.position), seen));
         }
         if candidates.len() > 32 || candidates.values().map(Vec::len).sum::<usize>() > 2048 {
-            self.protected.extend(candidates.keys().copied());
-            return self.protected.clone();
+            self.snapshot.protected.extend(candidates.keys().copied());
+            return &self.snapshot;
         }
         let Some(cache) = vfs.native_cache() else {
-            return HashSet::new();
+            return &self.snapshot;
         };
         for (id, readers) in candidates {
             let coverage = async {
@@ -98,15 +115,23 @@ impl Lead {
                 Some((key.size(), ranges))
             }
             .await;
-            if coverage.is_none_or(|(size, ranges)| {
+            if coverage.as_ref().is_none_or(|(size, ranges)| {
                 readers
                     .iter()
-                    .any(|(position, seen)| short(*position, *seen, now, size, &ranges))
+                    .any(|(position, seen)| short(*position, *seen, now, *size, ranges))
             }) {
-                self.protected.insert(id);
+                self.snapshot.protected.insert(id);
+            }
+            if let Some((size, ranges)) = coverage
+                && let Some(&position) = positions.get(&(id, size))
+                && let Some(offset) = ahead(position, size, &ranges)
+            {
+                self.snapshot
+                    .frontiers
+                    .insert(id, Frontier { offset, size });
             }
         }
-        self.protected.clone()
+        &self.snapshot
     }
 }
 #[cfg(test)]

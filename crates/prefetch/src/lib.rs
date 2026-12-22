@@ -9,7 +9,7 @@ mod rates;
 pub use rates::Rate;
 mod watched;
 use sha2::{Digest as _, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{
     Arc, PoisonError,
@@ -37,6 +37,9 @@ const REDUCED_WARM_ARTICLES: usize = 2;
 const REDUCE_WARMING_AFTER: Duration = Duration::from_millis(25);
 const HOLD_WARMING_AFTER: Duration = Duration::from_millis(250);
 const SHARED_WARM_BLOCKS: u64 = 4;
+const LEAD_WARM_ARTICLES: usize = 32;
+const LEAD_WARM_BLOCKS: u64 = 8;
+const MAX_LEAD_TURNS: usize = 3;
 const MAX_RANGES: usize = 64;
 const RETRY_MS: i64 = 5 * 60 * 1000;
 const EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -291,6 +294,7 @@ impl WarmingMode {
     fn for_playback(
         playback_demand: bool,
         waiting: Option<Duration>,
+        ceiling: usize,
         available_window: impl FnOnce(usize) -> usize,
     ) -> Self {
         if !playback_demand {
@@ -303,7 +307,7 @@ impl WarmingMode {
         let ceiling = if waiting >= REDUCE_WARMING_AFTER {
             REDUCED_WARM_ARTICLES
         } else {
-            SHARED_WARM_ARTICLES
+            ceiling
         };
         let window = available_window(ceiling);
         if window == 0 {
@@ -321,6 +325,7 @@ pub struct Queue {
     /// A step holds this across its I/O. Controls use the ledger only and stay responsive.
     step: Arc<Mutex<()>>,
     automatic_turn: AtomicUsize,
+    lead_turns: AtomicUsize,
     last_turn_manual: AtomicBool,
     needs_gap_compaction: AtomicBool,
     gap_sweep_cursor: AtomicUsize,
@@ -397,6 +402,7 @@ impl Queue {
             ledger: Mutex::new(ledger),
             step: Arc::new(Mutex::new(())),
             automatic_turn: AtomicUsize::new(0),
+            lead_turns: AtomicUsize::new(0),
             last_turn_manual: AtomicBool::new(false),
             needs_gap_compaction: AtomicBool::new(true),
             gap_sweep_cursor: AtomicUsize::new(0),
@@ -976,6 +982,10 @@ impl Queue {
     }
 
     fn warming_mode(&self) -> WarmingMode {
+        self.warming_mode_with_ceiling(SHARED_WARM_ARTICLES)
+    }
+
+    fn warming_mode_with_ceiling(&self, ceiling: usize) -> WarmingMode {
         let now = Instant::now();
         let open = self.vfs.sessions().open();
         let any_open = !open.is_empty();
@@ -1000,26 +1010,27 @@ impl Queue {
             .filter_map(|session| session.waiting())
             .max();
         let playback_demand = !sessions.is_empty() || (!only_bulk && self.vfs.foreground_pending());
-        WarmingMode::for_playback(playback_demand, waiting, |ceiling| {
+        WarmingMode::for_playback(playback_demand, waiting, ceiling, |ceiling| {
             self.vfs.shared_warming_window(ceiling)
         })
     }
 
-    fn playback_position(&self, item: ItemId, size: u64) -> Option<u64> {
+    fn playback_positions(&self) -> HashMap<(ItemId, u64), u64> {
         let reads = self.vfs.sessions().open();
         let demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        reads
-            .iter()
-            .filter(|read| {
-                read.item == item
-                    && read.size == size
-                    && read.served() > 0
-                    && !demand.bulk(&read.client, item, now)
-            })
-            .map(|read| read.pos())
-            .filter(|&position| position < size)
-            .min()
+        let mut positions = HashMap::new();
+        for read in reads {
+            let position = read.pos();
+            if position < read.size
+                && read.served() > 0
+                && !demand.bulk(&read.client, read.item, now)
+            {
+                let earliest = positions.entry((read.item, read.size)).or_insert(position);
+                *earliest = position.min(*earliest);
+            }
+        }
+        positions
     }
 
     fn warming_interrupted(&self, started: WarmingMode) -> bool {
@@ -1062,7 +1073,9 @@ impl Queue {
         }
         settings.validate()?;
         let now = now_ms();
-        let protected = self.lead.lock().await.protected(&self.db, &self.vfs).await;
+        let positions = self.playback_positions();
+        let mut lead = self.lead.lock().await;
+        let snapshot = lead.refresh(&self.db, &self.vfs, &positions).await;
         let selected = {
             let mut current = self.lock_ledger().await?;
             if current.paused {
@@ -1100,14 +1113,26 @@ impl Queue {
             if self.needs_gap_compaction.load(Ordering::Relaxed) {
                 dirty |= compact_pending_gaps(&mut next.jobs, now);
             }
-            let job = select_job(
+            let priority = select_lead_job(
                 &next.jobs,
                 now,
-                &protected,
-                self.automatic_turn.load(Ordering::Relaxed),
-                self.last_turn_manual.load(Ordering::Relaxed),
-            )
-            .map(|(job, next_turn)| (job.clone(), next_turn));
+                &snapshot.frontiers,
+                &positions,
+                self.lead_turns.load(Ordering::Relaxed),
+            );
+            let job = priority.map_or_else(
+                || {
+                    select_job(
+                        &next.jobs,
+                        now,
+                        &snapshot.protected,
+                        self.automatic_turn.load(Ordering::Relaxed),
+                        self.last_turn_manual.load(Ordering::Relaxed),
+                    )
+                    .map(|(job, turn)| (job.clone(), Some(turn)))
+                },
+                |job| Some((job.clone(), None)),
+            );
             if dirty {
                 self.save(&mut current, next).await?;
             }
@@ -1118,9 +1143,17 @@ impl Queue {
         let Some((mut job, next_turn)) = selected else {
             return Ok(false);
         };
-        self.last_turn_manual
-            .store(job.automatic_scope.is_none(), Ordering::Relaxed);
-        self.automatic_turn.store(next_turn, Ordering::Relaxed);
+        drop(lead);
+        // Leave one normal turn after a burst. Priority turns leave the regular
+        // round robin where it was, so no lane loses its turn.
+        if let Some(next_turn) = next_turn {
+            self.lead_turns.store(0, Ordering::Relaxed);
+            self.last_turn_manual
+                .store(job.automatic_scope.is_none(), Ordering::Relaxed);
+            self.automatic_turn.store(next_turn, Ordering::Relaxed);
+        } else {
+            self.lead_turns.fetch_add(1, Ordering::Relaxed);
+        }
         let mut rate = self
             .rates
             .begin(job.id, job.run, std::time::Instant::now(), now_ms());
@@ -1151,14 +1184,24 @@ impl Queue {
             return Ok(true);
         }
         let mut offset = job.offset;
-        if full_file_warm(&job)
-            && automatic_lane(&job) == AutomaticLane::Playback
-            && let Some(position) = self.playback_position(ItemId(job.item), job.size)
+        let live_frontier = (next_turn.is_none()
+            || full_file_warm(&job) && automatic_lane(&job) == AutomaticLane::Playback)
+            .then(|| {
+                self.playback_positions()
+                    .get(&(ItemId(job.item), job.size))
+                    .copied()
+            })
+            .flatten();
+        let serving_lead = if let Some(position) = live_frontier
             && let Ok(coverage) = cache.coverage(&key).await
-            && let Some(ahead) = lead::ahead(position, job.size, &coverage)
+            && let Some(frontier) = lead::ahead(position, job.size, &coverage)
+            && can_extend_lead(&job, frontier)
         {
-            offset = ahead;
-        }
+            offset = frontier;
+            true
+        } else {
+            false
+        };
         let ahead = offset != job.offset;
         if !ahead && let Some(bytes) = cache.get(&lease, offset / BLOCK).await {
             self.checkpoint(&job, bytes.len() as u64, false).await?;
@@ -1182,9 +1225,22 @@ impl Queue {
         if self.warming_interrupted(mode) {
             return Ok(false);
         }
+        let mode = if serving_lead && matches!(mode, WarmingMode::Shared(_)) {
+            self.warming_mode_with_ceiling(LEAD_WARM_ARTICLES)
+        } else {
+            mode
+        };
         let (shared_window, blocks) = match mode {
-            WarmingMode::Shared(window) => (Some(window), blocks.min(SHARED_WARM_BLOCKS)),
-            _ => (None, blocks),
+            WarmingMode::Held => return Ok(false),
+            WarmingMode::Shared(window) => {
+                let limit = if window > SHARED_WARM_ARTICLES {
+                    LEAD_WARM_BLOCKS
+                } else {
+                    SHARED_WARM_BLOCKS
+                };
+                (Some(window), blocks.min(limit))
+            }
+            WarmingMode::Idle => (None, blocks),
         };
         let mut end = job.ranges[job.range]
             .end
@@ -1530,6 +1586,46 @@ fn automatic_lane(job: &Job) -> AutomaticLane {
         Family::Plex if plex_playback_full_file(job) => AutomaticLane::Playback,
         Family::Plex => AutomaticLane::Prediction,
     }
+}
+
+fn can_extend_lead(job: &Job, offset: u64) -> bool {
+    job.family != Family::Backfill
+        && job.ranges.get(job.range).is_some_and(|range| {
+            range.start <= offset
+                && offset < range.end
+                && (full_file_warm(job) || offset >= job.offset)
+        })
+}
+
+fn select_lead_job<'a>(
+    jobs: &'a [Job],
+    now: i64,
+    frontiers: &HashMap<ItemId, lead::Frontier>,
+    positions: &HashMap<(ItemId, u64), u64>,
+    lead_turns: usize,
+) -> Option<&'a Job> {
+    if lead_turns >= MAX_LEAD_TURNS {
+        return None;
+    }
+    jobs.iter()
+        .filter(|job| runnable(job, now))
+        .filter_map(|job| {
+            let item = ItemId(job.item);
+            let frontier = frontiers.get(&item)?;
+            let position = positions.get(&(item, job.size))?;
+            (job.size == frontier.size && can_extend_lead(job, frontier.offset))
+                .then_some((job, frontier.offset.saturating_sub(*position)))
+        })
+        .min_by_key(|(job, distance)| {
+            (
+                *distance,
+                !full_file_warm(job),
+                job.updated_at,
+                job.created_at,
+                job.id,
+            )
+        })
+        .map(|(job, _)| job)
 }
 
 fn select_job<'a>(
@@ -1947,6 +2043,37 @@ mod scheduling_tests {
     }
 
     #[test]
+    fn thin_playback_lead_gets_a_bounded_burst_before_normal_rotation() {
+        let unrelated = job(Family::Plex, 100, 1);
+        let mut playing = job(Family::Plex, 10, 2);
+        playing.automatic_scope = None;
+        playing.ranges[0].end = 3 * BLOCK;
+        let item = ItemId(playing.item);
+        let mut frontiers = HashMap::from([(
+            item,
+            lead::Frontier {
+                offset: 2 * BLOCK,
+                size: playing.size,
+            },
+        )]);
+        let positions = HashMap::from([((item, playing.size), BLOCK)]);
+        let jobs = [unrelated, playing];
+        let selected =
+            |turn| select_lead_job(&jobs, 10, &frontiers, &positions, turn).map(|j| j.id);
+        for turn in 0..MAX_LEAD_TURNS {
+            assert_eq!(selected(turn), Some(jobs[1].id));
+        }
+        assert_eq!(selected(MAX_LEAD_TURNS), None);
+        assert_eq!(
+            select_job(&jobs, 10, &HashSet::new(), 0, true).map(|(j, _)| j.id),
+            Some(jobs[0].id)
+        );
+        assert!(select_lead_job(&jobs, 10, &frontiers, &HashMap::new(), 0).is_none());
+        frontiers.get_mut(&item).unwrap().offset = 3 * BLOCK;
+        assert!(select_lead_job(&jobs, 10, &frontiers, &positions, 0).is_none());
+    }
+
+    #[test]
     fn automatic_rotation_prefers_playback_without_starving_gaps_or_predictions() {
         let mut jobs = [
             job(Family::Backfill, 100, 1),
@@ -2127,7 +2254,14 @@ mod warming_mode_tests {
 
     #[test]
     fn brief_playback_waits_reduce_the_next_window_and_sustained_waits_hold() {
-        let mode = |ms| WarmingMode::for_playback(true, Some(Duration::from_millis(ms)), |n| n);
+        let mode = |ms| {
+            WarmingMode::for_playback(
+                true,
+                Some(Duration::from_millis(ms)),
+                SHARED_WARM_ARTICLES,
+                |n| n,
+            )
+        };
         assert!(mode(24) == WarmingMode::Shared(16));
         assert!(mode(25) == WarmingMode::Shared(2));
         assert!(mode(249) == WarmingMode::Shared(2));
@@ -2136,8 +2270,31 @@ mod warming_mode_tests {
 
     #[test]
     fn live_playback_can_share_only_with_capacity_after_the_foreground_reserve() {
-        assert!(WarmingMode::for_playback(false, None, |_| 0) == WarmingMode::Idle);
-        assert!(WarmingMode::for_playback(true, None, |_| 0) == WarmingMode::Held);
-        assert!(WarmingMode::for_playback(true, None, |n| n.min(1)) == WarmingMode::Shared(1));
+        assert!(
+            WarmingMode::for_playback(false, None, SHARED_WARM_ARTICLES, |_| 0)
+                == WarmingMode::Idle
+        );
+        assert!(
+            WarmingMode::for_playback(true, None, SHARED_WARM_ARTICLES, |_| 0) == WarmingMode::Held
+        );
+        assert!(
+            WarmingMode::for_playback(true, None, SHARED_WARM_ARTICLES, |n| n.min(1))
+                == WarmingMode::Shared(1)
+        );
+    }
+    #[test]
+    fn larger_lead_window_respects_waits_and_provider_capacity() {
+        let mode = |ms, slots| {
+            WarmingMode::for_playback(
+                true,
+                Some(Duration::from_millis(ms)),
+                LEAD_WARM_ARTICLES,
+                |n| n.min(slots),
+            )
+        };
+        assert!(mode(0, 40) == WarmingMode::Shared(32));
+        assert!(mode(0, 20) == WarmingMode::Shared(20));
+        assert!(mode(25, 40) == WarmingMode::Shared(2));
+        assert!(mode(250, 40) == WarmingMode::Held);
     }
 }

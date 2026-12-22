@@ -789,15 +789,13 @@ impl Downloads {
         self.lock().free()
     }
 
-    /// Whether a live transfer is waiting for admission.
-    pub(crate) fn pressured(&self) -> bool {
+    /// Whether a live request at or above the given priority is waiting.
+    pub(crate) fn pressured_through(&self, lane: Lane) -> bool {
         let lanes = self.lock();
-        lanes
-            .blocking
-            .iter()
-            .chain(&lanes.readahead)
-            .chain(&lanes.background)
-            .any(|waiter| !waiter.tx.is_closed())
+        let waiting = |queue: &VecDeque<Waiter>| queue.iter().any(|waiter| !waiter.tx.is_closed());
+        waiting(&lanes.blocking)
+            || (lane != Lane::Blocking && waiting(&lanes.readahead))
+            || (lane == Lane::Background && waiting(&lanes.background))
     }
 
     /// Every slot, held or not.

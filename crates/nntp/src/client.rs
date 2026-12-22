@@ -2566,6 +2566,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_warming_only_yields_to_blocking_admission_with_spare_slots() {
+        use crate::downloads::Request;
+        use std::task::{Context, Waker};
+
+        let server = LoopbackServer::start(Vec::new()).await.unwrap();
+        let downloads = Downloads::new(4);
+        let client = Client::new([provider(&server, &downloads)]);
+        let held = downloads.acquire(Request::Background, 1).await.unwrap();
+        let mut background = std::pin::pin!(downloads.acquire(Request::Background, 4));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(background.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(downloads.available_permits(), 3);
+        assert_eq!(client.shared_warming_window(16), 1);
+
+        let demand = Demand::read_ahead();
+        let mut read_ahead = std::pin::pin!(downloads.acquire(Request::Stream(&demand), 4));
+        assert!(read_ahead.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(client.shared_warming_window(16), 1);
+
+        let _blocked = demand.block();
+        assert_eq!(client.shared_warming_window(16), 0);
+        drop(held);
+    }
+
+    #[tokio::test]
     async fn a_stream_read_gives_up_without_a_download_slot() {
         let corpus = Corpus::generate(1025, 1, 1024);
         let server = LoopbackServer::start(corpus.articles.clone())
@@ -5339,7 +5364,7 @@ impl Client {
     /// reduces new scheduling to the floor; existing replies drain normally.
     #[must_use]
     pub fn warming_window(&self, floor: usize) -> usize {
-        let capacity = self.warming_capacity();
+        let capacity = self.warming_capacity(PermitLane::Background);
         warm_target(
             floor,
             capacity.held,
@@ -5353,7 +5378,9 @@ impl Client {
     /// slots and at least one foreground article's global download permits.
     #[must_use]
     pub fn shared_warming_window(&self, ceiling: usize) -> usize {
-        let capacity = self.warming_capacity();
+        // Speculative reads and background work (including warming itself)
+        // must not close admission while the playback reserve is available.
+        let capacity = self.warming_capacity(PermitLane::Blocking);
         let reserve = capacity.total.div_ceil(4);
         let slots = capacity.spare_permits.unwrap_or_default();
         if capacity.pressured || capacity.free < reserve || slots <= 1 {
@@ -5372,7 +5399,7 @@ impl Client {
             .all(|entry| entry.provider.pool.warming_count() == 0)
     }
 
-    fn warming_capacity(&self) -> WarmingCapacity {
+    fn warming_capacity(&self, pressure_lane: PermitLane) -> WarmingCapacity {
         let providers = self.snapshot();
         let available = |e: &&Entry| !e.provider.pool.exhausted() && !e.breaker.is_open();
         let level = providers
@@ -5390,7 +5417,8 @@ impl Client {
             let limit = pool.max_connections() * pool.pipeline_depth();
             let busy = pool.busy();
             let warm = pool.warming_count();
-            let waiting = pool.admission().pressured() || pool.downloads().pressured();
+            let waiting = pool.admission().pressured_through(pressure_lane)
+                || pool.downloads().pressured_through(pressure_lane);
             capacity.total = capacity.total.saturating_add(limit);
             capacity.free = capacity.free.saturating_add(limit.saturating_sub(busy));
             capacity.held = capacity.held.saturating_add(warm);

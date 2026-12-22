@@ -991,23 +991,47 @@ impl Queue {
     }
 
     fn warming_mode_with_ceiling(&self, ceiling: usize) -> WarmingMode {
+        let (playback_demand, reopening, waiting) = self.playback_pressure();
+        let mode =
+            WarmingMode::for_playback(playback_demand || reopening, waiting, ceiling, |ceiling| {
+                self.vfs.shared_warming_window(ceiling)
+            });
+        if !playback_demand && mode == WarmingMode::Held {
+            // With no open playback, cache-only work can still verify blocks
+            // even if there are no usable providers for a shared window.
+            WarmingMode::Idle
+        } else {
+            mode
+        }
+    }
+
+    fn playback_pressure(&self) -> (bool, bool, Option<Duration>) {
         let now = Instant::now();
         let open = self.vfs.sessions().open();
         let any_open = !open.is_empty();
         // Bulk transfers neither hold warming nor make it share: the idle warming
         // window already keeps a quarter of the providers free and drops to its floor
         // while foreground reads wait for them.
-        let sessions: Vec<_> = {
+        let (sessions, reopening) = {
             let mut demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
             if any_open && demand.due(now) {
                 demand.sample(&self.vfs.sessions().playback(), now, SystemTime::now());
             }
-            let kept = open
+            let kept: Vec<_> = open
                 .into_iter()
                 .filter(|s| !demand.bulk(&s.client, s.item, now))
                 .collect();
+            // Keep a bounded shared turn through the same reopen grace used
+            // for its cursor, so a new handle cannot cancel it as an idle turn.
+            let reopening = kept.is_empty()
+                && self
+                    .vfs
+                    .sessions()
+                    .recently_closed_playback(PLAYBACK_REOPEN_GRACE)
+                    .iter()
+                    .any(|read| Self::reopening_playback(read, &demand, now));
             drop(demand);
-            kept
+            (kept, reopening)
         };
         let only_bulk = any_open && sessions.is_empty();
         let waiting = sessions
@@ -1015,9 +1039,17 @@ impl Queue {
             .filter_map(|session| session.waiting())
             .max();
         let playback_demand = !sessions.is_empty() || (!only_bulk && self.vfs.foreground_pending());
-        WarmingMode::for_playback(playback_demand, waiting, ceiling, |ceiling| {
-            self.vfs.shared_warming_window(ceiling)
-        })
+        (playback_demand, reopening, waiting)
+    }
+
+    fn reopening_playback(
+        read: &infinidysk_vfs::Playback,
+        demand: &demand::Demand,
+        now: Instant,
+    ) -> bool {
+        read.served >= BLOCK
+            && read.position < read.size
+            && !demand.bulk(&read.client, read.item, now)
     }
 
     fn playback_positions(&self) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
@@ -1053,10 +1085,7 @@ impl Queue {
             .sessions()
             .recently_closed_playback(PLAYBACK_REOPEN_GRACE)
         {
-            if read.served >= BLOCK
-                && read.position < read.size
-                && !demand.bulk(&read.client, read.item, now)
-            {
+            if Self::reopening_playback(&read, &demand, now) {
                 positions
                     .entry((read.item, read.size))
                     .or_insert(lead::PlaybackPosition {
@@ -1069,13 +1098,12 @@ impl Queue {
     }
 
     fn warming_interrupted(&self, started: WarmingMode) -> bool {
-        match self.warming_mode() {
-            WarmingMode::Held => true,
-            // A shared turn has a fixed ceiling. Resize between turns so a
-            // transient capacity sample cannot repeatedly cancel the same block.
-            WarmingMode::Shared(_) => started == WarmingMode::Idle,
-            WarmingMode::Idle => false,
-        }
+        let (playback_demand, _, waiting) = self.playback_pressure();
+        // A transient permit waiter can close admission for the next window
+        // without discarding a block already in flight. The provider still
+        // gives waiting foreground requests priority over warming.
+        waiting.is_some_and(|wait| wait >= HOLD_WARMING_AFTER)
+            || (playback_demand && started == WarmingMode::Idle)
     }
     /// One block at most. The caller owns process cancellation and current settings.
     pub async fn tick(&self, settings: &Settings) -> anyhow::Result<bool> {

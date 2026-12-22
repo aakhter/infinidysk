@@ -954,7 +954,7 @@ async fn watched_full_file_keeps_its_lane_until_all_remaining_bytes_are_cached()
 #[tokio::test]
 async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_the_prefix() {
     let t = Temp::new();
-    let (vfs, item, cache, corpus, _server, _) =
+    let (vfs, item, cache, corpus, server, _) =
         fixture_geometry(&t, false, 0, 148, 1024 * 1024, 256).await;
     let key = vfs.cache_key(&item).await.unwrap();
     let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
@@ -1056,10 +1056,38 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
     assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
 
     drop(reader);
-    // Fill the final block across a range reopen before returning to the
-    // ordered full-file checkpoint.
-    assert!(queue.tick(&settings()).await.unwrap());
+    // Start during the gap, then reopen while the last block's source reply
+    // is still outstanding. The new reader must not cancel the shared turn.
+    let (arrived, release) = server.hold_article(&corpus.articles[144].message_id);
+    let warming = tokio::spawn({
+        let queue = queue.clone();
+        async move { queue.tick(&settings()).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(1), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let reopened = vfs
+        .open(
+            &Node::Item(item.clone()),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(125)).await;
+    assert!(
+        !warming.is_finished(),
+        "range reopen cancelled the warm block"
+    );
+    release.send(()).unwrap();
+    assert!(warming.await.unwrap());
     assert!(cache.get(&lease, 36).await.is_some());
+    drop(reopened);
     assert!(cache.get(&lease, 0).await.is_none());
     assert!(queue.tick(&settings()).await.unwrap());
     assert!(cache.get(&lease, 0).await.is_some());

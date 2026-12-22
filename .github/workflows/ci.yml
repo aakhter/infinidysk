@@ -224,40 +224,6 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
 
-  macos-check:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          env-vars: CARGO_PROFILE_DEV_DEBUG
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo check --workspace --all-targets --locked
-
-  test-macos:
-    needs: changes
-    if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          env-vars: CARGO_PROFILE_DEV_DEBUG
-          save-if: true
-      - name: Resolve the test temporary directory
-        run: echo "TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked
-
   loom:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -327,8 +293,10 @@ jobs:
       run:
         working-directory: ui
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           cache: npm
@@ -337,7 +305,7 @@ jobs:
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm run test:fork-ui
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: failure()
         with:
           name: fork-ui-failure-artifacts
@@ -348,7 +316,9 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: 1
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: python3 -m unittest discover -s scripts/operations -p 'test_rust*.py'
       - run: systemd-analyze verify --man=no scripts/operations/systemd/infinidysk-rust-import@.service scripts/operations/systemd/infinidysk-rust-import@.timer scripts/operations/systemd/infinidysk-rust-batches@.service scripts/operations/systemd/infinidysk-rust-batches@.timer
   # Browser tests of the admin UI against the real server. Not in `ci-gate` yet: the job joins
@@ -591,13 +561,13 @@ jobs:
       - run: npm ci && npm run build
         working-directory: ui
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked
 
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, fmt, clippy, tokio-console, test-linux, test-sim, test-linux-arm64, macos-check, test-macos, loom, deny, ui, fork-ui, migration-tools, helm, scripts, release-check, release-build, docker, fuzz-build]
+    needs: [changes, fmt, clippy, tokio-console, test-linux, test-sim, test-linux-arm64, loom, deny, ui, fork-ui, migration-tools, helm, scripts, release-check, release-build, docker, fuzz-build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

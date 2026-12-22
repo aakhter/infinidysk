@@ -48,7 +48,7 @@ impl Default for DiscoveryBudget {
         Self {
             execution: Budget::default(),
             requests: MAX_ARTICLES,
-            binding_timeout: Duration::from_secs(120),
+            binding_timeout: Duration::from_secs(300),
             read_bytes: 4 * MAX_RELEASE + 2 * MAX_RECOVERY as u64 + MAX_PATCH as u64,
         }
     }

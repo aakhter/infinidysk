@@ -955,7 +955,7 @@ async fn watched_full_file_keeps_its_lane_until_all_remaining_bytes_are_cached()
 async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_the_prefix() {
     let t = Temp::new();
     let (vfs, item, cache, corpus, _server, _) =
-        fixture_geometry(&t, false, 0, 80, 1024 * 1024, 96).await;
+        fixture_geometry(&t, false, 0, 148, 1024 * 1024, 256).await;
     let key = vfs.cache_key(&item).await.unwrap();
     let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
         .await
@@ -1023,7 +1023,7 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
     .await
     .unwrap();
 
-    for index in 4..12 {
+    for index in 4..20 {
         let start = usize::try_from(index).unwrap() * BLOCK_BYTES;
         assert_eq!(
             cache.get(&lease, index).await.unwrap().as_ref(),
@@ -1035,10 +1035,10 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
     assert_eq!(status.jobs[0].id, job.id);
     assert_eq!(status.jobs[0].state, State::Queued);
     assert_eq!(status.jobs[0].verified_bytes, 0);
-    assert_eq!(status.charged_fill_bytes, 8 * BLOCK);
+    assert_eq!(status.charged_fill_bytes, 16 * BLOCK);
 
     // The reader advances through two cached blocks while the next warming
-    // turn adds eight adjacent blocks, extending the lead again.
+    // turn adds sixteen adjacent blocks, extending the lead again.
     let mut consumed = vec![0; 2 * BLOCK_BYTES - 1];
     reader.read_exact(&mut consumed).await.unwrap();
     assert_eq!(consumed, corpus.data[BLOCK_BYTES + 1..3 * BLOCK_BYTES]);
@@ -1051,7 +1051,7 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
             .iter()
             .map(|range| (range.start, range.end))
             .collect::<Vec<_>>(),
-        [(BLOCK, 20 * BLOCK)]
+        [(BLOCK, 36 * BLOCK)]
     );
     assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
 

@@ -4259,6 +4259,38 @@ async fn warm_cached_probe_fires_zero_prefetch_and_preserves_access() {
 }
 
 #[tokio::test]
+async fn shared_warming_uses_its_window_when_the_first_article_is_cached() {
+    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let cache = Arc::new(Cache::new(true, 32_000_000));
+    cache.insert(
+        &corpus.articles[0].message_id,
+        &kept(
+            0,
+            bytes::Bytes::copy_from_slice(&corpus.data[..ARTICLE_SIZE]),
+        ),
+    );
+    let trace = Arc::new(Trace::new(1024));
+    let mut reader = SegmentReader::new(client, layout, 8)
+        .with_cache(cache)
+        .with_trace(Arc::clone(&trace))
+        .with_warming_window(4);
+    reader.set_end(4 * ARTICLE_SIZE as u64);
+
+    let mut first = [0; 1];
+    reader.read_exact(&mut first).await.unwrap();
+    assert_eq!(first, [corpus.data[0]]);
+    assert_eq!(
+        last_queued(&trace),
+        3,
+        "the warm should queue its entire admitted window immediately"
+    );
+}
+
+#[tokio::test]
 async fn progressive_ramp_curve_across_segment_sizes_and_seek_resets() {
     for (seg_size, count, prefetch, expected_initial, expected_at_8mb) in [
         // 384 KB (7z): 8.0 MB -> 21 segs; 8 MB * 2.5 = 20 MB -> 53 segs; 60 MB -> 156 segs.

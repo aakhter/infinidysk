@@ -1036,13 +1036,16 @@ impl SegmentReader {
         if self.runtime.is_none() {
             self.runtime = Handle::try_current().ok();
         }
-        let lazy = (self.pending.is_empty()
-            && self.head == read_index
-            && self.peek_memory_hit(read_index))
-            || (self.window == WindowState::LazyCache
+        // An admitted warm is already bounded and will consume its range. A
+        // retained first article should not turn its reads into a playback probe.
+        let lazy = self.background != Workload::Warm
+            && ((self.pending.is_empty()
                 && self.head == read_index
-                && self.pending.len() == 1
-                && self.consumed_bytes < LAZY_CACHE_BYTES);
+                && self.peek_memory_hit(read_index))
+                || (self.window == WindowState::LazyCache
+                    && self.head == read_index
+                    && self.pending.len() == 1
+                    && self.consumed_bytes < LAZY_CACHE_BYTES));
         let ahead = if lazy {
             self.window = WindowState::LazyCache;
             1

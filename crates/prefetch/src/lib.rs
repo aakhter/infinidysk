@@ -38,6 +38,10 @@ const REDUCE_WARMING_AFTER: Duration = Duration::from_millis(25);
 const HOLD_WARMING_AFTER: Duration = Duration::from_millis(250);
 const SHARED_WARM_BLOCKS: u64 = 4;
 const LEAD_WARM_ARTICLES: usize = 32;
+const EXPANDED_LEAD_WARM_ARTICLES: usize = 64;
+const EXPANDED_LEAD_WARM_BLOCKS: u64 = 16;
+const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
+const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const LEAD_WARM_BLOCKS: u64 = 8;
 const MAX_LEAD_TURNS: usize = 3;
 const MAX_RANGES: usize = 64;
@@ -1062,7 +1066,7 @@ impl Queue {
     /// Source and wire allowances are reserved before read-ahead; playback and controls
     /// interrupt the window without publishing a partial block.
     pub async fn tick_window(&self, settings: &Settings) -> anyhow::Result<bool> {
-        self.tick_bounded(settings, 16).await
+        self.tick_bounded(settings, EXPANDED_LEAD_WARM_BLOCKS).await
     }
 
     async fn tick_bounded(&self, settings: &Settings, blocks: u64) -> anyhow::Result<bool> {
@@ -1071,16 +1075,29 @@ impl Queue {
         };
         self.wire
             .configure(settings.enabled, settings.daily_wire_bytes);
-        let mode = self.warming_mode();
+        let mut mode = self.warming_mode();
         if !settings.enabled
             || mode == WarmingMode::Held
-            || matches!(mode, WarmingMode::Shared(_)) && !self.vfs.warming_drained()
             || self
                 .vfs
                 .native_cache()
                 .is_some_and(|cache| cache.recovery_mode())
         {
             return Ok(false);
+        }
+        if matches!(mode, WarmingMode::Shared(_)) && !self.vfs.warming_drained() {
+            // Short drains between windows should not pay the worker's full idle
+            // delay. Keep admission closed until every old ticket is released.
+            let drained = tokio::time::timeout(WARM_DRAIN_GRACE, async {
+                while !self.vfs.warming_drained() {
+                    tokio::time::sleep(WARM_DRAIN_POLL).await;
+                }
+            })
+            .await;
+            mode = self.warming_mode();
+            if drained.is_err() || mode == WarmingMode::Held {
+                return Ok(false);
+            }
         }
         settings.validate()?;
         let now = now_ms();
@@ -1249,14 +1266,16 @@ impl Queue {
             return Ok(false);
         }
         let mode = if serving_lead && matches!(mode, WarmingMode::Shared(_)) {
-            self.warming_mode_with_ceiling(LEAD_WARM_ARTICLES)
+            self.warming_mode_with_ceiling(EXPANDED_LEAD_WARM_ARTICLES)
         } else {
             mode
         };
         let (shared_window, blocks) = match mode {
             WarmingMode::Held => return Ok(false),
             WarmingMode::Shared(window) => {
-                let limit = if window > SHARED_WARM_ARTICLES {
+                let limit = if window > LEAD_WARM_ARTICLES {
+                    EXPANDED_LEAD_WARM_BLOCKS
+                } else if window > SHARED_WARM_ARTICLES {
                     LEAD_WARM_BLOCKS
                 } else {
                     SHARED_WARM_BLOCKS
@@ -2321,11 +2340,12 @@ mod warming_mode_tests {
             WarmingMode::for_playback(
                 true,
                 Some(Duration::from_millis(ms)),
-                LEAD_WARM_ARTICLES,
+                EXPANDED_LEAD_WARM_ARTICLES,
                 |n| n.min(slots),
             )
         };
-        assert!(mode(0, 40) == WarmingMode::Shared(32));
+        assert!(mode(0, 100) == WarmingMode::Shared(64));
+        assert!(mode(0, 40) == WarmingMode::Shared(40));
         assert!(mode(0, 20) == WarmingMode::Shared(20));
         assert!(mode(25, 40) == WarmingMode::Shared(2));
         assert!(mode(250, 40) == WarmingMode::Held);

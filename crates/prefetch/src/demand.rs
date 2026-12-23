@@ -11,7 +11,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Highest media bitrate playback needs (100 Mbit/s), the pace `lead` also assumes.
+/// A bulk transfer that slows to this pace counts as playback again.
 const PLAYBACK_BYTES_PER_SECOND: u64 = 12_500_000;
+/// A transfer must beat this pace to become bulk. The gap above playback pace keeps
+/// a player's own buffering, range reopens and catch-up bursts below the limit.
+const BULK_BYTES_PER_SECOND: u64 = 20_000_000;
 /// Confirm a fast window against up to one preceding window. A catch-up
 /// burst can otherwise outlive the stall that caused it in the moving sum.
 const WINDOW: Duration = Duration::from_secs(30);
@@ -38,7 +42,8 @@ impl Reader {
         }
     }
 
-    fn classify(&mut self, now: Instant) {
+    /// Returns the bytes served in the last window.
+    fn classify(&mut self, now: Instant) -> u64 {
         let start = now.checked_sub(WINDOW).unwrap_or(self.since);
         let history = now.saturating_duration_since(self.since).min(2 * WINDOW);
         let history_start = now.checked_sub(history).unwrap_or(self.since);
@@ -56,14 +61,14 @@ impl Reader {
             .take_while(|(at, _)| *at > start)
             .map(|(_, n)| n)
             .sum();
-        let pace = PLAYBACK_BYTES_PER_SECOND.saturating_mul(WINDOW.as_secs());
         if self.bulk {
-            self.bulk = bytes >= pace / 2;
-        } else if history >= WINDOW && bytes > pace {
+            self.bulk = bytes > PLAYBACK_BYTES_PER_SECOND * WINDOW.as_secs();
+        } else if history >= WINDOW && bytes > BULK_BYTES_PER_SECOND * WINDOW.as_secs() {
             let total: u64 = self.samples.iter().map(|(_, n)| n).sum();
-            self.bulk = u128::from(total) * 1000
-                > u128::from(PLAYBACK_BYTES_PER_SECOND) * history.as_millis();
+            self.bulk =
+                u128::from(total) * 1000 > u128::from(BULK_BYTES_PER_SECOND) * history.as_millis();
         }
+        bytes
     }
 }
 
@@ -138,7 +143,12 @@ impl Demand {
         }
         self.served = served;
         self.readers.retain(|key, reader| {
-            reader.classify(now);
+            let was = reader.bulk;
+            let bytes = reader.classify(now);
+            if reader.bulk != was {
+                tracing::info!(item=%key.1, bulk=reader.bulk, window_bytes=bytes,
+                    window_seconds=WINDOW.as_secs(), "reader classification changed");
+            }
             present.contains(key) || !reader.samples.is_empty()
         });
         self.sampled = Some((now, wall));
@@ -250,6 +260,204 @@ mod tests {
         }
     }
 
+    /// Bytes served (in 100 KB) by the three range requests of one 12 MB/s player.
+    const CATCH_UP: &[&[(u64, u64)]] = &[
+        &[
+            (0, 0),
+            (1_978, 383),
+            (3_980, 503),
+            (5_979, 634),
+            (7_986, 637),
+            (10_011, 815),
+            (12_017, 1174),
+            (14_022, 1603),
+            (16_071, 2113),
+            (18_143, 2368),
+            (20_110, 2605),
+            (22_124, 2852),
+            (23_336, 3000),
+        ],
+        &[
+            (25_984, 0),
+            (26_170, 140),
+            (28_238, 408),
+            (30_179, 764),
+            (32_260, 1068),
+            (34_273, 1320),
+            (36_342, 1559),
+            (38_344, 1740),
+            (40_355, 1771),
+            (42_373, 2267),
+            (44_454, 2405),
+            (46_443, 2777),
+            (48_273, 3000),
+        ],
+        &[
+            (50_996, 0),
+            (52_460, 8),
+            (54_454, 259),
+            (56_465, 795),
+            (58_471, 1104),
+            (60_479, 1457),
+            (62_513, 1697),
+            (64_506, 1927),
+            (66_543, 2182),
+            (68_550, 2436),
+            (70_555, 2664),
+            (72_550, 2903),
+            (75_002, 3209),
+        ],
+    ];
+
+    /// Two 12 MB/s runs of the same player and file, 11 s apart.
+    const REPEATED: &[&[(u64, u64)]] = &[
+        &[
+            (0, 0),
+            (632, 199),
+            (2_620, 461),
+            (4_625, 631),
+            (6_646, 688),
+            (8_647, 797),
+            (10_646, 1029),
+            (12_671, 1636),
+            (14_681, 1934),
+            (16_682, 2197),
+            (18_686, 2438),
+            (20_702, 2671),
+            (22_704, 2920),
+            (23_352, 3000),
+        ],
+        &[
+            (25_997, 0),
+            (26_707, 203),
+            (28_707, 636),
+            (30_708, 885),
+            (32_707, 1116),
+            (34_707, 1367),
+            (36_718, 1598),
+            (38_717, 1850),
+            (40_719, 2067),
+            (42_718, 2307),
+            (44_717, 2337),
+            (46_728, 2809),
+            (48_392, 3000),
+        ],
+        &[
+            (51_000, 0),
+            (52_763, 501),
+            (54_818, 753),
+            (56_825, 994),
+            (58_826, 1246),
+            (60_906, 1487),
+            (62_827, 1722),
+            (64_827, 1732),
+            (66_836, 1748),
+            (68_902, 1750),
+            (70_911, 2349),
+            (72_913, 2494),
+            (74_916, 2999),
+            (75_275, 3011),
+        ],
+        &[
+            (86_482, 0),
+            (86_955, 210),
+            (88_955, 440),
+            (90_956, 691),
+            (92_994, 937),
+            (95_087, 1174),
+            (97_135, 1426),
+            (99_171, 1677),
+            (101_099, 1899),
+            (103_095, 2144),
+            (105_097, 2395),
+            (107_098, 2626),
+            (109_159, 2879),
+            (110_228, 3000),
+        ],
+        &[
+            (112_527, 0),
+            (113_158, 4),
+            (115_269, 397),
+            (117_250, 895),
+            (119_267, 1110),
+            (121_366, 1383),
+            (123_268, 1614),
+            (125_266, 1847),
+            (127_266, 2097),
+            (129_267, 2336),
+            (131_266, 2561),
+            (133_270, 2807),
+            (134_795, 3000),
+        ],
+        &[
+            (137_495, 0),
+            (139_439, 166),
+            (141_447, 795),
+            (143_449, 1037),
+            (145_465, 1278),
+            (147_543, 1508),
+            (149_547, 1769),
+            (151_618, 2022),
+            (153_680, 2273),
+            (155_655, 2504),
+            (157_655, 2729),
+            (159_655, 2982),
+            (161_551, 3208),
+        ],
+    ];
+
+    /// Replays recorded sessions, first sampled `first_ms` after the player opened.
+    fn replay(sessions: &[&[(u64, u64)]], first_ms: u64) -> Option<u64> {
+        let clock = Clock::new();
+        let item = ItemId(Uuid::from_u128(7));
+        let mut demand = Demand::default();
+        let end = sessions.last().unwrap().last().unwrap().0;
+        for ms in (first_ms..=end).step_by(50) {
+            let (now, wall) = clock.at(ms);
+            let mut any_open = false;
+            let mut reads = Vec::new();
+            for (id, points) in (1..).zip(sessions) {
+                let (opened, closed) = (points[0].0, points.last().unwrap().0);
+                if opened > ms {
+                    continue;
+                }
+                any_open |= ms <= closed;
+                let next = points.partition_point(|(at, _)| *at <= ms);
+                let (from, a) = points[next - 1];
+                let served = points
+                    .get(next)
+                    .map_or(a, |(to, b)| a + (b - a) * (ms - from) / (to - from));
+                reads.push(read(
+                    id,
+                    "player",
+                    item,
+                    clock.at(opened).1,
+                    served * MB / 10,
+                ));
+            }
+            if any_open && demand.due(now) {
+                demand.sample(&reads, now, wall);
+            }
+            if demand.bulk("player", item, now) {
+                return Some(ms);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn recorded_playback_with_range_reopens_and_catch_up_bursts_is_never_bulk() {
+        for sessions in [CATCH_UP, REPEATED] {
+            for first_ms in [20, 100, 200, 300, 500, 1000] {
+                assert_eq!(
+                    replay(sessions, first_ms),
+                    None,
+                    "first sample at {first_ms} ms"
+                );
+            }
+        }
+    }
+
     #[test]
     fn plex_verified_playback_is_never_bulk_until_the_verification_expires() {
         let clock = Clock::new();
@@ -289,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bulk_reader_stays_bulk_until_it_drops_below_half_the_pace() {
+    fn a_bulk_reader_stays_bulk_until_it_slows_to_playback_pace() {
         let clock = Clock::new();
         let item = ItemId(Uuid::from_u128(5));
         let mut demand = Demand::default();
@@ -304,14 +512,14 @@ mod tests {
         for s in 1..=40 {
             sample(&mut demand, s, 25 * MB);
         }
-        // Warming takes some capacity: the copy slows to 8 MB/s, still above half pace.
+        // Warming takes some capacity: the copy slows but still outruns playback.
         let mut now = Instant::now();
         for s in 41..=80 {
-            now = sample(&mut demand, s, 8 * MB);
+            now = sample(&mut demand, s, 14 * MB);
         }
         assert!(demand.bulk("copier", item, now));
         for s in 81..=120 {
-            now = sample(&mut demand, s, 2 * MB);
+            now = sample(&mut demand, s, 12 * MB);
         }
         assert!(!demand.bulk("copier", item, now));
     }

@@ -9,7 +9,7 @@ mod rates;
 pub use rates::Rate;
 mod watched;
 use sha2::{Digest as _, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{
     Arc, PoisonError,
@@ -21,7 +21,7 @@ use anyhow::{Context as _, bail, ensure};
 use bytes::Bytes;
 use infinidysk_core::ItemId;
 use infinidysk_db::{Db, Recheck, now_ms};
-use infinidysk_native_cache::{BLOCK, Error as CacheError};
+use infinidysk_native_cache::{BLOCK, Cache, Coverage, Error as CacheError, Key};
 use infinidysk_vfs::Vfs;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
@@ -51,6 +51,9 @@ const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
 const LEAD_WARM_BLOCKS: u64 = 8;
 const MAX_LEAD_TURNS: usize = 3;
+/// Blocks a lead turn may write at once while it keeps reading. The default
+/// buffer budget has six slots, so this leaves two for playback's own writes.
+const LEAD_PUBLICATIONS: usize = 3;
 const MAX_RANGES: usize = 64;
 const RETRY_MS: i64 = 5 * 60 * 1000;
 const EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -1010,15 +1013,17 @@ impl Queue {
     }
 
     fn warming_mode(&self) -> WarmingMode {
-        self.warming_mode_with_ceiling(SHARED_WARM_ARTICLES, None)
+        self.warming_mode_with_ceiling(SHARED_WARM_ARTICLES, None, false)
     }
 
     fn warming_mode_with_ceiling(
         &self,
         ceiling: usize,
         full_file_lead: Option<ItemId>,
+        in_flight: bool,
     ) -> WarmingMode {
-        let (playback_demand, reopening, waiting) = self.playback_pressure(full_file_lead, false);
+        let (playback_demand, reopening, waiting) =
+            self.playback_pressure(full_file_lead, in_flight);
         let mode =
             WarmingMode::for_playback(playback_demand || reopening, waiting, ceiling, |ceiling| {
                 self.vfs.shared_warming_window(ceiling)
@@ -1080,17 +1085,35 @@ impl Queue {
         (playback_demand, reopening, waiting)
     }
 
+    /// Read enough to be a reader between two ranges, not a probe or a finished file.
+    const fn resumable(read: &infinidysk_vfs::Playback) -> bool {
+        read.served >= BLOCK && read.position < read.size
+    }
+
     fn reopening_playback(
         read: &infinidysk_vfs::Playback,
         demand: &demand::Demand,
         now: Instant,
     ) -> bool {
-        read.served >= BLOCK
-            && read.position < read.size
-            && !demand.bulk(&read.client, read.item, now)
+        Self::resumable(read) && !demand.bulk(&read.client, read.item, now)
     }
 
     fn playback_positions(&self) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
+        self.reader_positions(false)
+    }
+
+    /// Where this file is being read. Playback wins over a bulk transfer, but a bulk
+    /// transfer still has a cursor: without one its full-file job would restart its
+    /// sweep at the first unverified block, far behind the reader.
+    fn cursor(&self, item: ItemId, size: u64) -> Option<lead::PlaybackPosition> {
+        let key = (item, size);
+        self.playback_positions()
+            .remove(&key)
+            .or_else(|| self.reader_positions(true).remove(&key))
+    }
+
+    /// Earliest position per file, of either playback readers or bulk transfers.
+    fn reader_positions(&self, bulk: bool) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
         let reads = self.vfs.sessions().open();
         let demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
@@ -1099,7 +1122,7 @@ impl Queue {
             let position = read.pos();
             if position < read.size
                 && read.served() > 0
-                && !demand.bulk(&read.client, read.item, now)
+                && demand.bulk(&read.client, read.item, now) == bulk
             {
                 let current = lead::PlaybackPosition {
                     offset: position,
@@ -1123,7 +1146,7 @@ impl Queue {
             .sessions()
             .recently_closed_playback(PLAYBACK_REOPEN_GRACE)
         {
-            if Self::reopening_playback(&read, &demand, now) {
+            if Self::resumable(&read) && demand.bulk(&read.client, read.item, now) == bulk {
                 positions
                     .entry((read.item, read.size))
                     .or_insert(lead::PlaybackPosition {
@@ -1156,7 +1179,7 @@ impl Queue {
     }
 
     async fn tick_bounded(&self, settings: &Settings, blocks: u64) -> anyhow::Result<bool> {
-        let Ok(mut step) = self.step.clone().try_lock_owned() else {
+        let Ok(step) = self.step.clone().try_lock_owned() else {
             return Ok(false);
         };
         self.wire
@@ -1268,7 +1291,7 @@ impl Queue {
         } else {
             self.lead_turns.fetch_add(1, Ordering::Relaxed);
         }
-        let mut rate = self
+        let rate = self
             .rates
             .begin(job.id, job.run, std::time::Instant::now(), now_ms());
         let source = self.db.item(ItemId(job.item)).await?;
@@ -1300,11 +1323,7 @@ impl Queue {
         let mut offset = job.offset;
         let full_file = full_file_warm(&job);
         let live_frontier = (next_turn.is_none() || full_file)
-            .then(|| {
-                self.playback_positions()
-                    .get(&(ItemId(job.item), job.size))
-                    .copied()
-            })
+            .then(|| self.cursor(ItemId(job.item), job.size))
             .flatten();
         let ahead_offset = |position: lead::PlaybackPosition, coverage: &[_]| {
             if full_file {
@@ -1359,6 +1378,7 @@ impl Queue {
                     EXPANDED_LEAD_WARM_ARTICLES
                 },
                 full_file.then_some(ItemId(job.item)),
+                false,
             )
         } else {
             mode
@@ -1366,17 +1386,7 @@ impl Queue {
         let (shared_window, blocks) = match mode {
             WarmingMode::Held => return Ok(false),
             WarmingMode::Shared(window) => {
-                let limit = if window > LARGE_LEAD_WARM_ARTICLES {
-                    MAX_LEAD_WARM_BLOCKS
-                } else if window > EXPANDED_LEAD_WARM_ARTICLES {
-                    LARGE_LEAD_WARM_BLOCKS
-                } else if window > LEAD_WARM_ARTICLES {
-                    EXPANDED_LEAD_WARM_BLOCKS
-                } else if window > SHARED_WARM_ARTICLES {
-                    LEAD_WARM_BLOCKS
-                } else {
-                    SHARED_WARM_BLOCKS
-                };
+                let limit = shared_blocks(window);
                 (Some(window), blocks.min(limit))
             }
             WarmingMode::Idle => (None, blocks.min(EXPANDED_LEAD_WARM_BLOCKS)),
@@ -1386,48 +1396,18 @@ impl Queue {
             .min(offset.saturating_add(blocks * BLOCK));
         if blocks > 1 {
             // A cached block starts a new step: cache hits never consume source allowance.
-            let next = offset.saturating_add(BLOCK);
-            if let Some(cached) = cache
-                .coverage(&key)
-                .await?
-                .iter()
-                .filter_map(|r| {
-                    let start = r.start.max(next).div_ceil(BLOCK).saturating_mul(BLOCK);
-                    let block_end = start.saturating_add(BLOCK).min(job.size);
-                    (start < block_end && block_end <= r.end).then_some(start)
-                })
-                .min()
-            {
+            let coverage = cache.coverage(&key).await?;
+            if let Some(cached) = first_cached(&coverage, offset.saturating_add(BLOCK), job.size) {
                 end = end.min(cached);
             }
         }
         let Some(permit) = cache.try_buffer() else {
             return Ok(false);
         };
-        // Reserve committed source-byte allowance durably before a source attempt. Failed,
-        // interrupted and declined writes remain charged: retries cannot bypass the cap.
-        {
-            let mut current = self.lock_ledger().await?;
-            if current.paused
-                || !current
-                    .jobs
-                    .iter()
-                    .any(|j| j.id == job.id && j.state == State::Queued)
-            {
-                return Ok(false);
-            }
-            let available = settings.daily_fill_bytes.saturating_sub(current.charged);
-            if end - offset > available {
-                end = offset.saturating_add(available / BLOCK * BLOCK).min(end);
-            }
-            if end <= offset {
-                return Ok(false);
-            }
-            let mut next = current.clone();
-            next.charged = next.charged.saturating_add(end - offset);
-            self.save(&mut current, next).await?;
-            drop(current);
-        }
+        let Some(reserved_end) = self.reserve_fill(settings, job.id, offset, end).await? else {
+            return Ok(false);
+        };
+        end = reserved_end;
         let active_lead =
             (serving_lead && full_file && shared_window.is_some()).then_some(ItemId(job.item));
         let mut reader = self
@@ -1439,18 +1419,87 @@ impl Queue {
             )
             .await?;
         reader.set_end(end);
+        let mut rolling =
+            active_lead
+                .filter(|_| blocks > 1)
+                .zip(live_frontier)
+                .map(|(item, position)| {
+                    Rolling::new(
+                        item,
+                        blocks,
+                        offset,
+                        job.ranges[job.range].end,
+                        self.lead_turns.load(Ordering::Relaxed),
+                        position.offset,
+                    )
+                });
+        // Other work keeps one write at a time, checkpointed before the next read.
+        let depth = if rolling.is_some() {
+            LEAD_PUBLICATIONS
+        } else {
+            1
+        };
+        // Every owned write holds the step and the active rate until its durability is
+        // known, even if a policy change cancels this window. No replacement step can
+        // fetch the same block while a write is still finishing.
+        let admission = Arc::new((step, rate));
+        let mut publications: VecDeque<Publication> = VecDeque::with_capacity(depth);
         let mut seek = true;
         let mut permit = Some(permit);
         let mut progressed = false;
-        while offset < end {
-            if self.warming_interrupted(mode, active_lead) {
-                return Ok(progressed);
+        let mut stop = 'window: loop {
+            while publications.len() >= depth
+                || publications.front().is_some_and(|p| p.task.is_finished())
+            {
+                let Some(publication) = publications.pop_front() else {
+                    break;
+                };
+                if let Some(stop) = self
+                    .settle(&mut job, ahead, serving_lead, publication, &mut progressed)
+                    .await?
+                {
+                    break 'window stop;
+                }
+            }
+            if let Some(window) = &mut rolling
+                && let Some(target) = window.target(offset, end)
+            {
+                let grown = self
+                    .grow_window(settings, cache, &key, job.id, window, offset, end, target)
+                    .await?;
+                match grown {
+                    Growth::Later => {}
+                    Growth::Finish => rolling = None,
+                    Growth::To(grown) => {
+                        end = grown;
+                        reader.set_end(end);
+                        self.lead_turns.store(window.spent(end), Ordering::Relaxed);
+                        if end < target || end == window.limit {
+                            rolling = None;
+                        }
+                    }
+                }
+            }
+            if offset >= end || self.warming_interrupted(mode, active_lead) {
+                break Stop::Yield;
             }
             let length = BLOCK.min(end - offset);
-            let Some(reserved) = permit.take().or_else(|| cache.try_buffer()) else {
-                return Ok(progressed);
+            let reserved = loop {
+                if let Some(reserved) = permit.take().or_else(|| cache.try_buffer()) {
+                    break reserved;
+                }
+                // Our own writes may hold the buffers. Wait for one before giving up.
+                let Some(publication) = publications.pop_front() else {
+                    break 'window Stop::Yield;
+                };
+                if let Some(stop) = self
+                    .settle(&mut job, ahead, serving_lead, publication, &mut progressed)
+                    .await?
+                {
+                    break 'window stop;
+                }
             };
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let mut bytes = vec![0; usize::try_from(length)?];
             let transfer = async {
                 if seek {
@@ -1463,15 +1512,8 @@ impl Queue {
             let interrupted = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    if self.warming_interrupted(mode, active_lead) {
-                        break;
-                    }
-                    let ledger = self.ledger.lock().await;
-                    if ledger.paused
-                        || !ledger
-                            .jobs
-                            .iter()
-                            .any(|j| j.id == job.id && j.state == State::Queued)
+                    if self.warming_interrupted(mode, active_lead)
+                        || !runs(&*self.ledger.lock().await, job.id)
                     {
                         break;
                     }
@@ -1479,52 +1521,27 @@ impl Queue {
             };
             let transferred = tokio::select! { result=tokio::time::timeout(Duration::from_secs(30),transfer)=>Some(result), ()=interrupted=>None };
             let Some(transferred) = transferred else {
-                return Ok(progressed);
+                break Stop::Yield;
             };
             let source_ms = started.elapsed().as_millis();
             if !matches!(transferred, Ok(Ok(()))) {
-                if self.wire.blocked() {
-                    return self.defer_wire(&job).await;
-                }
-                // An inconclusive/circuit failure is urgent work, never proof of permanent damage.
-                self.db
-                    .request_recheck(ItemId(job.item), Recheck::Playback)
-                    .await?;
-                self.retry(&job).await?;
-                return Ok(true);
+                break Stop::Source;
             }
-            let current = self.db.item(ItemId(job.item)).await?;
-            if let Some(current) = current {
-                if self.vfs.cache_key(&current).await? != key {
-                    self.finish(job.id, State::Superseded, "source identity changed")
-                        .await?;
-                    return Ok(true);
-                }
-            } else {
-                self.finish(job.id, State::Superseded, "source no longer exists")
-                    .await?;
-                return Ok(true);
+            match self.db.item(ItemId(job.item)).await? {
+                Some(current) if self.vfs.cache_key(&current).await? == key => {}
+                Some(_) => break Stop::Superseded("source identity changed"),
+                None => break Stop::Superseded("source no longer exists"),
             }
             // Admit publication against pause/cancel, then release the control ledger
             // before storage I/O. The owned write may finish after a pause; checkpoint
             // revalidates controls before acknowledging its durable bytes.
-            let ledger = self.ledger.lock().await;
-            if ledger.paused
-                || !ledger
-                    .jobs
-                    .iter()
-                    .any(|j| j.id == job.id && j.state == State::Queued)
-            {
-                return Ok(false);
+            if !runs(&*self.ledger.lock().await, job.id) {
+                break Stop::Controlled;
             }
-            drop(ledger);
-            // The publication owns admission and activity until durability is known,
-            // even if a policy change cancels this window. No replacement step can
-            // fetch the same block while this write is still finishing.
-            let publication_started = std::time::Instant::now();
-            let publication = tokio::spawn({
-                let cache = cache.clone();
-                let lease = lease.clone();
+            let task = tokio::spawn({
+                let cache = Arc::clone(cache);
+                let lease = Arc::clone(&lease);
+                let admission = Arc::clone(&admission);
                 async move {
                     let published = cache
                         .put_reserved_background(
@@ -1534,68 +1551,205 @@ impl Queue {
                             reserved,
                         )
                         .await;
-                    (published, step, rate)
+                    drop(admission);
+                    published
                 }
             });
-            let (published, admitted_step, active_rate) = publication.await?;
-            step = admitted_step;
-            rate = active_rate;
-            if matches!(published, Ok(true)) {
-                let checkpoint_started = std::time::Instant::now();
-                if ahead {
-                    // Keep the durable full-file cursor in place. It still verifies
-                    // this block when it arrives here, as it does playback writes.
-                    self.rates
-                        .record(job.id, job.run, length, Instant::now(), now_ms());
-                } else {
-                    self.checkpoint(&job, length, true).await?;
-                    job.offset += length;
-                }
-                tracing::debug!(job=%job.id, offset, ahead, bytes=length, source_ms,
-                    publication_ms=checkpoint_started.duration_since(publication_started).as_millis(),
-                    checkpoint_ms=checkpoint_started.elapsed().as_millis(),
-                    total_ms=started.elapsed().as_millis(), "warming block committed");
-                offset += length;
-                progressed = true;
-            } else {
-                if ahead && matches!(published, Err(CacheError::WriteInProgress)) {
-                    offset += length;
-                    continue;
-                }
-                let (delay_ms, reason) = match published {
-                    Err(CacheError::WriteInProgress) => {
-                        (1000, "Cache block is already being written")
-                    }
-                    Err(error) => {
-                        tracing::warn!(job=%job.id, reason=%std::error::Error::source(&error).unwrap_or(&error), "Warming cache publication failed");
-                        (
-                            RETRY_MS,
-                            "Cache publication failed; check storage diagnostics",
-                        )
-                    }
-                    Ok(_) => (
-                        RETRY_MS,
-                        "Cache publication declined; check writable cache folders and storage policy",
-                    ),
-                };
-                let mut current = self.lock_ledger().await?;
-                let mut next = current.clone();
-                if let Some(j) = next
-                    .jobs
-                    .iter_mut()
-                    .find(|j| j.id == job.id && j.state == State::Queued)
-                {
-                    j.updated_at = now_ms();
-                    j.next_attempt = j.updated_at + delay_ms;
-                    j.reason = Some(reason.to_owned());
-                }
-                self.save(&mut current, next).await?;
-                drop(current);
-                return Ok(progressed);
+            publications.push_back(Publication {
+                offset,
+                length,
+                source_ms,
+                started,
+                queued: Instant::now(),
+                task,
+            });
+            offset += length;
+        };
+        // Stop provider work first, then account for every write already admitted.
+        drop(reader);
+        while let Some(publication) = publications.pop_front() {
+            if let Some(failed) = self
+                .settle(&mut job, ahead, serving_lead, publication, &mut progressed)
+                .await?
+                && matches!(stop, Stop::Yield)
+            {
+                stop = failed;
             }
         }
-        drop(reader);
-        Ok(progressed)
+        match stop {
+            Stop::Yield => Ok(progressed),
+            Stop::Controlled => Ok(false),
+            Stop::Superseded(reason) => {
+                self.finish(job.id, State::Superseded, reason).await?;
+                Ok(true)
+            }
+            Stop::Source if self.wire.blocked() => self.defer_wire(&job).await,
+            Stop::Source => {
+                // An inconclusive/circuit failure is urgent work, never proof of permanent damage.
+                self.db
+                    .request_recheck(ItemId(job.item), Recheck::Playback)
+                    .await?;
+                self.retry(&job).await?;
+                Ok(true)
+            }
+            Stop::Publication(published) => {
+                self.defer_publication(&job, published).await?;
+                Ok(progressed)
+            }
+        }
+    }
+
+    /// Reserve committed source-byte allowance durably before a source attempt. Failed,
+    /// interrupted and declined writes remain charged: retries cannot bypass the cap.
+    /// Returns the end the allowance covers, or `None` when nothing may be fetched.
+    async fn reserve_fill(
+        &self,
+        settings: &Settings,
+        job: Uuid,
+        from: u64,
+        end: u64,
+    ) -> anyhow::Result<Option<u64>> {
+        let mut current = self.lock_ledger().await?;
+        if !runs(&current, job) {
+            return Ok(None);
+        }
+        let available = settings.daily_fill_bytes.saturating_sub(current.charged);
+        let end = if end.saturating_sub(from) > available {
+            from.saturating_add(available / BLOCK * BLOCK).min(end)
+        } else {
+            end
+        };
+        if end <= from {
+            return Ok(None);
+        }
+        let mut next = current.clone();
+        next.charged = next.charged.saturating_add(end - from);
+        self.save(&mut current, next).await?;
+        drop(current);
+        Ok(Some(end))
+    }
+
+    /// Reserves more of the source for an active lead turn.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one turn's identity, position and policy, used by a single caller"
+    )]
+    async fn grow_window(
+        &self,
+        settings: &Settings,
+        cache: &Cache,
+        key: &Key,
+        job: Uuid,
+        window: &mut Rolling,
+        offset: u64,
+        end: u64,
+        target: u64,
+    ) -> anyhow::Result<Growth> {
+        match self.warming_mode_with_ceiling(usize::MAX, Some(window.item), true) {
+            // A new capacity class needs a new turn to choose its window.
+            WarmingMode::Shared(articles) if shared_blocks(articles) > window.blocks => {
+                return Ok(Growth::Finish);
+            }
+            WarmingMode::Shared(articles) if shared_blocks(articles) == window.blocks => {}
+            WarmingMode::Shared(_) | WarmingMode::Held => return Ok(Growth::Later),
+            WarmingMode::Idle => return Ok(Growth::Finish),
+        }
+        if !self
+            .playback_positions()
+            .get(&(window.item, key.size()))
+            .is_some_and(|position| window.follows(position.offset, offset))
+        {
+            return Ok(Growth::Finish);
+        }
+        let coverage = cache.coverage(key).await?;
+        let wanted = first_cached(&coverage, end, key.size()).map_or(target, |at| at.min(target));
+        if wanted <= end {
+            return Ok(Growth::Finish);
+        }
+        Ok(self
+            .reserve_fill(settings, job, end, wanted)
+            .await?
+            .map_or(Growth::Finish, Growth::To))
+    }
+
+    /// Waits for one owned write and records its outcome. Callers settle writes in
+    /// source order, so the durable cursor never passes a block that is not cached.
+    async fn settle(
+        &self,
+        job: &mut Job,
+        ahead: bool,
+        serving_lead: bool,
+        publication: Publication,
+        progressed: &mut bool,
+    ) -> anyhow::Result<Option<Stop>> {
+        let Publication {
+            offset,
+            length,
+            source_ms,
+            started,
+            queued,
+            task,
+        } = publication;
+        let published = task.await?;
+        if serving_lead && matches!(published, Err(CacheError::WriteInProgress)) {
+            // Playback is writing this block. The durable cursor stays before it and
+            // verifies it later; the lead continues past it.
+            return Ok(None);
+        }
+        if !matches!(published, Ok(true)) {
+            return Ok(Some(Stop::Publication(published)));
+        }
+        let checkpoint_started = Instant::now();
+        if ahead || offset != job.offset {
+            // Keep the durable full-file cursor in place. It still verifies
+            // this block when it arrives here, as it does playback writes.
+            self.rates
+                .record(job.id, job.run, length, Instant::now(), now_ms());
+        } else {
+            self.checkpoint(job, length, true).await?;
+            job.offset += length;
+        }
+        tracing::debug!(job=%job.id, offset, ahead, bytes=length, source_ms,
+            publication_ms=checkpoint_started.duration_since(queued).as_millis(),
+            checkpoint_ms=checkpoint_started.elapsed().as_millis(),
+            total_ms=started.elapsed().as_millis(), "warming block committed");
+        *progressed = true;
+        Ok(None)
+    }
+
+    async fn defer_publication(
+        &self,
+        job: &Job,
+        published: Result<bool, CacheError>,
+    ) -> anyhow::Result<()> {
+        let (delay_ms, reason) = match published {
+            Err(CacheError::WriteInProgress) => (1000, "Cache block is already being written"),
+            Err(error) => {
+                tracing::warn!(job=%job.id, reason=%std::error::Error::source(&error).unwrap_or(&error), "Warming cache publication failed");
+                (
+                    RETRY_MS,
+                    "Cache publication failed; check storage diagnostics",
+                )
+            }
+            Ok(_) => (
+                RETRY_MS,
+                "Cache publication declined; check writable cache folders and storage policy",
+            ),
+        };
+        let mut current = self.lock_ledger().await?;
+        let mut next = current.clone();
+        if let Some(j) = next
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == job.id && j.state == State::Queued)
+        {
+            j.updated_at = now_ms();
+            j.next_attempt = j.updated_at + delay_ms;
+            j.reason = Some(reason.to_owned());
+        }
+        let result = self.save(&mut current, next).await;
+        drop(current);
+        result
     }
     async fn defer_wire(&self, job: &Job) -> anyhow::Result<bool> {
         let mut current = self.lock_ledger().await?;
@@ -1696,6 +1850,138 @@ impl Queue {
         result
     }
 }
+/// Whether controls still allow this job to run.
+fn runs(ledger: &Ledger, job: Uuid) -> bool {
+    !ledger.paused
+        && ledger
+            .jobs
+            .iter()
+            .any(|j| j.id == job && j.state == State::Queued)
+}
+
+/// Largest contiguous byte range one shared turn may have in flight, in blocks.
+const fn shared_blocks(window: usize) -> u64 {
+    if window > LARGE_LEAD_WARM_ARTICLES {
+        MAX_LEAD_WARM_BLOCKS
+    } else if window > EXPANDED_LEAD_WARM_ARTICLES {
+        LARGE_LEAD_WARM_BLOCKS
+    } else if window > LEAD_WARM_ARTICLES {
+        EXPANDED_LEAD_WARM_BLOCKS
+    } else if window > SHARED_WARM_ARTICLES {
+        LEAD_WARM_BLOCKS
+    } else {
+        SHARED_WARM_BLOCKS
+    }
+}
+
+/// Start of the first fully cached block at or after `from`.
+fn first_cached(coverage: &[Coverage], from: u64, size: u64) -> Option<u64> {
+    coverage
+        .iter()
+        .filter_map(|r| {
+            let start = r.start.max(from).div_ceil(BLOCK).saturating_mul(BLOCK);
+            let block_end = start.saturating_add(BLOCK).min(size);
+            (start < block_end && block_end <= r.end).then_some(start)
+        })
+        .min()
+}
+
+/// Keeps a full-file lead turn's source window a fixed distance ahead of its reads,
+/// so fetching continues while earlier blocks are written.
+struct Rolling {
+    item: ItemId,
+    /// Window size in blocks, set by the spare capacity when the turn began.
+    blocks: u64,
+    start: u64,
+    /// Farthest byte this turn may reach before other work gets its turn.
+    limit: u64,
+    /// Lead turns already spent when this turn began.
+    turns: usize,
+    cursor: u64,
+}
+impl Rolling {
+    fn new(
+        item: ItemId,
+        blocks: u64,
+        start: u64,
+        range_end: u64,
+        turns: usize,
+        cursor: u64,
+    ) -> Self {
+        let windows = 1 + MAX_LEAD_TURNS.saturating_sub(turns) as u64;
+        Self {
+            item,
+            blocks,
+            start,
+            limit: start
+                .saturating_add(windows * blocks * BLOCK)
+                .min(range_end),
+            turns,
+            cursor,
+        }
+    }
+
+    /// The end the window wants with reads at `offset`, once it is worth a new
+    /// durable allowance reservation.
+    fn target(&self, offset: u64, end: u64) -> Option<u64> {
+        let wanted = offset.saturating_add(self.blocks * BLOCK);
+        (wanted >= end.saturating_add(self.step())).then(|| wanted.min(self.limit))
+    }
+
+    fn step(&self) -> u64 {
+        (self.blocks / 4).max(1) * BLOCK
+    }
+
+    /// Follows the reader. A backward seek, or a reader well past the window's
+    /// reads, needs a new turn at the new cursor.
+    fn follows(&mut self, position: u64, offset: u64) -> bool {
+        let follows = position.saturating_add(BLOCK) >= self.cursor
+            && position < offset.saturating_add(self.step())
+            && offset <= position.saturating_add(2 * lead::LOOKAHEAD);
+        self.cursor = position;
+        follows
+    }
+
+    /// Lead turns spent once the window reaches `end`: growing a turn must not
+    /// postpone the normal turn that follows a burst.
+    fn spent(&self, end: u64) -> usize {
+        let windows = (end - self.start).div_ceil(self.blocks * BLOCK);
+        self.turns
+            + usize::try_from(windows)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(1)
+    }
+}
+
+/// Whether a rolling window may take more of the source.
+enum Growth {
+    To(u64),
+    /// Capacity is short right now. Ask again after the next block.
+    Later,
+    /// Read what is admitted, then let a new turn choose.
+    Finish,
+}
+
+/// Why a warming window stopped reading.
+enum Stop {
+    /// The window is complete, or playback needs the capacity.
+    Yield,
+    Controlled,
+    Superseded(&'static str),
+    Source,
+    Publication(Result<bool, CacheError>),
+}
+
+/// A block whose durable write is still running.
+struct Publication {
+    offset: u64,
+    length: u64,
+    source_ms: u128,
+    started: Instant,
+    queued: Instant,
+    task: tokio::task::JoinHandle<Result<bool, CacheError>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AutomaticLane {
     Playback,
@@ -2469,5 +2755,193 @@ mod warming_mode_tests {
         assert!(mode(0, 20) == WarmingMode::Shared(20));
         assert!(mode(25, 40) == WarmingMode::Shared(2));
         assert!(mode(250, 40) == WarmingMode::Held);
+    }
+}
+
+#[cfg(test)]
+mod rolling_tests {
+    use super::*;
+
+    const ITEM: ItemId = ItemId::CONTENT;
+
+    #[test]
+    fn a_rolling_window_grows_in_steps_and_stops_before_the_normal_turn() {
+        let end = 1000 * BLOCK;
+        let window = Rolling::new(ITEM, 64, 10 * BLOCK, end, 1, 0);
+        let first = 74 * BLOCK;
+        assert_eq!(window.target(10 * BLOCK, first), None);
+        assert_eq!(window.target(25 * BLOCK, first), None, "less than one step");
+        assert_eq!(window.target(26 * BLOCK, first), Some(90 * BLOCK));
+        assert_eq!(
+            window.target(190 * BLOCK, 200 * BLOCK),
+            Some(202 * BLOCK),
+            "three windows per burst"
+        );
+        assert_eq!(window.spent(first), 1);
+        assert_eq!(window.spent(first + BLOCK), 2);
+        assert_eq!(window.spent(window.limit), MAX_LEAD_TURNS);
+        // The last turn of a burst gets the window it was admitted with, no more.
+        let last = Rolling::new(ITEM, 64, 0, end, MAX_LEAD_TURNS, 0);
+        assert_eq!(last.limit, 64 * BLOCK);
+        assert_eq!(
+            Rolling::new(ITEM, 64, 0, 70 * BLOCK, 1, 0).limit,
+            70 * BLOCK
+        );
+    }
+
+    #[test]
+    fn a_rolling_window_follows_playback_but_not_a_seek() {
+        let window = || Rolling::new(ITEM, 64, 20 * BLOCK, 1000 * BLOCK, 1, 10 * BLOCK);
+        assert!(window().follows(11 * BLOCK, 30 * BLOCK));
+        assert!(window().follows(31 * BLOCK, 30 * BLOCK), "a brief overtake");
+        assert!(!window().follows(46 * BLOCK, 30 * BLOCK), "outrun");
+        assert!(!window().follows(5 * BLOCK, 30 * BLOCK), "a backward seek");
+        assert!(
+            !window().follows(11 * BLOCK, 140 * BLOCK),
+            "far enough ahead"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bulk_cursor_tests {
+    use super::*;
+    use infinidysk_core::{BlobId, FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
+    use infinidysk_db::Item;
+    use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_vfs::{Delivery, Node, Origin, Playback};
+
+    const SIZE: usize = 256 * 1024;
+
+    #[tokio::test]
+    async fn a_bulk_reader_keeps_its_cursor_without_counting_as_playback() {
+        let root = std::env::temp_dir().join(format!("infinidysk-bulk-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 8, SIZE);
+        let server = infinidysk_testkit::LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let db = Db::connect(&format!("sqlite:{}", root.join("data.sqlite").display()))
+            .await
+            .unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let mut item = Item::child(&content, "file.mkv", ItemKind::NzbFile).unwrap();
+        let id = BlobId::new();
+        item.meta_blob = Some(id);
+        item.size = Some(corpus.data.len() as u64);
+        let meta = FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: corpus
+                    .articles
+                    .iter()
+                    .map(|a| Segment {
+                        id: a.message_id.clone(),
+                        size: u32::try_from(SIZE).unwrap(),
+                        fallbacks: vec![],
+                    })
+                    .collect(),
+                sizes_trusted: true,
+                ..Segments::default()
+            },
+            proof: None,
+        });
+        db.insert(
+            std::slice::from_ref(&item),
+            &[(id, &blob::encode_meta(&meta).unwrap())],
+        )
+        .await
+        .unwrap();
+        let timeout = Duration::from_secs(2);
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            timeout,
+        )
+        .unwrap();
+        let pool = Pool::new(
+            endpoint,
+            PoolConfig {
+                max_connections: 4,
+                pipeline_depth: 4,
+                idle_timeout: timeout,
+                min_connections: 0,
+            },
+            Downloads::new(16),
+        )
+        .unwrap();
+        let vfs = Arc::new(Vfs::new(
+            db.clone(),
+            Arc::new(Client::new([Provider {
+                pool,
+                key: String::new(),
+                name: "loopback".to_owned(),
+                priority: 0,
+                backbone: None,
+            }])),
+            infinidysk_stream::Budget::new(8_000_000),
+            0,
+            "/unused",
+        ));
+        let queue = Queue::load(db, Arc::clone(&vfs)).await.unwrap();
+        let origin = Origin {
+            delivery: Delivery::WebDav,
+            client: "copier".into(),
+            player: None,
+        };
+        let mut reader = vfs
+            .open(&Node::Item(item.clone()), origin)
+            .await
+            .unwrap()
+            .unwrap();
+        let size = item.size.unwrap();
+        reader
+            .seek(std::io::SeekFrom::Start(size / 2))
+            .await
+            .unwrap();
+        reader.read_exact(&mut [0]).await.unwrap();
+        assert_eq!(queue.playback_positions().len(), 1);
+
+        // Forty seconds of a 40 MB/s copy by the same client.
+        {
+            let (now, wall) = (Instant::now(), SystemTime::now());
+            let mut demand = queue.demand.lock().unwrap();
+            for second in 0..=40 {
+                let ago = Duration::from_secs(40 - second);
+                let read = Playback {
+                    id: u64::MAX,
+                    item: item.id,
+                    size,
+                    delivery: Delivery::WebDav,
+                    client: "copier".into(),
+                    player: None,
+                    opened_at: wall - Duration::from_secs(40),
+                    closed_at: None,
+                    served: second * 40_000_000,
+                    native_cache_bytes: 0,
+                    position: 0,
+                };
+                demand.sample(&[read], now.checked_sub(ago).unwrap(), wall - ago);
+            }
+            assert!(demand.bulk("copier", item.id, now));
+            drop(demand);
+        }
+        assert!(
+            queue.playback_positions().is_empty(),
+            "no playback priority"
+        );
+        assert!(
+            !queue.playback_pressure(None, false).0,
+            "warming need not yield"
+        );
+        assert_eq!(
+            queue.cursor(item.id, size).map(|p| p.offset),
+            Some(size / 2 + 1),
+            "its own full-file job still extends from the reader"
+        );
+        drop(reader);
+        drop(queue);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

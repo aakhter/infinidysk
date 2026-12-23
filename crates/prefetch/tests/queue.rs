@@ -1015,8 +1015,13 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
         .unwrap();
     reader.seek(SeekFrom::Start(BLOCK)).await.unwrap();
     reader.read_exact(&mut [0]).await.unwrap();
+    // The daily allowance ends each turn after one window instead of letting it roll.
+    let allow = |blocks| WarmSettings {
+        daily_fill_bytes: blocks * BLOCK,
+        ..settings()
+    };
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !queue.tick_window(&settings()).await.unwrap() {
+        while !queue.tick_window(&allow(16)).await.unwrap() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1042,7 +1047,7 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
     let mut consumed = vec![0; 2 * BLOCK_BYTES - 1];
     reader.read_exact(&mut consumed).await.unwrap();
     assert_eq!(consumed, corpus.data[BLOCK_BYTES + 1..3 * BLOCK_BYTES]);
-    assert!(queue.tick_window(&settings()).await.unwrap());
+    assert!(queue.tick_window(&allow(32)).await.unwrap());
     assert_eq!(
         cache
             .coverage(&vfs.cache_key(&item).await.unwrap())

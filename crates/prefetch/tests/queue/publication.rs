@@ -142,7 +142,7 @@ async fn thin_playback_lead_continues_past_a_competing_block_write() {
     player.read_exact(&mut [0]).await.unwrap();
 
     storage.busy_once.store(true, Ordering::Relaxed);
-    storage.release.add_permits(8);
+    storage.release.add_permits(16);
     assert!(
         tokio::time::timeout(Duration::from_secs(15), queue.tick_window(&settings()))
             .await
@@ -153,12 +153,107 @@ async fn thin_playback_lead_continues_past_a_competing_block_write() {
     let covered = storage.cache.coverage(&key).await.unwrap();
     assert_eq!(
         covered.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
-        [(BLOCK, 2 * BLOCK), (3 * BLOCK, 10 * BLOCK)]
+        [(BLOCK, 2 * BLOCK), (3 * BLOCK, key.size())]
     );
     let status = queue.status().await;
     assert_eq!(status.jobs[0].id, job.id);
     assert_eq!(status.jobs[0].verified_bytes, 0);
     assert!(status.jobs[0].reason.is_none());
+}
+
+/// A lead turn keeps fetching and growing while earlier blocks are still being
+/// written, and stops at a bounded number of simultaneous writes.
+#[tokio::test]
+async fn a_playback_lead_rolls_forward_while_earlier_blocks_are_still_publishing() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, server, _) =
+        fixture_geometry(&t, false, 0, 148, 1024 * 1024, 256).await;
+    let storage = storage(&t, &cache).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let lease = storage.cache.lease(key.clone()).unwrap();
+    assert!(
+        storage
+            .cache
+            .put(
+                &lease,
+                1,
+                Bytes::copy_from_slice(&corpus.data[BLOCK_BYTES..2 * BLOCK_BYTES]),
+            )
+            .await
+            .unwrap()
+    );
+    let mut player = vfs
+        .open(
+            &Node::Item(item),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    player.seek(SeekFrom::Start(BLOCK)).await.unwrap();
+    player.read_exact(&mut [0]).await.unwrap();
+
+    let before = server.body_commands();
+    let turn = tokio::spawn({
+        let queue = Arc::clone(&queue);
+        async move { queue.tick_window(&settings()).await }
+    });
+    // No write may finish yet. The first window is 16 blocks (64 articles); the
+    // turn must go past it and admit three writes.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while storage.writes.load(Ordering::Relaxed) < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("writes run beside each other");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(storage.writes.load(Ordering::Relaxed), 3);
+    assert_eq!(storage.cache.coverage(&key).await.unwrap().len(), 1);
+    assert_eq!(queue.status().await.charged_fill_bytes, 16 * BLOCK);
+
+    // Finish four writes: one quarter of the window. It grows without a new turn.
+    storage.release.add_permits(4);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while queue.status().await.charged_fill_bytes == 16 * BLOCK {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the window rolls forward inside one turn");
+    assert!(!turn.is_finished());
+
+    storage.release.add_permits(64);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .cache
+            .coverage(&key)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.start, r.end))
+            .collect::<Vec<_>>(),
+        [(BLOCK, key.size())]
+    );
+    let status = queue.status().await;
+    assert_eq!(status.charged_fill_bytes, key.size() - 2 * BLOCK);
+    assert!(server.body_commands() - before >= 35 * 4);
+    assert_eq!(status.jobs[0].verified_bytes, 0);
 }
 
 #[tokio::test]

@@ -2017,6 +2017,15 @@ async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
 
 #[tokio::test]
 async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
+    trickling_head(false).await;
+}
+
+#[tokio::test]
+async fn shared_warming_recovers_a_trickling_head_with_spare_capacity() {
+    trickling_head(true).await;
+}
+
+async fn trickling_head(warming: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -2027,7 +2036,7 @@ async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
     let seg0_id = corpus.articles[0].message_id.clone();
     let seg0_requests = Arc::new(AtomicUsize::new(0));
 
-    // One provider with 2 connections: the first request for segment 0 trickles bytes
+    // One provider with spare connections: the first request for segment 0 trickles bytes
     // every 50 ms (~2.5 s total, keeping `v.quiet` well below MIN_TRANSFER_STALL = 1 s),
     // while later segments and the rescue hedge for segment 0 finish immediately.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2075,6 +2084,7 @@ async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
         }
     });
 
+    let connections = if warming { 6 } else { 2 };
     let downloads = Downloads::new(16);
     let pool = Pool::new(
         Endpoint::new(
@@ -2086,7 +2096,7 @@ async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
         )
         .unwrap(),
         PoolConfig {
-            max_connections: 2,
+            max_connections: connections,
             pipeline_depth: 2,
             idle_timeout: Duration::from_secs(60),
             min_connections: 0,
@@ -2094,7 +2104,7 @@ async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
         downloads,
     )
     .unwrap();
-    pool.prewarm(2).await;
+    pool.prewarm(connections).await;
 
     let client = Arc::new(Client::new([Provider {
         pool,
@@ -2120,6 +2130,12 @@ async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
         .with_prewarm(false)
         .with_trace(Arc::clone(&trace));
 
+    if warming {
+        reader = reader
+            .with_cache(Arc::new(Cache::new(true, 32_000_000)))
+            .with_warming_window(4);
+    }
+
     let mut out = vec![0u8; SIZE];
     tokio::time::timeout(Duration::from_millis(1500), reader.read_exact(&mut out))
         .await
@@ -2140,6 +2156,15 @@ async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
 
 #[tokio::test]
 async fn bandwidth_paced_head_is_not_hedged_as_slow_outlier() {
+    paced_head(false).await;
+}
+
+#[tokio::test]
+async fn shared_warming_respects_local_bandwidth_pacing() {
+    paced_head(true).await;
+}
+
+async fn paced_head(warming: bool) {
     use infinidysk_nntp::Bandwidth;
 
     // Exceeds the 128 KiB NNTP read buffer so `fill_timed()` enters `pay()` mid-body,
@@ -2205,6 +2230,10 @@ async fn bandwidth_paced_head_is_not_hedged_as_slow_outlier() {
         .with_prewarm(false)
         .with_cache(cache)
         .with_trace(Arc::clone(&trace));
+
+    if warming {
+        reader = reader.with_warming_window(2);
+    }
 
     let started = std::time::Instant::now();
     let mut out = vec![0u8; SIZE];

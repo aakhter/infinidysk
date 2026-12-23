@@ -1628,11 +1628,13 @@ impl SegmentReader {
             connection: view.and_then(|v| v.connection),
         };
         // A delayed article can hold every later complete block behind it.
-        // Race only a silent wire request with evidence of later progress.
+        // A trickling body can also block publication indefinitely. Use the
+        // same unpaced wire clock as playback, but require spare capacity
+        // and a later completion even for a completely silent warm head.
         // A failed duplicate leaves the original in charge of fault reporting.
         let rescue = if shared_warm {
             later_finished
-                && is_due
+                && (is_due || slow_outlier)
                 && can_use_spare
                 && !pacing
                 && self.client.shared_warming_window(1) != 0
@@ -1715,10 +1717,10 @@ impl SegmentReader {
         }
         let at = if let Some(after) = self.hedge_after.filter(|&after| now < after) {
             after
-        } else if ineligible || is_due {
+        } else if ineligible || is_due || slow_outlier {
             now + HEDGE_RECHECK
         } else {
-            let wait_for = if !shared_warm && later_finished && !pacing {
+            let wait_for = if later_finished && !pacing {
                 threshold
                     .saturating_sub(stalled_for)
                     .min(delay.saturating_sub(wire_elapsed))

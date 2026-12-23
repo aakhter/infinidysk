@@ -66,6 +66,13 @@ impl Db {
         let row: Option<Attempt> = on!(self,pool=>sqlx::query_as(sql).bind(item.0).bind(source.as_slice()).fetch_optional(pool).await?);
         row.map(Attempt::validate).transpose()
     }
+    pub async fn latest_repair_attempt(&self, item: ItemId) -> Result<Option<Attempt>, Error> {
+        let sql = "SELECT id,item_id,source,state,priority,next_attempt,updated_at,revision,payload \
+                   FROM par2_attempts WHERE item_id=$1 ORDER BY updated_at DESC,id DESC LIMIT 1";
+        let row: Option<Attempt> =
+            on!(self,pool=>sqlx::query_as(sql).bind(item.0).fetch_optional(pool).await?);
+        row.map(Attempt::validate).transpose()
+    }
     /// Idempotent admission. Capacity affects new work, never the readback of an
     /// accepted intent. The singleton row serializes count/eviction on both backends.
     pub async fn enqueue_repair_attempt(

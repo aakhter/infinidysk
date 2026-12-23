@@ -657,6 +657,16 @@ function Attention() {
                             : t("health.attention.requested_replacement", { time: ago(file.requested.at) })}
                         </div>
                       )}
+                      {file.par2_attempt?.reason && (
+                        <div className="text-muted-foreground text-xs whitespace-normal break-words">
+                          <span lang="en">{file.par2_attempt.reason}</span>
+                          {file.par2_attempt.retry_after != null && file.par2_attempt.retry_after > Date.now() && (
+                            <span> {t("health.attention.par2_retry_after", {
+                              time: stamp(file.par2_attempt.retry_after),
+                            })}</span>
+                          )}
+                        </div>
+                      )}
                       {file.reason != null ? (
                         file.reason && (
                           <div lang="en" className="text-muted-foreground text-xs whitespace-normal">

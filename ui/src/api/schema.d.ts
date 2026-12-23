@@ -2951,6 +2951,7 @@ export interface components {
             item_id: string;
             latest?: components["schemas"]["HealthCheckView"] | null;
             name: string;
+            par2_attempt?: components["schemas"]["Par2Attempt"] | null;
             path: string;
             /**
              * @description Why automatic repair gave up: the message of the newest check that moved the file
@@ -5821,7 +5822,14 @@ export interface components {
             /** Format: int64 */
             patch_bytes: number;
             reason?: string | null;
+            /**
+             * Format: int64
+             * @description Earliest new attempt for unchanged damage and settings after a terminal failure.
+             */
+            retry_after?: number | null;
             state: string;
+            /** Format: int32 */
+            timeouts: number;
             /** Format: int64 */
             updated_at: number;
             urgent: boolean;
@@ -5940,6 +5948,7 @@ export interface components {
         Par2Status: {
             coverage?: components["schemas"]["RepairCoverage"] | null;
             enabled: boolean;
+            fork_attempt?: components["schemas"]["Par2Attempt"] | null;
             /**
              * @description A saved repair still waits for the FUSE mount to refresh, even when
              *     `repair` is absent because its coverage is stale. Repairs wait for it.

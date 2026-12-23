@@ -754,6 +754,7 @@
       "last_check": "Last check: <message>{{message}}</message>",
       "loading_page_one": "{{count, number}} file · loading page {{page, number}}",
       "loading_page_other": "{{count, number}} files · loading page {{page, number}}",
+      "par2_retry_after": "An unchanged source can be retried after {{time}}.",
       "recheck": "Re-check",
       "recheck_health": "Re-check health",
       "remove": "Remove deletes the file.",

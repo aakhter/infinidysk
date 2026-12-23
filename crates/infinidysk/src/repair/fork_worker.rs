@@ -146,9 +146,76 @@ pub struct Summary {
     pub updated_at: i64,
     pub attempts: u32,
     pub reason: Option<String>,
+    pub timeouts: u32,
+    /// Earliest new attempt for unchanged damage and settings after a terminal failure.
+    pub retry_after: Option<i64>,
     pub patch_articles: usize,
     pub patch_bytes: u64,
 }
+fn unsupported_reason(error: &par2::Error) -> Option<&'static str> {
+    match error {
+        par2::Error::Binding => Some("PAR2 metadata did not match the source"),
+        par2::Error::Budget
+        | par2::Error::Recovery(infinidysk_par2::fork_repair::Error::Budget) => {
+            Some("PAR2 repair exceeded its resource budget")
+        }
+        par2::Error::Recovery(_) => Some("PAR2 recovery data could not repair the source"),
+        _ => None,
+    }
+}
+
+impl Summary {
+    fn from_attempt(row: Attempt) -> anyhow::Result<Self> {
+        let data = Payload::load(&row)?;
+        let retry_after = (matches!(row.state.as_str(), "unsupported" | "limit")
+            && data.reason.as_deref() != Some("source has no imported PAR2 proof"))
+        .then_some(row.next_attempt);
+        Ok(Self {
+            id: row.id,
+            item: row.item_id,
+            state: row.state,
+            urgent: row.priority == 0,
+            next_attempt: row.next_attempt,
+            updated_at: row.updated_at,
+            attempts: data.attempts,
+            reason: data.reason,
+            timeouts: data.timeouts,
+            retry_after,
+            patch_articles: data.manifest.len(),
+            patch_bytes: data.manifest.iter().map(|r| r.length).sum(),
+        })
+    }
+}
+
+/// Report the current source's attempt. An earlier source can only be reported
+/// as superseded, even before the worker retires its journal row.
+pub(crate) async fn file_attempt(db: &Db, item: ItemId) -> anyhow::Result<Option<Summary>> {
+    let Some(latest) = db.latest_repair_attempt(item).await? else {
+        return Ok(None);
+    };
+    if let Some(scope) = source::scope(db, item).await? {
+        if latest.source == scope.digest {
+            return Summary::from_attempt(latest).map(Some);
+        }
+        if let Some(current) = db.repair_attempt(item, &scope.digest).await? {
+            return Summary::from_attempt(current).map(Some);
+        }
+    }
+    let mut summary = Summary::from_attempt(latest)?;
+    summary.state = "superseded".into();
+    summary.retry_after = None;
+    summary.reason = Some("PAR2 attempt belongs to an earlier repair source".into());
+    Ok(Some(summary))
+}
+
+pub(crate) fn attempt_api_error(_error: anyhow::Error) -> crate::admin::Fail {
+    tracing::warn!(
+        reason = "local PAR2 attempt could not be read",
+        "could not read PAR2 status"
+    );
+    crate::admin::Fail::Internal
+}
+
 type Busy = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct Worker {
     db: Db,
@@ -193,21 +260,7 @@ impl Worker {
             .repair_attempts(128)
             .await?
             .into_iter()
-            .map(|row| {
-                let data = Payload::load(&row)?;
-                Ok(Summary {
-                    id: row.id,
-                    item: row.item_id,
-                    state: row.state,
-                    urgent: row.priority == 0,
-                    next_attempt: row.next_attempt,
-                    updated_at: row.updated_at,
-                    attempts: data.attempts,
-                    reason: data.reason,
-                    patch_articles: data.manifest.len(),
-                    patch_bytes: data.manifest.iter().map(|r| r.length).sum(),
-                })
-            })
+            .map(Summary::from_attempt)
             .collect()
     }
     /// Health callers already own write admission. This only queues/observes data.
@@ -725,17 +778,13 @@ impl Worker {
                 )
                 .await
             }
-            Err(par2::Error::Binding | par2::Error::Budget | par2::Error::Recovery(_)) => {
-                self.disposition(
-                    &row,
-                    "unsupported",
-                    "PAR2 source binding or resource policy cannot safely repair this source",
-                    now_ms() + settings.cooldown(),
-                )
-                .await
-            }
             Err(par2::Error::Cancelled) => Ok(false),
             Err(error) => {
+                if let Some(reason) = unsupported_reason(&error) {
+                    return self
+                        .disposition(&row, "unsupported", reason, now_ms() + settings.cooldown())
+                        .await;
+                }
                 let timeout = matches!(
                     &error,
                     par2::Error::DiscoveryTimeout
@@ -743,13 +792,9 @@ impl Worker {
                         | par2::Error::AttemptTimeout
                 );
                 let reason = match error {
-                    par2::Error::DiscoveryTimeout => {
-                        "PAR2 metadata and prefix binding timed out; retry retained"
-                    }
-                    par2::Error::GeometryTimeout => {
-                        "PAR2 article geometry verification timed out; retry retained"
-                    }
-                    par2::Error::AttemptTimeout => "Whole PAR2 attempt timed out; retry retained",
+                    par2::Error::DiscoveryTimeout => "PAR2 metadata and prefix binding timed out",
+                    par2::Error::GeometryTimeout => "PAR2 article geometry verification timed out",
+                    par2::Error::AttemptTimeout => "Whole PAR2 attempt timed out",
                     par2::Error::Scratch(_) | par2::Error::ScratchCapacity => {
                         "Temporary PAR2 storage unavailable; retry retained"
                     }
@@ -769,14 +814,20 @@ impl Worker {
                             .disposition_with_timeouts(
                                 &row,
                                 "unsupported",
-                                "PAR2 repair timed out repeatedly; replacement may proceed",
+                                &format!("{reason}; timeout limit reached"),
                                 now_ms() + settings.cooldown(),
                                 Some(timeouts),
                             )
                             .await;
                     }
                     return self
-                        .disposition_with_timeouts(&row, "deferred", reason, next, Some(timeouts))
+                        .disposition_with_timeouts(
+                            &row,
+                            "deferred",
+                            &format!("{reason}; retry retained"),
+                            next,
+                            Some(timeouts),
+                        )
                         .await;
                 }
                 // A transient failure does not erase the timeouts already spent.
@@ -933,7 +984,115 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::timeouts_exhausted;
+    use super::{
+        Attempt, Summary, file_attempt, par2, source, timeouts_exhausted, unsupported_reason,
+    };
+    use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, NzbFile, Segments, blob};
+    use infinidysk_db::{Db, Item};
+    use uuid::Uuid;
+
+    #[test]
+    fn unsupported_attempts_report_the_failure_class() {
+        let recovery = infinidysk_par2::fork_repair::Error::Recovery;
+        assert_eq!(
+            unsupported_reason(&par2::Error::Binding),
+            Some("PAR2 metadata did not match the source")
+        );
+        assert_eq!(
+            unsupported_reason(&par2::Error::Budget),
+            Some("PAR2 repair exceeded its resource budget")
+        );
+        assert_eq!(
+            unsupported_reason(&par2::Error::Recovery(recovery)),
+            Some("PAR2 recovery data could not repair the source")
+        );
+        assert_eq!(unsupported_reason(&par2::Error::DiscoveryTimeout), None);
+    }
+
+    #[test]
+    fn old_attempt_without_timeout_count_keeps_its_generic_reason() {
+        let payload = serde_json::json!({
+            "version": 1,
+            "faults": vec![0_u8; 32],
+            "policy": {},
+            "attempts": 4,
+            "run": Uuid::nil(),
+            "phase": "running",
+            "reason": "PAR2 source binding or resource policy cannot safely repair this source",
+            "manifest": [],
+        });
+        let summary = Summary::from_attempt(Attempt {
+            id: Uuid::new_v4(),
+            item_id: Uuid::new_v4(),
+            source: vec![0; 32],
+            state: "unsupported".into(),
+            priority: 1,
+            next_attempt: 50,
+            updated_at: 20,
+            revision: 1,
+            payload: payload.to_string(),
+        })
+        .expect("version one attempt is still readable");
+        assert_eq!(summary.timeouts, 0);
+        assert_eq!(summary.retry_after, Some(50));
+        assert_eq!(summary.reason.as_deref(), payload["reason"].as_str());
+    }
+    #[tokio::test]
+    async fn an_attempt_for_old_metadata_is_superseded() {
+        let db = Db::connect("sqlite::memory:").await.expect("db");
+        let root = db.item(ItemId::CONTENT).await.expect("root").expect("item");
+        let mut item = Item::child(&root, "fixture.mkv", ItemKind::NzbFile).expect("file");
+        let meta = BlobId::new();
+        item.meta_blob = Some(meta);
+        let raw = blob::encode_meta(&FileMeta::Nzb(NzbFile {
+            segments: Segments::default(),
+            proof: None,
+        }))
+        .expect("metadata");
+        db.insert(std::slice::from_ref(&item), &[(meta, &raw)])
+            .await
+            .expect("insert");
+        let current = source::scope(&db, item.id)
+            .await
+            .expect("source")
+            .expect("metadata available")
+            .digest;
+        let mut previous = current;
+        previous[0] ^= 1;
+        let payload = serde_json::json!({
+            "version": 1,
+            "faults": vec![0_u8; 32],
+            "policy": {},
+            "attempts": 1,
+            "run": Uuid::nil(),
+            "phase": "running",
+            "reason": "previous attempt",
+            "manifest": [],
+        })
+        .to_string();
+        db.enqueue_repair_attempt(item.id, &previous, 1, 10, &payload)
+            .await
+            .expect("enqueue")
+            .expect("previous attempt");
+        let old = file_attempt(&db, item.id)
+            .await
+            .expect("lookup")
+            .expect("attempt");
+        assert_eq!(old.state, "superseded");
+        assert_eq!(old.retry_after, None);
+        let new = db
+            .enqueue_repair_attempt(item.id, &current, 1, 5, &payload)
+            .await
+            .expect("enqueue")
+            .expect("current attempt");
+        let view = file_attempt(&db, item.id)
+            .await
+            .expect("lookup")
+            .expect("attempt");
+        assert_eq!(view.state, "queued");
+        assert_eq!(view.id, new.id);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn foreground_pauses_preserve_the_active_time_budget() {
         use super::Pause;

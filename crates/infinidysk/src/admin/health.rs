@@ -213,6 +213,8 @@ pub struct ActionNeededFile {
     /// Why automatic repair gave up: the message of the newest check that moved the file
     /// here. `null` once that check is older than the 30 days history keeps.
     reason: Option<String>,
+    /// The most recent relevant fork PAR2 attempt.
+    par2_attempt: Option<crate::repair::fork_worker::Summary>,
     /// The newest check, which may be a later routine one.
     latest: Option<HealthCheckView>,
     /// What you last asked for this file from the Health page, when the file came back
@@ -273,22 +275,25 @@ pub(super) async fn get_action_needed(
         .db()
         .action_needed(i64::from(limit), i64::from(offset))
         .await?;
+    let mut files = Vec::with_capacity(list.files.len());
+    for f in list.files {
+        files.push(ActionNeededFile {
+            item_id: f.item.id.0,
+            category: files::category(&f.item.path),
+            size_bytes: f.item.size.unwrap_or(0),
+            added: f.item.created_at,
+            reason: f.reason,
+            par2_attempt: crate::repair::fork_worker::file_attempt(admin.queue.db(), f.item.id)
+                .await
+                .map_err(crate::repair::fork_worker::attempt_api_error)?,
+            latest: f.latest.map(Into::into),
+            requested: f.requested.map(Into::into),
+            name: f.item.name,
+            path: f.item.path,
+        });
+    }
     Ok(Json(ActionNeededPage {
-        files: list
-            .files
-            .into_iter()
-            .map(|f| ActionNeededFile {
-                item_id: f.item.id.0,
-                category: files::category(&f.item.path),
-                size_bytes: f.item.size.unwrap_or(0),
-                added: f.item.created_at,
-                reason: f.reason,
-                latest: f.latest.map(Into::into),
-                requested: f.requested.map(Into::into),
-                name: f.item.name,
-                path: f.item.path,
-            })
-            .collect(),
+        files,
         total: list.total,
         in_progress: list.in_progress,
     }))

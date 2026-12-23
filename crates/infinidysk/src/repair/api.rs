@@ -115,6 +115,7 @@ pub struct Par2Status {
     enabled: bool,
     repair: Option<Par2Job>,
     verification: Option<Par2Job>,
+    fork_attempt: Option<super::fork_worker::Summary>,
     /// A saved repair still waits for the FUSE mount to refresh, even when
     /// `repair` is absent because its coverage is stale. Repairs wait for it.
     refresh_pending: bool,
@@ -176,6 +177,9 @@ pub(super) async fn par2_status(
             .await?
             .map(|job| job_status(vfs, job)),
         verification: db.par2_result(owner, true).await?.map(Into::into),
+        fork_attempt: super::fork_worker::file_attempt(db, item.id)
+            .await
+            .map_err(super::fork_worker::attempt_api_error)?,
         refresh_pending: nzb.is_some_and(|nzb| vfs.repair_refresh_pending(nzb)),
         coverage: coverage::file_coverage(db, &item).await,
     })

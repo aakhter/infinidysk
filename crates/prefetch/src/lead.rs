@@ -10,7 +10,7 @@ const RATE: u64 = 12_500_000;
 const MINIMUM_MS: u64 = 600_000;
 const RETAIN_MS: i64 = 120_000;
 const CHECK_MS: i64 = 5_000;
-const LOOKAHEAD: u64 = 64 * BLOCK;
+pub(super) const LOOKAHEAD: u64 = 64 * BLOCK;
 // A cold playback reader can consume the next block before a separate warming
 // reader has fetched and published it. Give warming space to finish its write.
 const PLAYBACK_RUNWAY: u64 = 4 * BLOCK;

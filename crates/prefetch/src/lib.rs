@@ -41,10 +41,11 @@ const SHARED_WARM_BLOCKS: u64 = 4;
 const LEAD_WARM_ARTICLES: usize = 32;
 const EXPANDED_LEAD_WARM_ARTICLES: usize = 64;
 const EXPANDED_LEAD_WARM_BLOCKS: u64 = 16;
-// A full-file job can use the idle reader's 128-article ceiling when
-// playback has room. Bound each turn so other jobs still get a share.
-const MAX_LEAD_WARM_ARTICLES: usize = 128;
-const MAX_LEAD_WARM_BLOCKS: u64 = 32;
+// The shared provider budget bounds article concurrency. Bound the byte
+// range separately so the largest turn fits one playback lookahead.
+const LARGE_LEAD_WARM_ARTICLES: usize = 128;
+const LARGE_LEAD_WARM_BLOCKS: u64 = 32;
+const MAX_LEAD_WARM_BLOCKS: u64 = lead::LOOKAHEAD / BLOCK;
 const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
@@ -1353,7 +1354,7 @@ impl Queue {
         let mode = if serving_lead && matches!(mode, WarmingMode::Shared(_)) {
             self.warming_mode_with_ceiling(
                 if full_file {
-                    MAX_LEAD_WARM_ARTICLES
+                    usize::MAX
                 } else {
                     EXPANDED_LEAD_WARM_ARTICLES
                 },
@@ -1365,8 +1366,10 @@ impl Queue {
         let (shared_window, blocks) = match mode {
             WarmingMode::Held => return Ok(false),
             WarmingMode::Shared(window) => {
-                let limit = if window > EXPANDED_LEAD_WARM_ARTICLES {
+                let limit = if window > LARGE_LEAD_WARM_ARTICLES {
                     MAX_LEAD_WARM_BLOCKS
+                } else if window > EXPANDED_LEAD_WARM_ARTICLES {
+                    LARGE_LEAD_WARM_BLOCKS
                 } else if window > LEAD_WARM_ARTICLES {
                     EXPANDED_LEAD_WARM_BLOCKS
                 } else if window > SHARED_WARM_ARTICLES {
@@ -2456,14 +2459,11 @@ mod warming_mode_tests {
     #[test]
     fn larger_lead_window_respects_waits_and_provider_capacity() {
         let mode = |ms, slots| {
-            WarmingMode::for_playback(
-                true,
-                Some(Duration::from_millis(ms)),
-                MAX_LEAD_WARM_ARTICLES,
-                |n| n.min(slots),
-            )
+            WarmingMode::for_playback(true, Some(Duration::from_millis(ms)), usize::MAX, |n| {
+                n.min(slots)
+            })
         };
-        assert!(mode(0, 200) == WarmingMode::Shared(128));
+        assert!(mode(0, 370) == WarmingMode::Shared(370));
         assert!(mode(0, 100) == WarmingMode::Shared(100));
         assert!(mode(0, 40) == WarmingMode::Shared(40));
         assert!(mode(0, 20) == WarmingMode::Shared(20));

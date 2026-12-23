@@ -2110,8 +2110,17 @@ mod tests {
     use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
     use tokio_util::sync::CancellationToken;
 
-    #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
     fn provider(server: &LoopbackServer, downloads: &Arc<Downloads>) -> Provider {
+        provider_with_capacity(server, downloads, 2, 1)
+    }
+
+    #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
+    fn provider_with_capacity(
+        server: &LoopbackServer,
+        downloads: &Arc<Downloads>,
+        connections: usize,
+        depth: usize,
+    ) -> Provider {
         let port = server.addr().port();
         let endpoint = Endpoint::new(
             "127.0.0.1",
@@ -2122,8 +2131,8 @@ mod tests {
         )
         .unwrap();
         let config = PoolConfig {
-            max_connections: 2,
-            pipeline_depth: 1,
+            max_connections: connections,
+            pipeline_depth: depth,
             idle_timeout: Duration::from_secs(5),
             min_connections: 0,
         };
@@ -2563,6 +2572,89 @@ mod tests {
             result.err()
         );
         assert_eq!(bad.body_commands(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_warming_combines_available_pools_and_excludes_fallbacks() {
+        let server = LoopbackServer::start(Vec::new()).await.unwrap();
+        let downloads = Downloads::new(1680);
+        let mut fallback = provider_with_capacity(&server, &downloads, 90, 4);
+        fallback.priority = 1;
+        let client = Client::new(
+            [45, 90, 90, 90, 60]
+                .map(|n| provider_with_capacity(&server, &downloads, n, 4))
+                .into_iter()
+                .chain([fallback]),
+        );
+        // Each pool reserves one connection. The shared budget has ample room.
+        assert_eq!(client.shared_warming_window(512), 370);
+        assert_eq!(client.shared_warming_window(128), 128);
+        let entries = client.snapshot();
+        let _held = entries[0]
+            .provider
+            .pool
+            .admission()
+            .acquire(crate::downloads::Request::Background, 44 * 4)
+            .await
+            .unwrap();
+        assert_eq!(client.shared_warming_window(512), 326);
+    }
+
+    #[tokio::test]
+    async fn shared_warming_fills_both_pools_while_replies_are_still_in_flight() {
+        let corpus = Corpus::generate(1025, 9, 1024);
+        let (left, left_gates) = LoopbackServer::start_gated_many(corpus.articles.clone(), 9)
+            .await
+            .unwrap();
+        let (right, right_gates) = LoopbackServer::start_gated_many(corpus.articles.clone(), 9)
+            .await
+            .unwrap();
+        let downloads = Downloads::new(12);
+        let client = Arc::new(Client::new([
+            provider_with_capacity(&left, &downloads, 4, 1),
+            provider_with_capacity(&right, &downloads, 8, 1),
+        ]));
+        let window = client.shared_warming_window(128);
+        assert_eq!(window, 9);
+        let mut requests = tokio::task::JoinSet::new();
+        for article in corpus.articles.iter().take(window) {
+            let client = client.clone();
+            let id = article.message_id.clone();
+            requests.spawn(async move { client.body(&id, Workload::Warm, None).await });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while left.body_commands() + right.body_commands() < window {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(left.body_commands() > 0 && right.body_commands() > 0);
+        assert_eq!(downloads.available_permits(), 3);
+        for gate in left_gates.iter().chain(&right_gates) {
+            gate.release();
+        }
+        while let Some(result) = requests.join_next().await {
+            assert_eq!(result.unwrap().unwrap().data.len(), 1024);
+        }
+    }
+
+    #[tokio::test]
+    async fn warming_counts_each_download_budget_once_and_reserves_the_heaviest_article() {
+        let server = LoopbackServer::start(Vec::new()).await.unwrap();
+        let shared = Downloads::new(24);
+        let independent = Downloads::new(6);
+        let client = Client::new([
+            provider_with_capacity(&server, &shared, 16, 1),
+            provider_with_capacity(&server, &shared, 16, 4),
+            provider_with_capacity(&server, &independent, 10, 1),
+        ]);
+        assert_eq!(client.shared_warming_window(128), 5 + 5);
+        let _held = shared
+            .acquire(crate::downloads::Request::Background, 20)
+            .await
+            .unwrap();
+        assert_eq!(client.shared_warming_window(128), 5);
     }
 
     #[tokio::test]
@@ -5168,7 +5260,7 @@ struct WarmingCapacity {
     free: usize,
     held: usize,
     pressured: bool,
-    spare_permits: Option<usize>,
+    spare_articles: usize,
 }
 
 fn warm_target(floor: usize, held: usize, total: usize, free: usize, pressure: bool) -> usize {
@@ -5382,12 +5474,12 @@ impl Client {
         // must not close admission while the playback reserve is available.
         let capacity = self.warming_capacity(PermitLane::Blocking);
         let reserve = capacity.total.div_ceil(4);
-        let slots = capacity.spare_permits.unwrap_or_default();
-        if capacity.pressured || capacity.free < reserve || slots <= 1 {
+        let slots = capacity.spare_articles;
+        if capacity.pressured || capacity.free < reserve || slots == 0 {
             return 0;
         }
         let provider_window = (capacity.free - reserve).saturating_add(capacity.held);
-        let permit_window = (slots - 1).saturating_add(capacity.held);
+        let permit_window = slots.saturating_add(capacity.held);
         ceiling.min(provider_window).min(permit_window)
     }
 
@@ -5401,18 +5493,15 @@ impl Client {
 
     fn warming_capacity(&self, pressure_lane: PermitLane) -> WarmingCapacity {
         let providers = self.snapshot();
-        let available = |e: &&Entry| !e.provider.pool.exhausted() && !e.breaker.is_open();
-        let level = providers
-            .iter()
-            .filter(available)
-            .map(|e| e.provider.priority)
-            .min();
+        let mut active = Self::active_level(&providers);
         let mut capacity = WarmingCapacity::default();
-        for entry in providers
-            .iter()
-            .filter(available)
-            .filter(|e| Some(e.provider.priority) == level)
-        {
+        // An article may cost a full pipeline. Charge deeper pools first so
+        // a mix of depths cannot overcommit a shared budget.
+        let mut remaining = HashMap::new();
+        if pressure_lane == PermitLane::Blocking {
+            active.sort_unstable_by_key(|e| std::cmp::Reverse(e.provider.pool.pipeline_depth()));
+        }
+        for entry in active {
             let pool = &entry.provider.pool;
             let limit = pool.max_connections() * pool.pipeline_depth();
             let busy = pool.busy();
@@ -5423,9 +5512,22 @@ impl Client {
             capacity.free = capacity.free.saturating_add(limit.saturating_sub(busy));
             capacity.held = capacity.held.saturating_add(warm);
             capacity.pressured |= waiting;
-            let slots = entry.provider.pool.free_permits() / entry.provider.pool.pipeline_depth();
-            capacity.spare_permits =
-                Some(capacity.spare_permits.map_or(slots, |free| free.min(slots)));
+            if pressure_lane == PermitLane::Blocking {
+                let depth = pool.pipeline_depth();
+                let local = pool.background_free_permits() / depth;
+                let downloads = pool.downloads();
+                // Keep one maximum-weight foreground request per independent
+                // budget. Count that budget once, even across several pools.
+                let permits = remaining.entry(Arc::as_ptr(downloads)).or_insert_with(|| {
+                    downloads
+                        .available_permits()
+                        .saturating_sub(depth)
+                        .min(downloads.background_available_permits())
+                });
+                let articles = local.min(*permits / depth);
+                *permits -= articles * depth;
+                capacity.spare_articles = capacity.spare_articles.saturating_add(articles);
+            }
         }
         capacity
     }

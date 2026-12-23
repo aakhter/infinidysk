@@ -117,7 +117,8 @@ macro_rules! history_filter {
              AND ($3 IS NULL \
                   OR (CASE WHEN h.status = 1 AND i.id IS NOT NULL THEN 1 ELSE 2 END) = $3) \
              AND ($4 IS NULL OR h.created_at >= $4 OR h.status <> 2) \
-             AND ($5 IS NULL OR h.created_at > $5)",
+             AND ($5 IS NULL OR h.created_at > $5) \
+             AND (NOT $6 OR lower(h.category) NOT LIKE 'infinidysk-stage-%')",
             $extra
         )
     };
@@ -247,6 +248,22 @@ impl Db {
         &self,
         q: &HistoryQuery<'_>,
     ) -> Result<(Vec<(HistoryEntry, Option<String>)>, u64), Error> {
+        self.history_page_filtered(q, false).await
+    }
+
+    /// Internal staged downloads must never appear as Arr's completed SAB jobs.
+    pub async fn sab_history_page(
+        &self,
+        q: &HistoryQuery<'_>,
+    ) -> Result<(Vec<(HistoryEntry, Option<String>)>, u64), Error> {
+        self.history_page_filtered(q, true).await
+    }
+
+    async fn history_page_filtered(
+        &self,
+        q: &HistoryQuery<'_>,
+        sab_only: bool,
+    ) -> Result<(Vec<(HistoryEntry, Option<String>)>, u64), Error> {
         macro_rules! select {
             ($extra:literal) => {
                 concat!(
@@ -265,12 +282,13 @@ impl Db {
             let mut rows: Vec<HistoryListRow> = Vec::with_capacity(ids.len());
             on!(self, pool => for id in ids {
                 rows.extend(
-                    sqlx::query_as(select!(" AND h.id = $6"))
+                    sqlx::query_as(select!(" AND h.id = $7"))
                         .bind(q.category)
                         .bind(search.as_deref())
                         .bind(status)
                         .bind(q.failed_since)
                         .bind(q.finished_after)
+                        .bind(sab_only)
                         .bind(id.0)
                         .fetch_optional(pool)
                         .await?,
@@ -283,7 +301,7 @@ impl Db {
             let rows = rows.into_iter().skip(q.offset).take(limit).collect();
             (rows, total)
         } else {
-            let page = select!(" ORDER BY h.created_at DESC, h.id LIMIT $6 OFFSET $7");
+            let page = select!(" ORDER BY h.created_at DESC, h.id LIMIT $7 OFFSET $8");
             let count = concat!("SELECT COUNT(*) ", history_filter!(""));
             let (rows, total): (Vec<HistoryListRow>, i64) = on!(self, pool => {
                 let rows = sqlx::query_as(page)
@@ -292,6 +310,7 @@ impl Db {
                     .bind(status)
                     .bind(q.failed_since)
                     .bind(q.finished_after)
+                        .bind(sab_only)
                     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
                     .bind(i64::try_from(q.offset).unwrap_or(i64::MAX))
                     .fetch_all(pool)
@@ -302,6 +321,7 @@ impl Db {
                     .bind(status)
                     .bind(q.failed_since)
                     .bind(q.finished_after)
+                        .bind(sab_only)
                     .fetch_one(pool)
                     .await?;
                 (rows, total)
@@ -315,6 +335,14 @@ impl Db {
         Ok((rows, total))
     }
 
+    pub async fn is_staged_download(&self, id: JobId) -> Result<bool, Error> {
+        let sql = "SELECT id FROM queue WHERE id=$1 AND lower(category) LIKE 'infinidysk-stage-%' \
+                   UNION ALL SELECT id FROM history WHERE id=$1 AND lower(category) LIKE 'infinidysk-stage-%' LIMIT 1";
+        let row: Option<Uuid> =
+            on!(self,pool=>sqlx::query_scalar(sql).bind(id.0).fetch_optional(pool).await?);
+        Ok(row.is_some())
+    }
+
     /// Ids of every finished job, or only of those that failed.
     pub async fn history_ids(&self, failed_only: bool) -> Result<Vec<JobId>, Error> {
         let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
@@ -323,6 +351,13 @@ impl Db {
         .bind(failed_only)
         .fetch_all(pool)
         .await?);
+        Ok(ids.into_iter().map(JobId).collect())
+    }
+
+    pub async fn sab_history_ids(&self, failed_only: bool) -> Result<Vec<JobId>, Error> {
+        let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
+            "SELECT id FROM history WHERE (status = 2 OR NOT $1) AND lower(category) NOT LIKE 'infinidysk-stage-%'",
+        ).bind(failed_only).fetch_all(pool).await?);
         Ok(ids.into_iter().map(JobId).collect())
     }
 

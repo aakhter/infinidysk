@@ -49,6 +49,11 @@ pub(crate) async fn inspect(db: &infinidysk_db::Db, id: Uuid) -> Result<Option<S
     Ok(Some(from_row(id, &row)))
 }
 pub(crate) fn from_row(id: Uuid, row: &infinidysk_db::RegrabIntent) -> Status {
+    if row.is_staged()
+        && let Some(view) = crate::staged_replacement::status(id, row)
+    {
+        return view;
+    }
     match serde_json::from_str::<Saved>(&row.payload) {
         Ok(saved) => Status {
             item: id,
@@ -89,6 +94,9 @@ pub(crate) fn from_row(id: Uuid, row: &infinidysk_db::RegrabIntent) -> Status {
 }
 
 pub(crate) fn replacement_path(row: &infinidysk_db::RegrabIntent) -> Option<String> {
+    if row.is_staged() {
+        return crate::staged_replacement::replacement_path(row);
+    }
     let saved: Saved = serde_json::from_str(&row.payload).ok()?;
     (row.terminal && saved.progress.version == 1 && saved.progress.terminal())
         .then(|| saved.progress.owner.file_path().to_owned())
@@ -114,6 +122,16 @@ pub async fn control(
     Path(id): Path<Uuid>,
     Json(request): Json<Control>,
 ) -> Result<Json<Option<Status>>, Fail> {
+    if let Some(row) = admin.vfs.db().regrab_intent(ItemId(id)).await?
+        && row.is_staged()
+    {
+        if matches!(request.operation, Operation::Observe) {
+            return Ok(Json(Some(from_row(id, &row))));
+        }
+        return Err(Fail::Conflict(
+            "Staged replacements are resumed from Health after a confirmed stop.".into(),
+        ));
+    }
     let operation = match request.operation {
         Operation::Observe => infinidysk_health::RegrabControl::Observe,
         Operation::Abandon => infinidysk_health::RegrabControl::Abandon,

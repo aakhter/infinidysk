@@ -1204,6 +1204,14 @@ impl Db {
     }
 }
 
+impl RegrabIntent {
+    pub const STAGED_SCOPE: &str = "staged-v1:";
+
+    pub fn is_staged(&self) -> bool {
+        self.scope.starts_with(Self::STAGED_SCOPE)
+    }
+}
+
 impl Db {
     pub async fn regrab_intent(&self, item: ItemId) -> Result<Option<RegrabIntent>, Error> {
         let sql = "SELECT scope,payload,revision,created_at,updated_at,terminal FROM regrab_intents WHERE item_id=$1";
@@ -1259,8 +1267,26 @@ impl Db {
         terminal: bool,
         limit: u32,
     ) -> Result<Vec<(ItemId, RegrabIntent)>, Error> {
-        let sql = "SELECT item_id,scope,payload,revision,created_at,updated_at,terminal FROM regrab_intents WHERE updated_at<=$1 AND ($2 OR terminal=0) ORDER BY updated_at,item_id LIMIT $3";
-        let rows: Vec<(Uuid, String, String, i64, i64, i64, i16)> = on!(self,pool=>sqlx::query_as(sql).bind(before).bind(terminal).bind(i64::from(limit.clamp(1,100))).fetch_all(pool).await?);
+        self.regrab_intents_by_kind(before, terminal, limit, false)
+            .await
+    }
+
+    pub async fn staged_regrab_intents(
+        &self,
+        before: i64,
+    ) -> Result<Vec<(ItemId, RegrabIntent)>, Error> {
+        self.regrab_intents_by_kind(before, false, 1, true).await
+    }
+
+    async fn regrab_intents_by_kind(
+        &self,
+        before: i64,
+        terminal: bool,
+        limit: u32,
+        staged: bool,
+    ) -> Result<Vec<(ItemId, RegrabIntent)>, Error> {
+        let sql = "SELECT item_id,scope,payload,revision,created_at,updated_at,terminal FROM regrab_intents WHERE ((scope LIKE 'staged-v1:%') = $4) AND updated_at<=$1 AND ($2 OR terminal=0) ORDER BY updated_at,item_id LIMIT $3";
+        let rows: Vec<(Uuid, String, String, i64, i64, i64, i16)> = on!(self,pool=>sqlx::query_as(sql).bind(before).bind(terminal).bind(i64::from(limit.clamp(1,100))).bind(staged).fetch_all(pool).await?);
         Ok(rows
             .into_iter()
             .map(

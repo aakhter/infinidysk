@@ -808,6 +808,16 @@ async fn serve_inner(
     if infinidysk_core::experiment("par2-repair") {
         health = health.with_par2();
     }
+    let staged = Arc::new(crate::staged_replacement::Coordinator::default());
+    if infinidysk_core::experiment("staged-arr-replacement") {
+        health = health.with_staged_repair({
+            let staged = Arc::clone(&staged);
+            Arc::new(move |item| {
+                let staged = Arc::clone(&staged);
+                Box::pin(async move { staged.step(item).await })
+            })
+        });
+    }
     let health = Arc::new(health);
     if let Some(repairs) = &repair_store
         && !repairs.set_mutation_gate(health.mutation_gate())
@@ -1279,6 +1289,11 @@ async fn serve_inner(
         restart: Arc::clone(&restart),
         api_docs: boot.api_docs,
     });
+    staged.bind(&admin);
+    let staged_task = spawn_named(
+        "staged-arr-replacement",
+        crate::staged_replacement::run(Arc::clone(&admin)),
+    );
     let browser_admin = Arc::clone(&admin);
     let pin_task = spawn_named("pins", crate::pins::Pins::run(Arc::clone(&admin)));
     let webdav_stop = infinidysk_webdav::Shutdown::new();
@@ -1340,6 +1355,7 @@ async fn serve_inner(
         let _ = task.await;
     }
     pin_task.abort();
+    staged_task.abort();
     worker.abort();
     health_task.abort();
     if let Some(mut task) = par2_task

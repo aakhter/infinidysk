@@ -37,6 +37,7 @@ mod regrabs;
 mod release_notes;
 pub mod repair;
 pub mod sab;
+mod staged_replacement;
 mod ui;
 pub mod update;
 pub mod upgrade;

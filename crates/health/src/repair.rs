@@ -157,6 +157,13 @@ impl Health {
         settings: &Settings,
         writing: &mut Writing,
     ) -> Result<(), Error> {
+        let existing = self.db.regrab_intent(item.id).await?;
+        if existing
+            .as_ref()
+            .is_some_and(infinidysk_db::RegrabIntent::is_staged)
+        {
+            return self.staged_replacement(item, status, writing).await;
+        }
         if self.observe_overlay(item, status).await? {
             return Ok(());
         }
@@ -259,7 +266,6 @@ impl Health {
         if exhausted && status.hidden_until.is_none() {
             return self.budget_spent(item, status).await;
         }
-        let existing = self.db.regrab_intent(item.id).await?;
         let lookup = if let Some(row) = &existing {
             self.saved_regrab_owner(item, row).await?
         } else {
@@ -286,6 +292,9 @@ impl Health {
             _ if exhausted => return self.budget_spent(item, status).await,
             Lookup::Unowned(_) | Lookup::Unrepairable(_) if self.try_par2(item, status).await? => {
                 return Ok(());
+            }
+            Lookup::Unowned(_) if status.manual_repair && self.staged_repair.is_some() => {
+                return self.staged_replacement(item, status, writing).await;
             }
             Lookup::Unowned(reason) => {
                 if let Some(authority) = &self.repair_authority
@@ -634,6 +643,48 @@ impl Health {
                 // Only a failed write stops without an admission; returned above.
                 None => Ok(()),
             },
+        }
+    }
+
+    async fn staged_replacement(
+        &self,
+        item: &Item,
+        status: HealthStatus,
+        writing: &mut Writing,
+    ) -> Result<(), Error> {
+        use super::StagedReplacement;
+        let Some(step) = &self.staged_repair else {
+            return self
+                .give_up(item, status, "staged replacement is unavailable")
+                .await;
+        };
+        match self.released(writing, step(item.clone())).await? {
+            StagedReplacement::Waiting => {
+                self.defer_repair(item, status, now_ms() + MINUTE_MS).await
+            }
+            StagedReplacement::Stopped(reason) => self.give_up(item, status, &reason).await,
+            StagedReplacement::Replaced => {
+                let check = history_row(
+                    item,
+                    HealthResult::Missing,
+                    Repair::Replaced,
+                    "verified staged replacement imported",
+                );
+                let next = HealthStatus {
+                    state: HealthState::Ignored,
+                    next_check: None,
+                    hidden_until: None,
+                    ..status
+                };
+                let finish = Finish {
+                    check: Some(&check),
+                    ends_repair: true,
+                    ..Finish::default()
+                };
+                self.finish(item, &next, status.recheck, Recheck::None, finish)
+                    .await?;
+                Ok(())
+            }
         }
     }
 

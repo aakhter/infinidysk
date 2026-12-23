@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
+use crate::staged_replacement::is_staged_category;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -537,6 +538,9 @@ fn options(ctx: &Ctx, p: &Params) -> Result<(i16, i16, String), Fail> {
     let category = p
         .category(&ctx.sab)
         .unwrap_or_else(|| ctx.sab.manual_category.clone());
+    if is_staged_category(&category) {
+        return Err(bad("This category is reserved for staged replacements."));
+    }
     Ok((priority, post_processing, category))
 }
 
@@ -608,6 +612,7 @@ async fn list_queue(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
         .queue()
         .await?
         .into_iter()
+        .filter(|j| !is_staged_category(&j.category))
         .filter(|j| category.as_ref().is_none_or(|c| &j.category == c))
         .filter(|j| matches_search(search.as_deref(), &j.job_name, &j.file_name))
         .filter(|j| {
@@ -680,10 +685,16 @@ async fn resolve_job_id(db: &infinidysk_db::Db, token: &str) -> Result<Option<Jo
     if token.is_empty() {
         return Ok(None);
     }
-    if let Ok(uuid) = Uuid::parse_str(token) {
-        return Ok(Some(JobId(uuid)));
+    let id = match Uuid::parse_str(token) {
+        Ok(uuid) => Some(JobId(uuid)),
+        Err(_) => db.legacy_job_id_by_external(token).await?,
+    };
+    if let Some(id) = id
+        && db.is_staged_download(id).await?
+    {
+        return Ok(None);
     }
-    Ok(db.legacy_job_id_by_external(token).await?)
+    Ok(id)
 }
 
 async fn resolve_job_ids<'a>(
@@ -712,6 +723,7 @@ async fn delete_queue(state: &Sab, p: &Params) -> Result<Value, Fail> {
         db.queue()
             .await?
             .into_iter()
+            .filter(|j| !is_staged_category(&j.category))
             .filter(|j| category.is_none_or(|c| j.category == c))
             .map(|j| j.id)
             .collect()
@@ -801,7 +813,7 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
     let (rows, total) = state
         .queue
         .db()
-        .history_page(&HistoryQuery {
+        .sab_history_page(&HistoryQuery {
             ids: ids.as_deref(),
             category: category.as_deref(),
             search: search.as_deref(),
@@ -852,7 +864,7 @@ async fn delete_history(state: &Sab, p: &Params) -> Result<Value, Fail> {
     let all = p.values().any(|v| v.eq_ignore_ascii_case("all"));
     let failed = p.values().any(|v| v.eq_ignore_ascii_case("failed"));
     let ids: Vec<JobId> = if all || failed {
-        db.history_ids(!all).await?
+        db.sab_history_ids(!all).await?
     } else {
         resolve_job_ids(db, p.values()).await?
     };

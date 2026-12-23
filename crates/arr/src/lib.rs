@@ -5,6 +5,7 @@ pub mod inventory;
 pub mod library;
 pub mod queue;
 mod repair;
+pub mod staged;
 pub mod webhook;
 
 use std::time::Duration;

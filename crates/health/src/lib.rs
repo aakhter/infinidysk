@@ -138,6 +138,15 @@ pub type CachedCopy = Arc<dyn Fn(Item) -> BoxFuture<'static, Option<bool>> + Sen
 pub type LocalRepair =
     Arc<dyn Fn(Item, HealthStatus) -> BoxFuture<'static, Result<bool, Error>> + Send + Sync>;
 
+/// The application-owned staged Arr workflow, whose pointer checks need the library.
+pub enum StagedReplacement {
+    Waiting,
+    Replaced,
+    Stopped(String),
+}
+pub type StagedRepair =
+    Arc<dyn Fn(Item) -> BoxFuture<'static, Result<StagedReplacement, Error>> + Send + Sync>;
+
 pub type ReadHold = Box<dyn std::any::Any + Send + Sync>;
 /// Whether a verified client protects a category during health checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +177,7 @@ pub struct Health {
     analyzer: Option<Analyzer>,
     cached_copy: Option<CachedCopy>,
     local_repair: Option<LocalRepair>,
+    staged_repair: Option<StagedRepair>,
     repair_authority: Option<RepairAuthority>,
     action_observer: Option<ActionObserver>,
     http: reqwest::Client,
@@ -232,6 +242,7 @@ impl Health {
             analyzer: None,
             cached_copy: None,
             local_repair: None,
+            staged_repair: None,
             repair_authority: None,
             action_observer: None,
             http,
@@ -325,6 +336,12 @@ impl Health {
     #[must_use]
     pub fn with_local_repair(mut self, repair: LocalRepair) -> Self {
         self.local_repair = Some(repair);
+        self
+    }
+
+    #[must_use]
+    pub fn with_staged_repair(mut self, staged: StagedRepair) -> Self {
+        self.staged_repair = Some(staged);
         self
     }
 

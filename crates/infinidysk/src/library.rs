@@ -869,6 +869,69 @@ impl Library {
     ) -> Result<Option<ItemId>, ()> {
         self.pointer_checked(path, Some(root)).await
     }
+    pub(crate) async fn backup_replacement_pointer(
+        &self,
+        root: String,
+        path: PathBuf,
+        item: ItemId,
+        tag: String,
+    ) -> Result<ReplacementBackup, ()> {
+        let settings = self.settings().await;
+        let (keys, confirmed) = self.saved_forms().await.map_err(|_| ())?;
+        let known = self.known_from(&settings, keys, confirmed).await;
+        let gate = PathBuf::from(&root);
+        self.gates
+            .run(&gate, move |_| {
+                let path = scoped_pointer_path(&path, Some(&root))?;
+                let absolute_root = fs::canonicalize(&root)?;
+                let confined = Root::open(&absolute_root)?;
+                let meta = fs::symlink_metadata(&path)?;
+                let found = classify(&path, &meta, &known)?
+                    .filter(|found| found.item == item)
+                    .ok_or_else(|| io::Error::other("original library pointer changed"))?;
+                let sibling = path.with_file_name(format!(".{tag}.partial"));
+                let owner = (meta.uid(), meta.gid());
+                let (text, is_link) = match &found.pointer {
+                    Pointer::Link(text) => (text, true),
+                    Pointer::Strm(text) => (text, false),
+                };
+                let backup = ReplacementBackup {
+                    root,
+                    original: path,
+                    sibling,
+                    owner,
+                    is_link,
+                    digest: replacement_backup_digest(text),
+                };
+                if confined.entry(&backup.sibling)?.is_none() {
+                    publish_replacement_backup(&confined, &backup.sibling, text, owner, is_link)?;
+                }
+                backup.read(&confined)?;
+                Ok(backup)
+            })
+            .await
+            .map_err(|_| ())
+    }
+
+    pub(crate) async fn settle_replacement_backup(
+        &self,
+        backup: ReplacementBackup,
+        restore: bool,
+    ) -> Result<bool, ()> {
+        let configured = self.settings().await.imports.library_dirs;
+        if !configured.iter().any(|root| root.path == backup.root) {
+            return Err(());
+        }
+        let gate = PathBuf::from(&backup.root);
+        self.gates
+            .run(&gate, move |_| {
+                let root = Root::open(&fs::canonicalize(&backup.root)?)?;
+                backup.settle(&root, restore)
+            })
+            .await
+            .map_err(|_| ())
+    }
+
     async fn pointer_checked(
         &self,
         path: String,
@@ -3468,6 +3531,66 @@ async fn kept_link(
     }
 }
 
+/// The sidecar holds the original bounded pointer in the same managed folder.
+/// The journal keeps only its paths and digest, never the STRM credential.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReplacementBackup {
+    root: String,
+    original: PathBuf,
+    sibling: PathBuf,
+    owner: (u32, u32),
+    is_link: bool,
+    digest: Vec<u8>,
+}
+
+fn replacement_backup_digest(text: &str) -> Vec<u8> {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes()).to_vec()
+}
+
+fn publish_replacement_backup(
+    root: &Root,
+    path: &Path,
+    text: &str,
+    owner: (u32, u32),
+    is_link: bool,
+) -> io::Result<()> {
+    if is_link {
+        root.link(path, text, owner, Publish::Create)
+    } else {
+        root.write_with(path, text.as_bytes(), owner, None, Publish::Create)
+    }
+}
+
+impl ReplacementBackup {
+    fn read(&self, root: &Root) -> io::Result<String> {
+        let text = if self.is_link {
+            root.read_link(&self.sibling)?
+                .into_string()
+                .map_err(|_| io::Error::other("backup link is not valid text"))?
+        } else {
+            root.read_to_string(&self.sibling, MAX_STRM_BYTES)?
+        };
+        if replacement_backup_digest(&text) != self.digest {
+            return Err(io::Error::other("original pointer backup changed"));
+        }
+        Ok(text)
+    }
+
+    fn settle(&self, root: &Root, restore: bool) -> io::Result<bool> {
+        if restore && root.entry(&self.original)?.is_some() {
+            return Ok(false);
+        }
+        let text = self.read(root)?;
+        if restore {
+            publish_replacement_backup(root, &self.original, &text, self.owner, self.is_link)?;
+        }
+        // Retain every folder below the root; only this operation's sidecar is removed.
+        root.remove(&self.sibling, usize::MAX)?;
+        Ok(restore)
+    }
+}
+
 /// Preview and Arr rescans use the same confined target check as the move.
 async fn check_destination(
     gates: &Gates,
@@ -4704,6 +4827,46 @@ async fn stop_imported_strm(admin: &Admin, source: PathSource) -> Result<Json<Li
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_pointer_recovery_never_overwrites_a_competing_import() {
+        let folder = temp();
+        let root = Root::open(&folder).expect("managed root");
+        let original = folder.join("fixture.strm");
+        let sibling = folder.join(".staged.partial");
+        let old = "http://localhost/fixture-old";
+        let owner = (
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+        );
+        let backup = ReplacementBackup {
+            root: folder.to_string_lossy().into_owned(),
+            original: original.clone(),
+            sibling: sibling.clone(),
+            owner,
+            is_link: false,
+            digest: replacement_backup_digest(old),
+        };
+
+        root.write(&sibling, old.as_bytes(), owner)
+            .expect("sidecar");
+        root.write(&original, b"competing import", owner)
+            .expect("unrelated pointer");
+        assert!(!backup.settle(&root, true).expect("no replacement"));
+        assert_eq!(
+            fs::read(&original).expect("competing import"),
+            b"competing import"
+        );
+        fs::remove_file(&original).expect("simulate Arr removing the original pointer");
+        assert!(backup.settle(&root, true).expect("restore absent pointer"));
+        assert_eq!(
+            fs::read_to_string(&original).expect("restored pointer"),
+            old
+        );
+        assert_eq!(root.entry(&sibling).expect("sidecar removed"), None);
+        assert!(!backup.settle(&root, true).expect("repeat is safe"));
+        fs::remove_dir_all(folder).expect("remove fixture");
+    }
 
     fn temp() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("infinidysk-library-{}", ItemId::new()));

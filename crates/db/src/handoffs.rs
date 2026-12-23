@@ -107,6 +107,13 @@ impl Db {
         Ok(id.map(ItemId))
     }
 
+    pub async fn job_handoffs(&self, job: JobId, item: ItemId) -> Result<Vec<Handoff>, Error> {
+        let sql = "SELECT path,item_id,job_id,size FROM handoff_files WHERE job_id=$1 AND item_id=$2 ORDER BY path LIMIT 2";
+        let rows: Vec<HandoffRow> =
+            on!(self,pool=>sqlx::query_as(sql).bind(job.0).bind(item.0).fetch_all(pool).await?);
+        Ok(rows.into_iter().map(Handoff::from).collect())
+    }
+
     /// Handoff files whose item, or whose job's history row, is gone.
     pub async fn stale_handoffs(&self) -> Result<Vec<Handoff>, Error> {
         let rows: Vec<HandoffRow> = on!(self, pool => sqlx::query_as(

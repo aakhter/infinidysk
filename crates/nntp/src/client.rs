@@ -1587,7 +1587,13 @@ impl Client {
                     .await
                     .map_err(std::io::Error::from)?;
             }
-            base.lane = Some(self.warm_lane);
+            // A rescue must not pipeline behind the stalled reply it races.
+            // It still uses the warming wire budget and background permits.
+            base.lane = Some(if base.probe.as_ref().is_some_and(|probe| probe.hedge) {
+                Lane::default()
+            } else {
+                self.warm_lane
+            });
         }
         let _admitted = self.admit(base.workload).await;
         // A settings or route change retires the pools under a request; move to newer

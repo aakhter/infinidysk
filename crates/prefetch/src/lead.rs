@@ -83,11 +83,12 @@ pub(super) fn full_file_ahead(
     coverage: &[Coverage],
 ) -> Option<u64> {
     let first = ahead(position, size, coverage)?;
-    // Keep extending even a thin contiguous lead. Skipping a block here
-    // forces an otherwise cached reader to reopen the provider stream.
+    // A sequential reader can be one block ahead of its last durable
+    // write. Leave the current block to playback and bridge the very next
+    // one instead of skipping the whole in-memory read-ahead window.
     if coverage
         .iter()
-        .any(|r| r.start <= position && r.end >= first)
+        .any(|r| r.start <= position && r.end >= position.saturating_sub(BLOCK))
     {
         return Some(first);
     }
@@ -268,6 +269,25 @@ mod tests {
         assert_eq!(
             full_file_ahead(98 * BLOCK, 0, 100 * BLOCK, &coverage),
             Some(99 * BLOCK)
+        );
+    }
+
+    #[test]
+    fn crossing_the_cache_edge_does_not_skip_the_buffered_runway() {
+        let coverage = [Coverage {
+            start: 0,
+            end: 25 * BLOCK,
+        }];
+        for position in [25 * BLOCK, 25 * BLOCK + 3_822_370, 26 * BLOCK] {
+            assert_eq!(
+                full_file_ahead(position, 60_672_000, 200 * BLOCK, &coverage),
+                Some((position / BLOCK + 1) * BLOCK)
+            );
+        }
+        // An unrelated cold seek still leaves room for foreground fetches.
+        assert_eq!(
+            full_file_ahead(30 * BLOCK, 60_672_000, 200 * BLOCK, &coverage),
+            Some(46 * BLOCK)
         );
     }
 

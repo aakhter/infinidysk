@@ -4633,3 +4633,74 @@ async fn warming_borrows_spare_capacity_but_leaves_a_connection_for_foreground()
         "the warming range did not fetch beyond its end"
     );
 }
+
+#[tokio::test]
+async fn shared_warming_recovers_a_stalled_head_when_later_articles_arrive() {
+    let corpus = Corpus::generate(1025, 3, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let id = &corpus.articles[0].message_id;
+    server.stall_article(id, 1, Duration::from_secs(10));
+    let (client, layout) = setup(&corpus, &server);
+    let cache = Arc::new(Cache::new(true, 32_000_000));
+    let mut reader = SegmentReader::new(Arc::clone(&client), layout, 3)
+        .with_cache(cache)
+        .with_warming_window(2);
+    let mut data = vec![0; corpus.data.len()];
+    tokio::time::timeout(Duration::from_secs(3), reader.read_exact(&mut data))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data, corpus.data);
+    assert_eq!(server.body_counts()[id], 2);
+    assert_eq!(server.body_commands(), 4);
+    assert_eq!(
+        client.stats()[0].workloads[0],
+        infinidysk_nntp::WorkloadStats::default()
+    );
+}
+
+#[tokio::test]
+async fn shared_warming_expands_after_the_first_block() {
+    let corpus = Corpus::generate(1025, 80, 128 * 1024);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let trace = Arc::new(Trace::new(4096));
+    let mut reader = SegmentReader::new(client, layout, 64)
+        .with_trace(Arc::clone(&trace))
+        .with_warming_window(64);
+    reader.read_exact(&mut [0]).await.unwrap();
+    assert!(last_queued(&trace) <= 32);
+    let mut data = vec![0; 4 * 1024 * 1024];
+    reader.read_exact(&mut data).await.unwrap();
+    assert_eq!(data, corpus.data[1..=data.len()]);
+    assert_eq!(last_queued(&trace), 79);
+}
+
+#[tokio::test]
+async fn shared_warming_does_not_duplicate_a_uniformly_slow_window() {
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let (server, gates) = LoopbackServer::start_gated_many(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let mut reader = SegmentReader::new(client, layout, 2).with_warming_window(2);
+    let mut data = vec![0; corpus.data.len()];
+    {
+        let mut read = std::pin::pin!(reader.read_exact(&mut data));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(800), &mut read)
+                .await
+                .is_err()
+        );
+        for gate in &gates {
+            gate.release();
+        }
+        read.await.unwrap();
+    }
+    assert_eq!(server.body_commands(), 2);
+    assert_eq!(data, corpus.data);
+}

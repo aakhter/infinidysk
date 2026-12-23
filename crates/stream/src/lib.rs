@@ -53,6 +53,9 @@ const LAZY_CACHE_BYTES: u64 = 2_000_000;
 /// Open-ended read-ahead caps per-connection pipeline depth while delivered bytes are
 /// below this threshold, then restores full `pipeline_depth` for steady-state throughput.
 const PIPELINE_RAMP_BYTES: u64 = 12_000_000;
+/// Prioritize the first native cache block before admitting the full tail.
+const WARM_START_BYTES: u64 = 4 * 1024 * 1024;
+const WARM_START_ARTICLES: usize = 32;
 /// Cap on initial segment bytes queued for `>= RAMP_SEGMENT_BYTES` articles before
 /// sequential reading ramps up.
 const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -1010,9 +1013,18 @@ impl SegmentReader {
     /// bounded while sequential playback reaches full `prefetch` by 24 MB delivered.
     fn ahead(&self) -> usize {
         if self.background == Workload::Warm {
-            return self
-                .shared_warm_window
-                .unwrap_or_else(|| self.client.warming_window(self.warm_floor));
+            // Start the first publishable bytes before a large tail can
+            // compete for sockets. Expand on progress, including after seeks.
+            return self.shared_warm_window.map_or_else(
+                || self.client.warming_window(self.warm_floor),
+                |window| {
+                    if self.consumed_bytes < WARM_START_BYTES {
+                        window.min(WARM_START_ARTICLES)
+                    } else {
+                        window
+                    }
+                },
+            );
         }
         if self.bounded {
             return self.prefetch;
@@ -1179,7 +1191,8 @@ impl SegmentReader {
                         watch: self.watch.clone(),
                     }
                 });
-            let wait = (!strict || self.watch.is_some()).then(|| Arc::new(Wait::default()));
+            let wait = (!strict || self.watch.is_some() || self.shared_warm_window.is_some())
+                .then(|| Arc::new(Wait::default()));
             let probe = self.probe(index, wait.clone(), false);
             probe.step(Step::Queued);
             // Bodies stream in once armed below, so a segment is readable before it
@@ -1554,7 +1567,12 @@ impl SegmentReader {
                 }
             }
         }
-        if self.strict || self.hedge.is_some() || racing {
+        let shared_warm = self.shared_warm_window.is_some() && self.background == Workload::Warm;
+        if (self.strict && !shared_warm)
+            || self.hedge.is_some()
+            || racing
+            || (shared_warm && self.hedge_after.is_some())
+        {
             return Poll::Pending;
         }
         // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
@@ -1609,16 +1627,28 @@ impl SegmentReader {
             provider: view.and_then(|v| v.provider),
             connection: view.and_then(|v| v.connection),
         };
-        if slow_outlier
-            || (is_due
-                && (later
-                    || (can_use_spare
-                        && self.client.can_hedge_for(
-                            &self.layout.segments[self.head].message_id,
-                            u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
-                            hint,
-                        ))))
-        {
+        // A delayed article can hold every later complete block behind it.
+        // Race only a silent wire request with evidence of later progress.
+        // A failed duplicate leaves the original in charge of fault reporting.
+        let rescue = if shared_warm {
+            later_finished
+                && is_due
+                && can_use_spare
+                && !pacing
+                && self.client.shared_warming_window(1) != 0
+        } else {
+            slow_outlier
+                || (is_due
+                    && (later
+                        || (can_use_spare
+                            && self.client.can_hedge_for(
+                                &self.layout.segments[self.head].message_id,
+                                u32::try_from(self.layout.segments[self.head].size)
+                                    .unwrap_or(u32::MAX),
+                                hint,
+                            ))))
+        };
+        if rescue {
             let (client, layout, cache, hole, index) = (
                 Arc::clone(&self.client),
                 Arc::clone(&self.layout),
@@ -1645,6 +1675,23 @@ impl SegmentReader {
             });
             let probe = self.probe(index, None, true);
             self.hedge = Some(infinidysk_nntp::spawn_named("hedge-fetch", async move {
+                if shared_warm {
+                    // Bypass the stalled shared flight, never the warming
+                    // wire budget, background priority or layout checks.
+                    return fetch(
+                        &client,
+                        Source::Direct,
+                        &layout.segments[index],
+                        Some(&probe),
+                        None,
+                        &Hole {
+                            report: None,
+                            ..hole
+                        },
+                        Mode::Strict(Workload::Warm),
+                    )
+                    .await;
+                }
                 let source = Source::Hedge {
                     cache: cache.as_ref(),
                     hint,
@@ -1671,7 +1718,7 @@ impl SegmentReader {
         } else if ineligible || is_due {
             now + HEDGE_RECHECK
         } else {
-            let wait_for = if later_finished && !pacing {
+            let wait_for = if !shared_warm && later_finished && !pacing {
                 threshold
                     .saturating_sub(stalled_for)
                     .min(delay.saturating_sub(wire_elapsed))

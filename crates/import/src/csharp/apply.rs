@@ -15,7 +15,7 @@ use infinidysk_core::{
 use infinidysk_db::{
     Db, Handoff, HealthState, HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
 };
-use infinidysk_nntp::{Body, Client, Workload};
+use infinidysk_nntp::{Body, Client};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use uuid::Uuid;
@@ -1386,7 +1386,7 @@ impl Sizer<'_> {
         self.fetched += 1;
         let body = match self.sizing {
             Some(sizing) => sizing.body(self.client, id).await,
-            None => self.client.body(id, Workload::Queue, None).await,
+            None => self.client.sized_body(id).await,
         };
         if let Err(error) = &body
             && !matches!(
@@ -3159,7 +3159,7 @@ mod tests {
                 client
                     .body_checked(
                         &ids[0],
-                        Workload::Queue,
+                        infinidysk_nntp::Workload::Queue,
                         BodyExpectation {
                             part: Some(1),
                             total: Some(10),
@@ -3220,6 +3220,31 @@ mod tests {
             let part = sizing.resolve(&pending, None, None, false).await.unwrap();
             assert_eq!((part.data.start, part.data.end), (45, 100_045));
             assert_eq!(part.segments.size(), volume.len() as u64);
+        });
+    }
+
+    #[test]
+    fn a_neighbour_stands_in_for_an_article_without_a_posted_size() {
+        use infinidysk_testkit::post;
+
+        // The search for the two unlisted articles reads f-5 first.
+        let mut articles = post("f", "f.bin", &[7; 950], 100);
+        let wire = &mut articles[5].wire;
+        let at = wire.windows(9).position(|w| w == b" size=950").unwrap();
+        wire.drain(at..at + 9);
+        let listed: Vec<String> = (0..10)
+            .filter(|i| ![2, 7].contains(i))
+            .map(|i| format!("f-{i}@loopback"))
+            .collect();
+        rt().block_on(async {
+            let (_server, client) = loopback(articles).await;
+            let sized = sizer(&client)
+                .run(&listed, None, (0, 950), None, None)
+                .await
+                .unwrap();
+            let filled = sized.filled.unwrap();
+            let lacking: Vec<usize> = (0..10).filter(|&i| filled[i].is_empty()).collect();
+            assert_eq!(lacking, [2, 7]);
         });
     }
 

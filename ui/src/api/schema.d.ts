@@ -599,7 +599,7 @@ export interface paths {
         /** The PAR2 repair and verification jobs of one file. */
         get: operations["get_par2_status"];
         put?: never;
-        /** Queues a PAR2 repair of one file; needs the `par2-repair` experiment. */
+        /** Queues a PAR2 repair of one file; needs `health.par2_repair`. */
         post: operations["post_par2_repair"];
         /** Cancels the PAR2 repair of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_repair"];
@@ -4008,6 +4008,11 @@ export interface components {
              */
             sample_depth: components["schemas"]["HealthSampleDepth"];
             /**
+             * @description Rebuild missing articles from the release's PAR2 data. Applies after a restart.
+             * @default false
+             */
+            par2_repair: boolean;
+            /**
              * @description What happens to a broken file not imported by an Arr.
              * @default delete
              */
@@ -5835,6 +5840,31 @@ export interface components {
             urgent: boolean;
         };
         /**
+         * @description What the current PAR2 set of a running repair still needs. It covers that set only;
+         *     other sets of the same job can follow.
+         */
+        Par2Assessment: {
+            /**
+             * @description Slices to rebuild, missing or corrupt. Zero when the set only needs its complete
+             *     files verified. Not a count of damaged articles.
+             */
+            affected_slices: number;
+            /**
+             * Format: int64
+             * @description Estimated decoded bytes of source articles the solver and the final verification
+             *     still process. It assumes the source data stays readable. An article counts in full,
+             *     once per pass that uses it. It is not provider traffic: read-ahead, retries, recovery
+             *     data and protocol overhead are left out. Null while unknown, such as before enough
+             *     rows are selected; zero when no source data is left.
+             */
+            estimated_remaining_source_bytes?: number | null;
+            /**
+             * @description Independent recovery rows selected so far. Equals `affected_slices` once selection
+             *     ends. It does not say how many more rows are available.
+             */
+            selected_rows: number;
+        };
+        /**
          * @description One private, writable S3-compatible destination. Everything is off by default, also
          *     on installs that already repair with PAR2. The keys are write-only: the API returns
          *     them masked, and a masked key is reused only for the destination it was saved for.
@@ -5880,6 +5910,7 @@ export interface components {
             secret_access_key: components["schemas"]["Secret"];
         };
         Par2Job: {
+            assessment?: components["schemas"]["Par2Assessment"] | null;
             /** Format: int32 */
             attempts: number;
             /** Format: int64 */
@@ -5897,6 +5928,16 @@ export interface components {
             missing_requests: number;
             /** Format: int64 */
             next_at: number;
+            /**
+             * @description The current step of a running attempt, in English. Null when the job is not running
+             *     or its step is unknown.
+             */
+            phase?: string | null;
+            progress?: components["schemas"]["Par2Progress"] | null;
+            /**
+             * @description The saved result or deferral, in English. While the job runs, it is from an earlier
+             *     attempt, unless `refresh_pending` is set.
+             */
             reason: string;
             refresh_pending: boolean;
             state: string;
@@ -5945,6 +5986,21 @@ export interface components {
              */
             memory_mb: number;
         };
+        /**
+         * @description How far the current step of a running repair got. It covers this step of the current
+         *     PAR2 set only, never the whole job.
+         */
+        Par2Progress: {
+            completed: number;
+            /** @description Always above zero. */
+            total: number;
+            unit: components["schemas"]["Par2ProgressUnit"];
+        };
+        /**
+         * @description What a step of a running repair counts.
+         * @enum {string}
+         */
+        Par2ProgressUnit: "posted_files" | "slices" | "recovery_rows" | "input_slices" | "verified_files";
         Par2Status: {
             coverage?: components["schemas"]["RepairCoverage"] | null;
             enabled: boolean;
@@ -8071,6 +8127,7 @@ export interface components {
              *         "max_missing_slices": 8,
              *         "memory_mb": 256
              *       },
+             *       "par2_repair": false,
              *       "sample_depth": "standard",
              *       "unowned_action": "delete"
              *     }
@@ -8315,7 +8372,8 @@ export interface components {
             locked: string[];
             /**
              * @description Saved changes that apply only after a restart (mount directory, built-in FUSE
-             *     mount on or off, read-ahead memory, FUSE tuning, experiments, remote rclone mount).
+             *     mount on or off, read-ahead memory, FUSE tuning, PAR2 repair, experiments, remote
+             *     rclone mount).
              */
             restart_required: boolean;
             /**

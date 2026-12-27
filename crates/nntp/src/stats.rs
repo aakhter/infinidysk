@@ -221,6 +221,7 @@ pub(crate) fn outcome(error: &Error) -> Outcome {
         }
         Error::Unavailable
         | Error::QuotaExhausted
+        | Error::PartialQuota(_)
         | Error::BudgetSpent
         | Error::InvalidArgument(_)
         | Error::Repair(_)

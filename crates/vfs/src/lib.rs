@@ -41,7 +41,7 @@ use uuid::Uuid;
 pub use fence::{
     ArmedWrites, Publication, ReadFence, ReadLease, ReadVersion, RetiredWrites, WriteLease, Writers,
 };
-pub use reader::{PartsReader, PinLayout, Reader};
+pub use reader::{PartsReader, PinLayout, ReadAhead, Reader};
 pub use session::{
     Delivery, FuseOp, FuseOps, Handle, OpInFlight, Origin, PendingOp, PendingRead, Playback,
     ReadStage, RepairGuard, Request, Session, Sessions, Tracing,
@@ -262,8 +262,8 @@ pub struct Vfs {
     fences: fence::Fences,
     /// Whether a repair worker may publish while files are open; set before serving.
     publisher: bool,
-    /// Bytes each reader keeps in flight ahead of its position.
-    read_ahead: AtomicU64,
+    /// Snapshot the size and policy together once per open.
+    read_ahead: Mutex<ReadAhead>,
     /// Damage caps for gap-tolerant media; off, every file stops at its 3rd fill in a row.
     gap_tolerance: AtomicBool,
     /// Holes of recently read files, shared by all their readers.
@@ -584,12 +584,12 @@ pub struct MetaCacheStats {
 }
 
 impl Vfs {
-    /// Readers fetch up to `read_ahead` bytes ahead and share `budget`.
+    /// Readers use the given read-ahead policy and share `budget`.
     pub fn new(
         db: Db,
         client: Arc<Client>,
         budget: Budget,
-        read_ahead: u64,
+        read_ahead: impl Into<ReadAhead>,
         mount_dir: &str,
     ) -> Self {
         Self {
@@ -602,7 +602,7 @@ impl Vfs {
             report: None,
             fences: fence::Fences::default(),
             publisher: false,
-            read_ahead: AtomicU64::new(read_ahead),
+            read_ahead: Mutex::new(read_ahead.into()),
             gap_tolerance: AtomicBool::new(true),
             gaps: Arc::default(),
             mount_dir: mount_dir.trim_end_matches('/').to_owned(),
@@ -847,8 +847,11 @@ impl Vfs {
     }
 
     /// Read-ahead for files opened from now on.
-    pub fn set_read_ahead(&self, bytes: u64) {
-        self.read_ahead.store(bytes, Ordering::Relaxed);
+    pub fn set_read_ahead(&self, read_ahead: impl Into<ReadAhead>) {
+        *self
+            .read_ahead
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = read_ahead.into();
     }
 
     /// Whether gap-tolerant media may play past damage up to the health caps.
@@ -1328,13 +1331,17 @@ impl Vfs {
                 let fingerprint = meta.fingerprint(&self.client)?;
                 let native_version = version.clone();
                 let current_item = current.clone();
+                let read_ahead = *self
+                    .read_ahead
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let reader = live::Opened {
                     db: self.db.clone(),
                     item: current,
                     client: Arc::clone(&self.client),
                     budget: self.budget.clone(),
                     cache: self.cache.clone(),
-                    read_ahead: self.read_ahead.load(Ordering::Relaxed),
+                    read_ahead,
                     trace: session.trace(),
                     report: self.report.clone(),
                     gaps: Some((
@@ -1416,7 +1423,7 @@ impl Vfs {
             client: Arc::clone(&self.client),
             budget: self.budget.clone(),
             cache: self.cache.clone(),
-            read_ahead: 0,
+            read_ahead: ReadAhead::Fixed(0),
             trace: None,
             report: None,
             gaps: None,

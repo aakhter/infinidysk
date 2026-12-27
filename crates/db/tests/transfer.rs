@@ -25,6 +25,7 @@ const ALL: &[&str] = &[
     "repair_bucket_sets",
     "repair_bucket_recovery",
     "repair_bucket_inventory",
+    "repair_bucket_history",
     "items",
     "queue",
     "repair_jobs",

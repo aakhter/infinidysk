@@ -1187,12 +1187,17 @@ async fn fuse_repair_reload_preserves_whole_article_reads() {
         .await
         .unwrap()
         .unwrap();
-    // Keep the second BODY out of the original reader's read-ahead so it
-    // cannot take the trailer gate meant for the reloaded reader.
-    handle.set_end(ARTICLE as u64);
+    // This reader's read-ahead must reach the server first, or it takes the trailer hold
+    // meant for the reloaded reader.
+    let (ahead, resume) = server.hold_article(&corpus.articles[1].message_id);
     let mut first = vec![0; ARTICLE];
     handle.read_exact(&mut first).await.unwrap();
     assert_eq!(first, corpus.data[..ARTICLE]);
+    tokio::time::timeout(Duration::from_secs(5), ahead)
+        .await
+        .expect("the first reader reads ahead")
+        .unwrap();
+    let _ = resume.send(());
 
     // Retire the open reader so LiveReader reloads through Opened::build on the next read.
     let publication = vfs.begin_publication(nzb, &[]).unwrap();

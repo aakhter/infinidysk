@@ -181,7 +181,7 @@ export function BucketSettings({
   const state = status?.connection;
   // Unknown until the status loads; the test itself then answers.
   const running = state?.state !== "disabled";
-  const repairOn = view.settings.experiments.includes("par2-repair") || view.env_experiments.includes("par2-repair");
+  const repairOn = view.settings.health.par2_repair;
   const fieldLocked = (field: keyof Bucket) => locked(`${PATH}.${field}`);
 
   const envKey = fieldLocked("access_key_id") || fieldLocked("secret_access_key");
@@ -335,7 +335,7 @@ export function BucketSettings({
                 <span className="mt-1 block">{t("settings.par2_bucket.recovery_needs_store")}</span>
               ) : (
                 draft.save_recovery &&
-                !repairOn && <span className="mt-1 block">{t("settings.par2_bucket.recovery_needs_repair")}</span>
+                !repairOn && <span className="mt-1 block">{t("settings.par2_bucket.recovery_needs_par2")}</span>
               )}
             </>
           }
@@ -476,7 +476,16 @@ export function BucketSettings({
             onChange={(secret_access_key) => set({ secret_access_key })}
           />
           {(draft.access_key_id === MASK || draft.secret_access_key === MASK) && !envKey && (
-            <Button type="button" variant="link" size="xs" onClick={() => set({ access_key_id: "", secret_access_key: "" })}>
+            <Button
+              type="button"
+              variant="link"
+              size="xs"
+              onClick={() => {
+                set({ access_key_id: "", secret_access_key: "" });
+                // This button goes away with the stored keys.
+                document.getElementById("bucket-secret")?.focus();
+              }}
+            >
               {t("settings.par2_bucket.keys.clear")}
             </Button>
           )}

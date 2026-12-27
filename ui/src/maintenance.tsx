@@ -23,6 +23,7 @@ import {
   Field,
   InfoTip,
   Locked,
+  NumberInput,
   PAGE,
   Pager,
   Panel,
@@ -541,15 +542,13 @@ function UnreadScope({
         hint={t("maintenance.unread.days_hint")}
         error={invalid("maintenance.unread_days")}
       >
-        <Input
+        <NumberInput
           id="unread-days"
-          type="number"
           min={7}
           max={65535}
-          required
           disabled={locked("maintenance.unread_days")}
           value={value.unread_days}
-          onChange={(e) => onChange({ ...value, unread_days: Number(e.target.value) })}
+          onChange={(unread_days) => onChange({ ...value, unread_days })}
         />
       </Field>
       <Field
@@ -590,11 +589,14 @@ function RecoveryNote({ report, budgetMb }: { report: Report | null; budgetMb: n
           {[t("maintenance.recovery.note.estimated", { time: ago(report.at_ms) }), ...recoveryEstimate(t, e)].join(" ")}
         </span>
       )}
-      <span className="mt-2 block">
-        {budgetMb > 0
-          ? t("maintenance.recovery.note.budget", { size: bytes(budgetMb * 1_000_000) })
-          : t("maintenance.recovery.note.no_budget")}
-      </span>
+      {/* A cleared budget field says nothing yet. */}
+      {!Number.isNaN(budgetMb) && (
+        <span className="mt-2 block">
+          {budgetMb > 0
+            ? t("maintenance.recovery.note.budget", { size: bytes(budgetMb * 1_000_000) })
+            : t("maintenance.recovery.note.no_budget")}
+        </span>
+      )}
       <span className="mt-2 block">{t("maintenance.recovery.note.costs")}</span>
     </>
   );
@@ -657,16 +659,14 @@ function RecoveryJob({
             hint={t("maintenance.recovery.budget_hint")}
             error={invalid("maintenance.recovery_download_mb")}
           >
-            <Input
+            <NumberInput
               id="recovery-budget"
-              type="number"
               min={0}
               max={4294967295}
               step={1}
-              required
               disabled={budgetLocked}
               value={value.recovery_download_mb}
-              onChange={(e) => onChange({ ...value, recovery_download_mb: Number(e.target.value) })}
+              onChange={(recovery_download_mb) => onChange({ ...value, recovery_download_mb })}
             />
           </Field>
           {!estimated && !job.unavailable_reason && <p className="text-muted-foreground text-xs">{t("maintenance.recovery.preview_first")}</p>}
@@ -1184,14 +1184,14 @@ function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
       {runs.length === 0 ? (
         <p className="text-muted-foreground text-xs">{t("maintenance.runs.empty")}</p>
       ) : (
-        <Panel>
+        <Panel className="@container">
           <ul className="divide-y text-xs">
             {runs.slice(0, limit).map((run) => (
-              <li key={`${run.job}-${run.started_ms}`} className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-3 py-2 sm:grid-cols-[10rem_1fr_auto_auto]">
+              <li key={`${run.job}-${run.started_ms}`} className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-3 py-2 @2xl:grid-cols-[10rem_1fr_auto_auto]">
                 <span className="text-muted-foreground tabular-nums" title={stamp(run.started_ms)}>
                   {ago(run.started_ms)}
                 </span>
-                <span className="order-first col-span-2 min-w-0 truncate sm:order-none sm:col-span-1">
+                <span className="order-first col-span-2 min-w-0 truncate @2xl:order-none @2xl:col-span-1">
                   {t(jobTitles[run.job])}
                   <span className="text-muted-foreground">
                     {" "}

@@ -1,5 +1,5 @@
 import i18n from "../i18n";
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -8,6 +8,7 @@ import {
   Copy,
   ExternalLink,
   Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   Plus,
@@ -24,6 +25,7 @@ import type { MessageKey } from "../i18n";
 import {
   copyPending,
   copyText,
+  isObject,
   MASK,
   notAPassword,
   type Settings as Doc,
@@ -65,6 +67,7 @@ import {
   InfoTip,
   Loading,
   Locked,
+  NumberInput,
   OptionCards,
   PageHeader,
   SettingsSection,
@@ -106,7 +109,6 @@ function randomKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 /** The value at a dotted settings path, like `sab.api_key`. */
 const at = (doc: unknown, path: string): unknown => path.split(".").reduce((v, k) => (isObject(v) ? v[k] : undefined), doc);
@@ -201,7 +203,7 @@ const categoryDescriptions: Record<Slug, MessageKey> = {
   library: "settings.category.library.description",
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
-  "download-client": "settings.category.download_client.description",
+  "download-client": "settings.category.download_client.overview",
   notifications: "settings.category.notifications.description",
   access: "settings.category.access.description",
   network: "settings.category.network.description",
@@ -299,19 +301,27 @@ function CategoryNav({ current }: { current: Category }) {
   );
 }
 
+/** The server's own `sab.manual_category`, so it can be picked again after another choice was saved. */
+const DEFAULT_CATEGORY = "uncategorized";
+
 /** The placeholder of a stored secret. Dots read the same in every language. */
 const MASK_DOTS = "••••••••";
 
-/** A stored secret shows as hidden; typing replaces it, and keys can be revealed or generated. */
+/** A stored secret shows as hidden; typing replaces it, emptying the field again keeps it, and keys can be revealed or generated. */
 function SecretField({
   id,
   label,
   value,
+  saved,
+  revision,
+  cleared,
+  saving,
   locked,
   readOnly,
   copyLabel,
   generate,
   reveal,
+  clear,
   noAutofill,
   hint,
   tip,
@@ -322,17 +332,33 @@ function SecretField({
   id: string;
   label: string;
   value: string;
+  /** The value the server holds, so an emptied field goes back to a stored secret instead of removing it. */
+  saved: string;
+  /** Of the settings on the page. Passed in: a settings query of this field's own would refetch when the field
+   * appears and move the draft to a revision the user never saw. */
+  revision: string;
+  /** The IDs of the fields whose Clear button removed the stored key, so an emptied one does not go back to it. Kept
+   * with the draft, which outlives this field. */
+  cleared: Set<string>;
+  /** The field waits for a running save: until that ends, nobody knows which key an emptied field goes back to. */
+  saving: boolean;
   locked: boolean;
   /** The label of the Copy button: "Copy API key". */
   copyLabel: string;
   /** Shown and copied only; `action` changes it. */
   readOnly?: boolean;
   generate?: boolean;
-  /** Settings path of a key the server may reveal, and the label of the Reveal button: "Reveal API key". */
-  reveal?: { path: "sab.api_key" | "sab.unread_api_key" | "auth.api_key" | "webdav.download_key" | "imports.strm_key"; label: string };
+  /** Settings path of a key the server may reveal, and the labels of its button: "Reveal API key" and "Hide API key". */
+  reveal?: {
+    path: "sab.api_key" | "sab.unread_api_key" | "auth.api_key" | "webdav.download_key" | "imports.strm_key";
+    label: string;
+    hide: string;
+  };
+  /** The label of the button that removes a stored secret: "Clear saved key". */
+  clear?: string;
   /** Not a sign-in password, so password managers stay away. */
   noAutofill?: boolean;
-  hint?: string;
+  hint?: ReactNode;
   /** `about` labels the tip button: "About STRM key". */
   tip?: { about: string; text: string };
   error?: ReactNode;
@@ -343,13 +369,18 @@ function SecretField({
   const [shown, setShown] = useState(false);
   const [revealed, setRevealed] = useState<string>();
   const [failed, setFailed] = useState<ReactNode>();
+  const input = useRef<HTMLInputElement>(null);
   const stored = value === MASK;
   const plain = stored ? revealed : value;
+  const visible = stored ? !!revealed : shown;
   // A plain password is a short control; keys with buttons need the full width.
-  const short = !generate && !reveal && !action;
+  const short = !generate && !reveal && !clear && !action;
   const loadKey = async (): Promise<string> => {
     if (!reveal) throw new Error(t("settings.secret.cannot_reveal"));
-    return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal.path } } }))).value;
+    const { value: key } = await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal.path } } }));
+    // Removed elsewhere since this page read the settings.
+    if (!key) throw new Error(t("settings.secret.gone"));
+    return key;
   };
   // The server's reason, or the browser's when the request failed, is English; this page's own messages are not.
   const reason = (e: unknown): ReactNode =>
@@ -360,29 +391,67 @@ function SecretField({
     ) : (
       t("settings.secret.reveal_failed")
     );
-  const show = () => {
+  const hide = () => {
+    setRevealed(undefined);
     setFailed(undefined);
-    void loadKey().then(setRevealed, (e: unknown) => setFailed(reason(e)));
+  };
+  // Any change to the settings, here or elsewhere, may have replaced the key on the server.
+  const latestRevision = useRef(revision);
+  useLayoutEffect(() => {
+    latestRevision.current = revision;
+    hide();
+  }, [revision]);
+  // Counts the new keys this field was given, so a read of the stored one that is still running is dropped.
+  const replaced = useRef(0);
+  const replace = (key: string) => {
+    replaced.current++;
+    if (stored) cleared.delete(id);
+    hide();
+    onChange(key);
+  };
+  /** The stored key; nothing when it did not load, which shows the reason, or when the field holds a new one. */
+  const load = async () => {
+    const started = replaced.current;
+    setFailed(undefined);
+    for (;;) {
+      const read = latestRevision.current;
+      const answer = await loadKey().then(
+        (key) => ({ key, why: undefined }),
+        (e: unknown) => ({ key: undefined, why: reason(e) }),
+      );
+      if (started !== replaced.current) return;
+      if (read !== latestRevision.current) continue;
+      setFailed(answer.why);
+      return answer.key;
+    }
+  };
+  // Only the last click reveals, so no answer is left that could undo a Hide.
+  const reveals = useRef(0);
+  const toggle = () => {
+    if (!stored || visible) {
+      hide();
+      setShown(!visible);
+      return;
+    }
+    const click = ++reveals.current;
+    void load().then((key) => {
+      if (key && click === reveals.current) setRevealed(key);
+    });
   };
   // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it. The
   // clipboard write starts inside the click (copyPending), so Safari accepts it.
   const copy = () => {
-    setFailed(undefined);
-    let keyFailed = false;
-    const copied =
-      plain != null
-        ? copyText(plain)
-        : copyPending(
-            loadKey().catch((e: unknown) => {
-              keyFailed = true;
-              setFailed(reason(e));
-              throw e;
-            }),
-          );
-    void copied
+    let missing = false;
+    const pending = async () => {
+      const key = await load();
+      missing = !key;
+      if (!key) throw new Error("no key");
+      return key;
+    };
+    void (plain ? copyText(plain) : copyPending(pending()))
       .then(() => toast.success(t("common.copied")))
-      // A key that failed to load already shows its reason under the field.
-      .catch((e: Error) => keyFailed || toast.error(e.message));
+      // Without a key there is nothing to say here: the field shows why, or holds a new one.
+      .catch((e: Error) => missing || toast.error(e.message));
   };
   return (
     <Field
@@ -395,26 +464,51 @@ function SecretField({
         </>
       }
       aside={tip && <InfoTip label={tip.about}>{tip.text}</InfoTip>}
-      hint={!stored && value && generate && !reveal ? t("settings.secret.copy_now") : hint}
-      error={failed ?? error}
+      hint={
+        generate && saved === MASK && !stored && value ? (
+          <>
+            <span className="text-foreground block">{t("settings.secret.replaces")}</span>
+            {hint}
+          </>
+        ) : (
+          hint
+        )
+      }
+      error={
+        failed ? (
+          <>
+            {error}
+            {/* Focus stays on the button that failed, so the reason is announced. */}
+            <span role="alert" className="block">
+              {failed}
+            </span>
+          </>
+        ) : (
+          error
+        )
+      }
     >
       <div className="flex flex-wrap gap-2">
         <Input
+          ref={input}
           id={id}
-          type={shown || (stored && revealed) ? "text" : "password"}
+          type={visible ? "text" : "password"}
           className={cn("flex-1 font-mono", !short && "min-w-64")}
           {...(reveal || noAutofill ? notAPassword : { autoComplete: "new-password" })}
           disabled={locked || readOnly}
+          // Not disabled, which would take the focus away.
+          readOnly={saving}
           placeholder={stored ? MASK_DOTS : t("settings.secret.not_set")}
           value={stored ? (revealed ?? "") : value}
           onChange={(e) => {
-            setRevealed(undefined);
-            onChange(e.target.value || (stored ? MASK : ""));
+            // A new value starts hidden, unless the stored one it replaces was revealed.
+            if (stored || !value) setShown(stored && visible);
+            replace(e.target.value || (saved === MASK && (stored || !cleared.has(id)) ? MASK : ""));
           }}
         />
-        {reveal && stored && !revealed && (
-          <IconButton variant="outline" size="icon" label={reveal.label} onClick={show}>
-            <Eye />
+        {reveal && value && (
+          <IconButton variant="outline" size="icon" label={visible ? reveal.hide : reveal.label} onClick={toggle}>
+            {visible ? <EyeOff /> : <Eye />}
           </IconButton>
         )}
         {(plain || (reveal && stored)) && (
@@ -426,14 +520,29 @@ function SecretField({
           <Button
             type="button"
             variant="outline"
+            disabled={saving}
             onClick={() => {
-              setRevealed(undefined);
-              onChange(randomKey());
+              replace(randomKey());
               setShown(true);
             }}
           >
             <KeyRound />
             {t("settings.secret.generate")}
+          </Button>
+        )}
+        {clear && stored && !locked && (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={saving}
+            onClick={() => {
+              replace("");
+              cleared.add(id);
+              // This button goes away with the stored value.
+              input.current?.focus();
+            }}
+          >
+            {clear}
           </Button>
         )}
         {!locked && action}
@@ -442,13 +551,13 @@ function SecretField({
   );
 }
 
-/** A value to paste elsewhere: shown read-only beside its label, with a Copy button. */
+/** A value to paste elsewhere: shown read-only with a Copy button, beside its label, or below it when it may be `long`. */
 function CopyField({
   id,
   label,
   copyLabel,
   value,
-  placeholder,
+  long,
   hint,
 }: {
   id: string;
@@ -456,14 +565,14 @@ function CopyField({
   /** The label of the Copy button: "Copy host". */
   copyLabel: string;
   value: string;
-  placeholder?: string;
+  long?: boolean;
   hint?: ReactNode;
 }) {
   const { t } = useTranslation();
   return (
-    <Field id={id} layout="row" label={label} hint={hint}>
+    <Field id={id} layout={long ? undefined : "row"} label={label} hint={hint}>
       <div className="flex gap-2">
-        <Input id={id} readOnly className="font-mono" placeholder={placeholder} value={value} />
+        <Input id={id} readOnly className="font-mono" value={value} />
         {value && (
           <IconButton
             variant="outline"
@@ -479,6 +588,15 @@ function CopyField({
           </IconButton>
         )}
       </div>
+    </Field>
+  );
+}
+
+/** A value to set elsewhere that nobody copies: plain text beside its label, so it does not look like a field to edit. */
+function TextRow({ label, value, hint }: { label: string; value: string; hint?: ReactNode }) {
+  return (
+    <Field layout="row" label={label} hint={hint}>
+      <p className="md:pt-1.5">{value}</p>
     </Field>
   );
 }
@@ -526,19 +644,22 @@ function LibraryDirs({ value, locked, onChange, empty }: { value: LibraryDir[]; 
   const { t } = useTranslation();
   const set = (i: number, dir: Partial<LibraryDir>) => onChange(value.map((d, j) => (j === i ? { ...d, ...dir } : d)));
   return (
-    <div className="space-y-2">
+    <div className="@container space-y-2">
       {value.length === 0 && <p className="text-muted-foreground text-xs">{empty ?? t("settings.library.dirs.empty")}</p>}
       {value.length > 0 && (
-        <div className="text-muted-foreground hidden grid-cols-[1fr_1fr_2rem] gap-2 text-xs sm:grid" aria-hidden>
+        <div className="text-muted-foreground hidden grid-cols-[1fr_1fr_2rem] gap-2 text-xs @xl:grid" aria-hidden>
           <span>{t("settings.library.dirs.here")}</span>
           <span>{t("settings.library.dirs.arr")}</span>
         </div>
       )}
       {value.map((d, i) => (
-        <div key={i} className="grid grid-cols-[1fr_auto] gap-2 sm:grid-cols-[1fr_1fr_auto]">
+        <div key={i} className="grid grid-cols-[1fr_auto] gap-x-2 gap-y-1.5 pb-2 @xl:grid-cols-[1fr_1fr_auto] @xl:pb-0">
+          <span aria-hidden className="text-muted-foreground col-span-2 text-xs @xl:hidden">
+            {t("settings.library.dirs.here")}
+          </span>
           <Input
             aria-label={t("settings.library.dirs.here")}
-            className="font-mono"
+            className="col-span-2 font-mono @xl:col-span-1"
             // A path is the same in every language. i18next-instrument-ignore-next-line
             placeholder="/media/tv"
             pattern="/.*"
@@ -547,9 +668,12 @@ function LibraryDirs({ value, locked, onChange, empty }: { value: LibraryDir[]; 
             value={d.path}
             onChange={(e) => set(i, { path: e.target.value })}
           />
+          <span aria-hidden className="text-muted-foreground col-span-2 text-xs @xl:hidden">
+            {t("settings.library.dirs.arr")}
+          </span>
           <Input
             aria-label={t("settings.library.dirs.arr_label")}
-            className="order-last col-span-2 font-mono sm:order-none sm:col-span-1"
+            className="font-mono"
             // Empty means the same path, so the folder here is the example.
             placeholder={d.path || "/tv"}
             pattern="/.*"
@@ -573,6 +697,10 @@ function LibraryDirs({ value, locked, onChange, empty }: { value: LibraryDir[]; 
     </div>
   );
 }
+
+/** The save bar goes away with the edits; keep focus on the category heading instead of <body>. */
+const focusHeading = (options?: FocusOptions) =>
+  document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus(options);
 
 /** Offers a restart when a save starts needing one, and keeps offering it until then. */
 function RestartBanner({ required }: { required: boolean }) {
@@ -616,7 +744,7 @@ function RestartBanner({ required }: { required: boolean }) {
             <AlertDialogDescription>
               {/* Whole sentences, each its own message, shown one after another. */}
               {[
-                t("settings.restart.description"),
+                t("settings.restart.applies"),
                 reads + imports === 0 && t("settings.restart.idle"),
                 reads > 0 && t("settings.restart.streams", { count: reads }),
                 imports > 0 && t("settings.restart.imports", { count: imports }),
@@ -714,26 +842,61 @@ export function Settings() {
   const [draft, setDraft] = useState<Doc | null>(null);
   const bucketCheck = useBucketCheck();
   const bucketTest = useRef<HTMLButtonElement>(null);
+  const saveButton = useRef<HTMLButtonElement>(null);
   const [bucketOff, setBucketOff] = useState(false);
   const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
-  // The server document the draft started from, so updates from elsewhere keep the user's edits.
-  const base = useRef<Doc | null>(null);
+  // Remounts the category input, whose unfinished text is not in the draft.
+  const [discards, setDiscards] = useState(0);
+  // The secrets whose Clear button was used, for `SecretField`.
+  const [cleared] = useState(() => new Set<string>());
+  // The server's answer the draft started from, so updates from elsewhere keep the user's edits.
+  const base = useRef<Schemas["SettingsView"] | null>(null);
   // The draft the last save sent, so a field error goes once the user edits that field.
   const submitted = useRef<Doc | null>(null);
+  // The drafts sent since `base`, oldest first, until the page knows whether the server stored them.
+  const inFlight = useRef<Doc[]>([]);
+  // The draft on the page now, so a finished save knows whether edits followed it.
+  const latest = useRef(draft);
+  useLayoutEffect(() => {
+    latest.current = draft;
+  }, [draft]);
+  const saving = save.isPending;
+  // A save failed and no read told how it ended, so the server may hold what it sent. Only a read ends this, not
+  // Discard or leaving the page. Browsers may round the clock; a read at the same time counts as older, which only
+  // keeps the buttons enabled and the maintenance jobs waiting.
+  const unread = settings.dataUpdatedAt <= save.unreadSince;
+  // Discard drops the error and the draft, so nothing is left to save even while the settings are unread.
+  const unconfirmed = save.isError && unread;
   useEffect(() => {
-    if (!settings.data) return;
+    // Server data waits while a save runs: only its end tells what the draft is based on.
+    if (!settings.data || saving || unconfirmed) return;
     const next = settings.data.settings;
     // React may run the updater after this effect returns, so it must not read the ref.
-    const prev = base.current;
-    setDraft((d) => (d && prev ? (rebase(d, prev, next) as Doc) : next));
-    base.current = next;
-  }, [settings.data]);
-  const dirty = !!draft && !!settings.data && !same(draft, settings.data.settings);
+    const prev = base.current?.settings;
+    const sent = inFlight.current;
+    setDraft((d) => {
+      if (!d || !prev) return next;
+      // An edit made after a save was sent stays, even one back to the old value.
+      let doc = next;
+      let from = prev;
+      for (const to of [...sent, d]) {
+        doc = rebase(to, from, doc) as Doc;
+        from = to;
+      }
+      return doc;
+    });
+    base.current = settings.data;
+    inFlight.current = [];
+  }, [settings.data, saving, unconfirmed]);
+  // Until the end of a save is known, even the old value is a change from what it sent.
+  const dirty = !!draft && !!settings.data && (saving || unconfirmed || !same(draft, settings.data.settings));
   // An open notification sheet with unsaved edits. It saves on its own, so only leaving the page checks it.
   const [sheetDirty, setSheetDirty] = useState(false);
-  const leaving = dirty || sheetDirty;
+  // Text in the category input that is not a category yet, so the draft does not have it.
+  const [unfinished, setUnfinished] = useState(false);
+  const leaving = dirty || sheetDirty || unfinished;
   const blocker = useBlocker(({ currentLocation, nextLocation }) => leaving && currentLocation.pathname !== nextLocation.pathname);
   useEffect(() => {
     if (!leaving) return;
@@ -757,12 +920,17 @@ export function Settings() {
   const locked = (path: string) => view.locked.some((l) => l === path || path.startsWith(`${l}.`) || l.startsWith(`${path}.`));
   const patch = <K extends keyof Doc>(key: K, value: Partial<Doc[K]>) =>
     setDraft((d) => (d ? { ...d, [key]: { ...d[key], ...value } } : d));
-  // The server may rewrite what it stores (secrets come back masked), so the saved document replaces the draft.
-  const reset = (doc: Doc) => {
-    setDraft(doc);
+  const discard = () => {
+    setDraft(view.settings);
+    setDiscards((n) => n + 1);
+    inFlight.current = [];
     setRefused(null);
+    save.reset();
+    // The settings on the page may be older than what the failed save stored.
+    if (unread) void settings.refetch();
   };
   const saved = view.settings;
+  const secrets = { revision: view.revision, cleared, saving };
   const ssoSaved = saved.auth.oidc.issuer !== "";
   const proven = auth.data?.method === "sso" && auth.data.sso_current;
   // What the SSO proof covers: not the display name, and the public URL only while it supplies the redirect URI.
@@ -787,19 +955,30 @@ export function Settings() {
   const bucket = bucketGate(view.settings.par2_bucket, view.revision, draft.par2_bucket, tested(bucketCheck));
   const send = () => {
     // Only what this page changed, on the revision it was read at: a stale page must not
-    // revert the provider proxy or any other setting saved elsewhere.
+    // revert the provider proxy or any other setting saved elsewhere. That is `base`, not
+    // `view`, which may be newer than the draft while nobody knows how the last save ended.
+    const from = base.current ?? view;
     submitted.current = draft;
-    save.mutate({ revision: view.revision, changes: changed(draft, view.settings) }, {
-      onSuccess: (view) => {
-        reset(view.settings);
+    inFlight.current.push(draft);
+    save.mutate({ revision: from.revision, changes: changed(draft, from.settings) }, {
+      onSuccess: () => {
+        // What was sent is saved, so the effect above replaces it with the server's version (secrets come back
+        // masked) and keeps the edits made since.
+        base.current = { ...from, settings: draft };
+        inFlight.current = [];
+        setRefused(null);
         // The save moved the revision, so an earlier test no longer counts.
         bucketCheck.reset();
-        toast.success(t("settings.save.done"));
+        // The save bar goes away unless edits followed; the page must not jump to its top on every save.
+        if (document.activeElement === saveButton.current && same(latest.current, draft)) focusHeading({ preventScroll: true });
+        // The save bar stays for those edits, and the usual corner would cover its buttons.
+        toast.success(t("settings.save.done"), same(latest.current, draft) ? undefined : { position: "top-right" });
       },
     });
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (!dirty || save.isPending) return;
     if (passwordOffRefusal) {
       toast.error(passwordOffRefusal);
       return;
@@ -843,7 +1022,12 @@ export function Settings() {
     return message && <span lang="en">{message}</span>;
   };
   const address = new URL(URL.canParse(saved.network.public_url) ? saved.network.public_url : location.origin);
-  const addressHint = saved.network.public_url ? t("settings.address.public_url") : t("settings.address.browser");
+  const urlBase = address.pathname.replace(/\/+$/, "");
+  const addressHint = saved.network.public_url ? (
+    <Trans i18nKey="settings.address.public_url_link" components={{ settings_link: <Link to="/settings/network" className={inlineLink} /> }} />
+  ) : (
+    t("settings.address.browser")
+  );
   /** Changes that convert library files go through a preview of the saved settings. */
   const previewChange = (req: PreviewRequest) => {
     if (dirty) setRefused(req);
@@ -880,6 +1064,7 @@ export function Settings() {
                     label={t("settings.sab.host")}
                     copyLabel={t("settings.sab.copy_host")}
                     value={address.hostname}
+                    long
                     hint={addressHint}
                   />
                   <CopyField
@@ -888,58 +1073,76 @@ export function Settings() {
                     copyLabel={t("settings.sab.copy_port")}
                     value={address.port || (address.protocol === "https:" ? "443" : "80")}
                   />
-                  <Field id="sab-ssl" layout="row" label={t("settings.sab.ssl")}>
-                    <Input id="sab-ssl" readOnly value={address.protocol === "https:" ? t("settings.sab.ssl_yes") : t("settings.sab.ssl_no")} />
-                  </Field>
-                  <CopyField
-                    id="sab-url-base"
-                    label={t("settings.sab.url_base")}
-                    copyLabel={t("settings.sab.copy_url_base")}
-                    value={address.pathname.replace(/\/+$/, "")}
-                    // The missing-value mark is the same in every language. i18next-instrument-ignore-next-line
-                    placeholder="–"
-                    hint={address.pathname.replace(/\/+$/, "") ? undefined : t("settings.sab.url_base_empty")}
-                  />
+                  {address.protocol === "https:" ? (
+                    <TextRow label={t("settings.sab.ssl")} value={t("settings.sab.ssl_yes")} hint={t("settings.sab.ssl_yes_hint")} />
+                  ) : (
+                    <TextRow label={t("settings.sab.ssl")} value={t("settings.sab.ssl_no")} hint={t("settings.sab.ssl_no_hint")} />
+                  )}
+                  {urlBase ? (
+                    <CopyField
+                      id="sab-url-base"
+                      label={t("settings.sab.url_base")}
+                      copyLabel={t("settings.sab.copy_url_base")}
+                      value={urlBase}
+                    />
+                  ) : (
+                    <TextRow
+                      label={t("settings.sab.url_base")}
+                      value={t("settings.sab.url_base_none")}
+                      hint={t("settings.sab.url_base_none_hint")}
+                    />
+                  )}
+                </SettingsPanel>
+                <SettingsPanel title={t("settings.sab.arr_access")}>
                   <SecretField
+                    {...secrets}
                     id="sab-key"
                     label={t("settings.sab.api_key")}
                     copyLabel={t("settings.sab.api_key_copy")}
                     value={draft.sab.api_key}
+                    saved={saved.sab.api_key}
                     locked={locked("sab.api_key")}
                     generate
-                    reveal={{ path: "sab.api_key", label: t("settings.sab.api_key_reveal") }}
+                    reveal={{ path: "sab.api_key", label: t("settings.sab.api_key_reveal"), hide: t("settings.sab.api_key_hide") }}
+                    hint={t("settings.sab.api_key_access")}
                     onChange={(api_key) => patch("sab", { api_key })}
                   />
+                </SettingsPanel>
+                <SettingsPanel title={t("settings.sab.streaming_access")}>
                   <SecretField
+                    {...secrets}
                     id="sab-unread-key"
                     label={t("settings.sab.unread_key")}
                     copyLabel={t("settings.sab.unread_key_copy")}
                     value={draft.sab.unread_api_key}
+                    saved={saved.sab.unread_api_key}
                     locked={locked("sab.unread_api_key")}
                     generate
-                    reveal={{ path: "sab.unread_api_key", label: t("settings.sab.unread_key_reveal") }}
-                    hint={t("settings.sab.unread_key_hint")}
-                    tip={{ about: t("settings.sab.unread_key_about"), text: t("settings.sab.unread_key_tip") }}
-                    error={fieldError("sab.unread_api_key", "sab.api_key")}
-                    action={
-                      draft.sab.unread_api_key === MASK && (
-                        <Button type="button" variant="outline" onClick={() => patch("sab", { unread_api_key: "" })}>
-                          {t("settings.sab.clear_key")}
-                        </Button>
-                      )
+                    reveal={{ path: "sab.unread_api_key", label: t("settings.sab.unread_key_reveal"), hide: t("settings.sab.unread_key_hide") }}
+                    hint={
+                      <Trans
+                        i18nKey="settings.sab.unread_key_access"
+                        components={{ settings_link: <Link to="/settings/maintenance" className={inlineLink} /> }}
+                      />
                     }
+                    error={fieldError("sab.unread_api_key", "sab.api_key")}
+                    clear={t("settings.sab.clear_key")}
                     onChange={(unread_api_key) => patch("sab", { unread_api_key })}
                   />
                 </SettingsPanel>
-                <SettingsPanel title={t("settings.sab.categories")}>
+                <SettingsPanel title={t("settings.sab.categories_scope")}>
                   <Field
                     id="categories"
                     label={label(t("settings.sab.categories"), "sab.categories")}
                     hint={t("settings.sab.categories_hint")}
                   >
                     <TagInput
+                      key={discards}
                       id="categories"
                       disabled={locked("sab.categories")}
+                      remove={(name) => t("settings.sab.categories_remove", { name })}
+                      invalid={t("settings.sab.categories_invalid")}
+                      onUnfinished={setUnfinished}
                       value={draft.sab.categories}
                       onChange={(categories) => patch("sab", { categories })}
                     />
@@ -960,7 +1163,8 @@ export function Settings() {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {[...new Set([saved.sab.manual_category, ...draft.sab.categories])].map((c) => (
+                        {/* The choice in use stays listed after its category is removed, and clients are still offered it. */}
+                        {[...new Set([DEFAULT_CATEGORY, saved.sab.manual_category, draft.sab.manual_category, ...draft.sab.categories])].map((c) => (
                           <SelectItem key={c} value={c}>
                             {c}
                           </SelectItem>
@@ -1090,13 +1294,15 @@ export function Settings() {
                       )}
                     </Field>
                     <SecretField
+                      {...secrets}
                       id="strm-key"
                       label={t("settings.library.strm.key")}
                       copyLabel={t("settings.library.strm.key_copy")}
                       value={draft.imports.strm_key}
+                      saved={saved.imports.strm_key}
                       locked={locked("imports.strm_key")}
                       readOnly
-                      reveal={{ path: "imports.strm_key", label: t("settings.library.strm.key_reveal") }}
+                      reveal={{ path: "imports.strm_key", label: t("settings.library.strm.key_reveal"), hide: t("settings.library.strm.key_hide") }}
                       hint={t("settings.library.strm.key_hint")}
                       tip={{ about: t("settings.library.strm.key_about"), text: t("settings.library.strm.key_tip") }}
                       action={
@@ -1177,6 +1383,7 @@ export function Settings() {
                     <Slider
                       id="health-import-percent"
                       aria-label={t("settings.imports.sample")}
+                      aria-valuetext={draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
                       min={5}
                       max={100}
                       step={5}
@@ -1218,16 +1425,14 @@ export function Settings() {
                     hint={t("settings.imports.retention_hint")}
                     error={fieldError("queue.nzb_retention_days")}
                   >
-                    <Input
+                    <NumberInput
                       id="queue-retention"
-                      type="number"
                       className="w-28"
                       min={0}
                       max={3650}
-                      required
                       disabled={locked("queue.nzb_retention_days")}
                       value={draft.queue.nzb_retention_days}
-                      onChange={(e) => patch("queue", { nzb_retention_days: Number(e.target.value) })}
+                      onChange={(nzb_retention_days) => patch("queue", { nzb_retention_days })}
                     />
                   </Field>
                 </SettingsPanel>
@@ -1305,6 +1510,9 @@ export function Settings() {
                       <Slider
                         id="health-percent"
                         aria-label={t("settings.health.sample")}
+                        aria-valuetext={draft.health.check_percent === 100
+                          ? t("settings.every_segment")
+                          : pct(draft.health.check_percent)}
                         min={5}
                         max={100}
                         step={5}
@@ -1338,7 +1546,6 @@ export function Settings() {
                   {draft.health.auto_repair && (
                     <Field
                       id="health-unowned"
-                      layout="row"
                       label={label(t("settings.health.unowned"), "health.unowned_action")}
                       hint={t("settings.health.unowned_hint")}
                     >
@@ -1352,7 +1559,7 @@ export function Settings() {
                           })
                         }
                       >
-                        <SelectTrigger id="health-unowned" className="w-full">
+                        <SelectTrigger id="health-unowned" className="min-h-8 w-full py-1 text-left whitespace-normal data-[size=default]:h-auto *:data-[slot=select-value]:line-clamp-none">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1445,6 +1652,15 @@ export function Settings() {
                       patch("health", { degraded_tolerance })
                     }
                   />
+                  <Toggle
+                    id="health-par2"
+                    label={label(t("settings.health.par2"), "health.par2_repair")}
+                    aside={<InfoTip label={t("settings.health.par2_about")}>{t("settings.health.par2_tip")}</InfoTip>}
+                    hint={t("settings.health.par2_hint")}
+                    disabled={locked("health.par2_repair")}
+                    checked={draft.health.par2_repair}
+                    onChange={(par2_repair) => patch("health", { par2_repair })}
+                  />
                 </SettingsPanel>
                 {bucketShown(view) && (
                   <BucketSettings
@@ -1478,11 +1694,15 @@ export function Settings() {
                   value={draft.maintenance}
                   locked={locked}
                   invalid={invalid}
+                  // Until the end of a save is known, neither is what the server holds, so the jobs wait then too,
+                  // also after Discard.
                   unreadScopeDirty={
+                    saving ||
+                    unread ||
                     draft.maintenance.unread_days !== saved.maintenance.unread_days ||
                     !same(draft.maintenance.unread_categories, saved.maintenance.unread_categories)
                   }
-                  recoveryBudgetDirty={draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
+                  recoveryBudgetDirty={saving || unread || draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
                   onChange={(maintenance) => setDraft((d) => (d ? { ...d, maintenance } : d))}
                 />
               </Section>
@@ -1539,6 +1759,7 @@ export function Settings() {
                     label={t("settings.webdav.address")}
                     copyLabel={t("settings.webdav.address_copy")}
                     value={address.href}
+                    long
                     hint={addressHint}
                   />
                   <Field id="dav-user" layout="row" label={label(t("settings.webdav.user"), "webdav.user")} error={fieldError("webdav.user")}>
@@ -1552,23 +1773,27 @@ export function Settings() {
                     />
                   </Field>
                   <SecretField
+                    {...secrets}
                     id="dav-password"
                     label={t("settings.webdav.password")}
                     copyLabel={t("settings.webdav.password_copy")}
                     value={draft.webdav.password}
+                    saved={saved.webdav.password}
                     locked={locked("webdav.password")}
                     onChange={(password) => patch("webdav", { password })}
                   />
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.webdav.links")}>
                   <SecretField
+                    {...secrets}
                     id="dav-download-key"
                     label={t("settings.webdav.download_key")}
                     copyLabel={t("settings.webdav.download_key_copy")}
                     value={draft.webdav.download_key}
+                    saved={saved.webdav.download_key}
                     locked={locked("webdav.download_key")}
                     generate
-                    reveal={{ path: "webdav.download_key", label: t("settings.webdav.download_key_reveal") }}
+                    reveal={{ path: "webdav.download_key", label: t("settings.webdav.download_key_reveal"), hide: t("settings.webdav.download_key_hide") }}
                     hint={t("settings.webdav.download_key_hint")}
                     onChange={(download_key) => patch("webdav", { download_key })}
                   />
@@ -1621,20 +1846,16 @@ export function Settings() {
                         />
                       </Field>
                       <SecretField
+                        {...secrets}
                         id="rclone-rc-password"
                         label={t("settings.webdav.rc_password")}
                         copyLabel={t("settings.webdav.rc_password_copy")}
                         value={draft.rclone_rc.password}
+                        saved={saved.rclone_rc.password}
                         locked={locked("rclone_rc.password")}
                         noAutofill
                         error={fieldError("rclone_rc.password")}
-                        action={
-                          draft.rclone_rc.password === MASK && (
-                            <Button type="button" variant="outline" onClick={() => patch("rclone_rc", { password: "" })}>
-                              {t("settings.webdav.clear_password")}
-                            </Button>
-                          )
-                        }
+                        clear={t("settings.webdav.clear_password")}
                         onChange={(password) => patch("rclone_rc", { password })}
                       />
                     </>
@@ -1714,7 +1935,7 @@ export function Settings() {
             {category.slug === "access" && (
               <Section category={category}>
                 <SettingsPanel title={t("settings.access.sign_in")}>
-                  <div className="space-y-3">
+                  <div className="@container space-y-3">
                     <Label>{label(t("settings.access.mode.label"), "auth.mode")}</Label>
                     <OptionCards
                       label={t("settings.access.mode.label")}
@@ -1791,13 +2012,18 @@ export function Settings() {
                     />
                   </Field>
                   <SecretField
+                    {...secrets}
                     id="oidc-client-secret"
                     label={t("settings.access.sso.client_secret")}
                     copyLabel={t("settings.access.sso.client_secret_copy")}
                     value={draft.auth.oidc.client_secret}
+                    // Emptied, it stays empty and the server refuses the save: bringing the stored secret back could
+                    // send it to a new issuer.
+                    saved=""
+                    clear={t("settings.access.sso.client_secret_clear")}
                     locked={locked("auth.oidc.client_secret")}
                     noAutofill
-                    error={fieldError("auth.oidc.client_secret")}
+                    error={fieldError("auth.oidc.client_secret", "auth.oidc.issuer")}
                     onChange={(client_secret) => oidc({ client_secret })}
                   />
                   <Field
@@ -1867,13 +2093,15 @@ export function Settings() {
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.access.api.panel")}>
                   <SecretField
+                    {...secrets}
                     id="admin-key"
                     label={t("settings.access.api.key")}
                     copyLabel={t("settings.access.api.key_copy")}
                     value={draft.auth.api_key}
+                    saved={saved.auth.api_key}
                     locked={locked("auth.api_key")}
                     generate
-                    reveal={{ path: "auth.api_key", label: t("settings.access.api.key_reveal") }}
+                    reveal={{ path: "auth.api_key", label: t("settings.access.api.key_reveal"), hide: t("settings.access.api.key_hide") }}
                     hint={t("settings.access.api.key_hint")}
                     onChange={(api_key) => patch("auth", { api_key })}
                   />
@@ -1976,8 +2204,7 @@ export function Settings() {
         description={t(categoryDiscards[category.slug])}
         onKeep={() => blocker.reset?.()}
         onDiscard={() => {
-          reset(view.settings);
-          save.reset();
+          discard();
           blocker.proceed?.();
         }}
       />
@@ -2003,17 +2230,22 @@ export function Settings() {
           <Button
             type="button"
             variant="outline"
-            disabled={!dirty || save.isPending}
+            // After a failed save there may be nothing to discard but the error.
+            disabled={!(dirty || save.isError) || save.isPending}
             onClick={() => {
-              reset(view.settings);
-              save.reset();
-              // The save bar goes away with the edits; keep focus on the category heading instead of <body>.
-              document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus();
+              discard();
+              focusHeading();
             }}
           >
             {t("settings.save.discard")}
           </Button>
-          <Button form="settings" disabled={!dirty || save.isPending}>
+          <Button
+            ref={saveButton}
+            form="settings"
+            // Not `disabled`: focus would leave the button while a save runs, and after one that failed.
+            aria-disabled={!dirty || save.isPending}
+            className="aria-disabled:opacity-50"
+          >
             {save.isPending && <Loader2 className="animate-spin" />}
             {save.isPending ? t("settings.save.saving") : t("settings.save.save")}
           </Button>

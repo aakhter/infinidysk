@@ -1,5 +1,5 @@
 //! Explicit migration-only admission. Failed reads retain their full allowance.
-use infinidysk_nntp::{Body, Client, Error, Workload};
+use infinidysk_nntp::{Body, Client, Error};
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
@@ -116,7 +116,7 @@ impl Sizing {
             self.persist(self.usage()?).await?;
         }
         // Never cancel a physical read to admit another one. NNTP owns transport deadlines.
-        let result = client.body(id, Workload::Queue, None).await;
+        let result = client.migration_body(id).await;
         if let Ok(body) = &result {
             let bytes = body.data.len() as u64;
             if bytes > ARTICLE {

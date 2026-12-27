@@ -25,7 +25,7 @@ use infinidysk_nntp::{
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
 use infinidysk_stream::{Budget, Cache, CacheConfig, DiskConfig, Fault};
-use infinidysk_vfs::{ReadVersion, Tracing, Vfs};
+use infinidysk_vfs::{ReadAhead, ReadVersion, Tracing, Vfs};
 use infinidysk_webdav::{Access, Auth as DavAuth, WebDav};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock, mpsc, watch};
@@ -379,7 +379,8 @@ pub struct DatabaseUnreachable(String);
 ///
 /// 1. `open`: the database, with a pending restore, the switch to PostgreSQL and the
 ///    import of a C# install. It can end `serve` before anything else starts.
-/// 2. `load_settings`.
+/// 2. `load_settings`, then the repair jobs a crash interrupted are settled, also when
+///    repairs are off.
 /// 3. `start_providers`: provider usage and its task, the NNTP client, the saved repair
 ///    articles, the task that keeps idle connections warm.
 /// 4. The database statistics task.
@@ -392,7 +393,7 @@ pub struct DatabaseUnreachable(String);
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
 ///     the SAB API, the Arr client.
-/// 13. Cleanup, the library, repairs (an experiment), the repair bucket connection (an
+/// 13. Cleanup, the library, repairs (when they are on), the repair bucket connection (an
 ///     experiment; it does not wait for the bucket), backups, maintenance, Arr discovery,
 ///     the update check, the PostgreSQL migration worker.
 /// 14. The admin API and the routes, then the HTTP server.
@@ -491,6 +492,10 @@ async fn serve_inner(
         .await
         .context("recording the running version")?;
     let (store, settings, tuning) = load_settings(&db, &overrides, &default_cache_dir).await?;
+    // Before any task can read or claim these jobs, also when repairs are off.
+    db.resume_par2(infinidysk_db::now_ms())
+        .await
+        .context("settling interrupted repair jobs")?;
 
     let Providers {
         quotas,
@@ -572,13 +577,8 @@ async fn serve_inner(
     notifications.configure(&settings.notification_destinations);
     let queue_events = Arc::clone(&notifications);
     let queue = Arc::new(
-        Queue::new(db.clone(), Arc::clone(&client)).with_import_observer(move |job, status| {
-            let event = match status {
-                infinidysk_db::JobStatus::Failed => config::NotificationEvent::ImportFailed,
-                infinidysk_db::JobStatus::Completed => config::NotificationEvent::ImportCompleted,
-            };
-            queue_events.emit(event, job.0);
-        }),
+        Queue::new(db.clone(), Arc::clone(&client))
+            .with_import_observer(move |job| queue_events.emit_import(job)),
     );
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
@@ -721,6 +721,7 @@ async fn serve_inner(
     } else {
         None
     };
+    let health_queue = Arc::clone(&queue);
     let mut health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?
         .with_action_observer(move |item, actionable| {
@@ -729,7 +730,7 @@ async fn serve_inner(
             } else {
                 config::NotificationEvent::HealthRecovered
             };
-            health_events.emit(event, item.0);
+            health_events.emit_file(event, item.id.0, health_queue.file_report_name(item));
         })
         .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder))
         .with_gates(importing.clone(), streaming.clone())
@@ -879,8 +880,10 @@ async fn serve_inner(
         "playback-damage",
         record_playback_damage(fault_rx, Arc::clone(&health), db.clone()),
     );
-    if !infinidysk_core::experiments().is_empty() {
-        tracing::warn!(experiments = ?infinidysk_core::experiments(), "experiments on");
+    let mut experiments = infinidysk_core::experiments().to_vec();
+    experiments.retain(|name| name != "par2-repair");
+    if !experiments.is_empty() {
+        tracing::warn!(?experiments, "experiments on");
     }
     trace_reads(boot, &vfs);
     let unread = crate::metrics::unread::Unread::load(&db, replaced)
@@ -1005,6 +1008,7 @@ async fn serve_inner(
         native_cache_error,
         default_cache_dir,
         experiments: settings.experiments.clone(),
+        par2_repair: settings.health.par2_repair,
         rclone_rc: settings.rclone_rc.clone(),
         handoff: Arc::clone(&handoff),
     };
@@ -1543,7 +1547,16 @@ async fn load_settings(
     crate::maintenance::schedule_dead_links(db, &mut store).await;
     // Keep the startup snapshot out of the server future as settings grow.
     let settings = Box::new(store.settings().clone());
-    infinidysk_core::enable_experiments(&settings.experiments);
+    // ponytail: the PAR2 setting still uses the switch it had as an experiment, which is
+    // read once per process. Pass it to each part when it should apply without a restart.
+    let mut on = settings.experiments.clone();
+    on.extend(
+        settings
+            .health
+            .par2_repair
+            .then(|| "par2-repair".to_owned()),
+    );
+    infinidysk_core::enable_experiments(&on);
     let tuning = effective_tuning(&settings.performance, default_cache_dir);
     Ok((store, settings, tuning))
 }
@@ -1699,7 +1712,7 @@ fn build_vfs(
         Budget::new(
             usize::try_from(u64::from(tuning.read_ahead_memory_mb) * MB).unwrap_or(usize::MAX),
         ),
-        u64::from(tuning.read_ahead_mb) * MB,
+        read_ahead(&settings.performance),
         &settings.mount.dir,
     )
     .with_meta_cache_bytes(settings.performance.preset.meta_cache_bytes())
@@ -2008,6 +2021,7 @@ pub struct Live {
     /// The disk cache folder when none is saved: `cache` in the config folder.
     default_cache_dir: String,
     experiments: Vec<String>,
+    par2_repair: bool,
     /// The rclone RC client is built at startup.
     rclone_rc: config::RcloneRc,
     handoff: Arc<crate::handoff::Writer>,
@@ -2137,7 +2151,7 @@ impl Live {
         let tuning = effective_tuning(&settings.performance, &self.default_cache_dir);
         self.dav
             .vfs
-            .set_read_ahead(u64::from(tuning.read_ahead_mb) * MB);
+            .set_read_ahead(read_ahead(&settings.performance));
         self.dav
             .vfs
             .set_meta_cache_bytes(settings.performance.preset.meta_cache_bytes());
@@ -2173,6 +2187,7 @@ impl Live {
             || tuning.fuse_max_readahead_kb != self.tuning.fuse_max_readahead_kb
             || tuning.fuse_max_background != self.tuning.fuse_max_background
             || settings.experiments != self.experiments
+            || settings.health.par2_repair != self.par2_repair
             || ((settings.rclone_rc.enabled || self.rclone_rc.enabled)
                 && settings.rclone_rc != self.rclone_rc)
     }
@@ -2246,6 +2261,17 @@ const fn fuse_off_reason(setting: bool) -> &'static str {
         "FUSE mounts need Linux; use WebDAV"
     } else {
         "turned off in Settings → Mount"
+    }
+}
+
+fn read_ahead(performance: &config::Performance) -> ReadAhead {
+    if let Some(mb) = performance.read_ahead_mb {
+        return ReadAhead::Fixed(u64::from(mb) * MB);
+    }
+    let bytes = u64::from(performance.preset.tuning().read_ahead_mb) * MB;
+    match performance.preset {
+        config::Preset::LowResources => ReadAhead::Fixed(bytes),
+        config::Preset::Balanced | config::Preset::MaxPlayback => ReadAhead::Adaptive(bytes),
     }
 }
 
@@ -2404,6 +2430,19 @@ pub(crate) fn endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_read_ahead_respects_explicit_limits_and_low_resources() {
+        let mut performance = config::Performance::default();
+        assert_eq!(read_ahead(&performance), ReadAhead::Adaptive(60 * MB));
+        performance.read_ahead_mb = Some(60);
+        assert_eq!(read_ahead(&performance), ReadAhead::Fixed(60 * MB));
+        performance.read_ahead_mb = None;
+        performance.preset = config::Preset::LowResources;
+        assert_eq!(read_ahead(&performance), ReadAhead::Fixed(20 * MB));
+        performance.preset = config::Preset::MaxPlayback;
+        assert_eq!(read_ahead(&performance), ReadAhead::Adaptive(150 * MB));
+    }
 
     const PG: &str = "postgres://u:p@127.0.0.1:1/x";
 

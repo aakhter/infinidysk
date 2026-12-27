@@ -419,6 +419,8 @@ struct Fetch {
     expect: Arc<Mutex<Option<Expect>>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
+    /// This segment already used its one retry after a final-article transfer timeout.
+    timeout_retried: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
     /// before the whole article is in.
     partial: Option<Partial>,
@@ -544,12 +546,14 @@ enum WindowState {
     Steady,
 }
 
-/// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. Keeps up to `prefetch` segments in
-/// flight ahead of the read position; a seek inside that window keeps them.
+/// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. A seek inside the current window
+/// keeps the segments already in flight.
 pub struct SegmentReader {
     client: Arc<Client>,
     layout: Arc<Layout>,
     prefetch: usize,
+    /// The ramp for open-ended playback may grow past the ordinary window.
+    sequential_prefetch: usize,
     prewarm: bool,
     /// Background-priority reads that fail instead of filling, padding or cutting.
     strict: bool,
@@ -628,6 +632,7 @@ impl SegmentReader {
             client,
             layout,
             prefetch,
+            sequential_prefetch: prefetch,
             prewarm: true,
             strict: false,
             background: Workload::Health,
@@ -669,6 +674,13 @@ impl SegmentReader {
             sampled: None,
             runtime: None,
         }
+    }
+
+    /// Let sustained playback grow beyond the window used for prewarming and bounded reads.
+    #[must_use]
+    pub fn with_sequential_prefetch(mut self, segments: usize) -> Self {
+        self.sequential_prefetch = self.prefetch.max(segments);
+        self
     }
 
     /// Whether opening or a far seek opens connections for the window ahead (default on).
@@ -1012,7 +1024,7 @@ impl SegmentReader {
 
     /// Segments to keep in flight ahead of the reader. Open-ended reads ramp smoothly with
     /// delivered bytes (`2.5x`) from a segment-size-appropriate floor so short seeks stay
-    /// bounded while sequential playback reaches full `prefetch` by 24 MB delivered.
+    /// bounded. A 60 MB window fills after 24 MB delivered.
     fn ahead(&self) -> usize {
         if self.background == Workload::Warm {
             // Expand on progress, including after seeks.
@@ -1034,7 +1046,12 @@ impl SegmentReader {
                 .unwrap_or(usize::MAX)
                 .min(self.initial);
             let ramped_segments = usize::try_from(ramped.div_ceil(step)).unwrap_or(usize::MAX);
-            return floor.max(ramped_segments).min(self.prefetch);
+            let ceiling = if self.strict {
+                self.prefetch
+            } else {
+                self.sequential_prefetch
+            };
+            return floor.max(ramped_segments).min(ceiling);
         }
         let target_bytes = SMALL_INITIAL_AHEAD_BYTES.max(ramped);
         usize::try_from(target_bytes.div_ceil(step))
@@ -1162,6 +1179,7 @@ impl SegmentReader {
                     started: Instant::now(),
                     expect,
                     waited: false,
+                    timeout_retried: false,
                     partial: None,
                     urgent: None,
                     demand,
@@ -1253,6 +1271,7 @@ impl SegmentReader {
                 started: Instant::now(),
                 expect,
                 waited: false,
+                timeout_retried: false,
                 partial,
                 urgent,
                 demand,
@@ -1337,19 +1356,23 @@ impl SegmentReader {
 
     /// Partial-body progress channel for a fetch, or `(None, None)` when this reader
     /// serves only whole verified articles. On a retry after bytes were already served,
-    /// streaming stops and the prior partial state stays for the divergence check.
+    /// streaming stops and the prior partial state stays for the divergence check, also
+    /// when the reader switched to whole articles after serving them.
     fn partial_fetch(
         &self,
         armed: bool,
         previous: Option<Partial>,
     ) -> (Option<Progress>, Option<Partial>) {
-        if self.strict || self.delivery == ArticleDelivery::Whole {
+        if self.strict {
             return (None, None);
         }
         if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
             // Compare the replacement with every byte already delivered before serving more.
             old.stopped = true;
             return (None, Some(old));
+        }
+        if self.delivery == ArticleDelivery::Whole {
+            return (None, None);
         }
         let wanted = Arc::new(AtomicBool::new(armed));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1366,6 +1389,7 @@ impl SegmentReader {
         cx: &mut Context<'_>,
         index: usize,
         previous: Option<Partial>,
+        timeout_retried: bool,
     ) -> Poll<io::Result<()>> {
         self.head = index;
         let gap_epoch = self.gap_epoch();
@@ -1426,6 +1450,7 @@ impl SegmentReader {
             started: Instant::now(),
             expect,
             waited: true,
+            timeout_retried,
             partial,
             urgent: None,
             demand: Some(demand),
@@ -1780,20 +1805,38 @@ impl SegmentReader {
             return Poll::Pending;
         };
         let Fetch {
-            gap_epoch, partial, ..
+            gap_epoch,
+            partial,
+            wait,
+            timeout_retried,
+            ..
         } = self
             .pending
             .pop_front()
             .expect("poll_head completed the queued head");
         self.head += 1;
-        // Retry failed read-ahead once on demand, or a stale provider failure
-        // after a pin made a new local copy available to a waiting reader.
         if let Err(error) = &result
             && !self.strict
-            && (retry_on_demand || self.gap_epoch() != gap_epoch)
             && is_transient(error)
         {
-            return self.refetch_head(cx, index, partial);
+            // No later completion can expose a trickle at the range end. Retry a
+            // transfer timeout once, even if a seek has yet to reach its first byte.
+            // refetch_head keeps any served ranges for the divergence check.
+            let tail_timeout = self.head == self.end
+                && matches!(provider_error(error), Some(Error::Timeout))
+                && wait.is_some_and(|w| w.transfer_timed_out());
+            // A replacement's second transfer timeout reaches the caller, even after a
+            // pin. Only the timeout retry counts toward that limit, so an earlier demand
+            // retry (after `Closed`) still leaves it for the replacement.
+            let retry = if tail_timeout {
+                !timeout_retried || retry_on_demand
+            } else {
+                // Also retry failed read-ahead on demand or a stale failure after a pin.
+                retry_on_demand || self.gap_epoch() != gap_epoch
+            };
+            if retry {
+                return self.refetch_head(cx, index, partial, timeout_retried || tail_timeout);
+            }
         }
         // A failed segment is fetched again by the next read at this position.
         let (data, from_provider) = result?;
@@ -1812,7 +1855,9 @@ impl SegmentReader {
                 };
                 match gaps.filled(gap_epoch, index, sizes, may_repair) {
                     Ok(true) => (),
-                    Ok(false) => return self.refetch_head(cx, index, partial),
+                    Ok(false) => {
+                        return self.refetch_head(cx, index, partial, timeout_retried);
+                    }
                     Err(error) => {
                         if let Some(suppressed) = gaps.log() {
                             tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
@@ -2608,6 +2653,37 @@ mod tests {
         assert_eq!(warm_ramp(100_000_000, 0), 1);
     }
 
+    #[test]
+    fn sequential_prefetch_preserves_opening_seek_and_bounded_windows() {
+        let layout = Arc::new(Layout::new(vec![
+            Segment {
+                message_id: "large@test".into(),
+                size: 4_194_304,
+                expect: None,
+                trusted: true,
+            };
+            100
+        ]));
+        let mut reader = SegmentReader::new(Arc::new(Client::new([])), layout, 14)
+            .with_sequential_prefetch(40)
+            .with_prewarm(false);
+        reader.align(0);
+        assert_eq!(reader.ahead(), 4);
+        reader.consumed_bytes = 8_000_000;
+        assert_eq!(reader.ahead(), 5);
+        reader.consumed_bytes = 32_000_000;
+        assert_eq!(reader.ahead(), 20);
+        reader.consumed_bytes = 80_000_000;
+        assert_eq!(reader.ahead(), 40);
+        reader.align(50);
+        assert_eq!(reader.ahead(), 4);
+        reader.set_end(400_000_000);
+        assert_eq!(reader.ahead(), 14);
+        reader.set_end(reader.layout.len());
+        reader.consumed_bytes = 80_000_000;
+        assert_eq!(reader.with_strict().ahead(), 14);
+    }
+
     #[tokio::test]
     async fn pin_completion_supersedes_queued_filler_and_late_gap_reports() {
         use futures_util::FutureExt;
@@ -3342,5 +3418,29 @@ mod tests {
         drop(reader);
         assert_eq!(rx.try_recv(), Ok((0, Fault::Missing)));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_switching_to_whole_articles_keeps_served_ranges() {
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: "whole@test".into(),
+            size: 3,
+            expect: None,
+            trusted: true,
+        }]));
+        let reader = SegmentReader::new(Arc::new(Client::new([])), layout, 1).with_whole_articles();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut served = Partial::new(rx, Arc::new(AtomicBool::new(false)));
+        served.served.push(0..2);
+        let (progress, partial) = reader.partial_fetch(true, Some(served));
+        assert!(progress.is_none(), "whole articles stream nothing new");
+        let partial = partial.expect("served ranges stay for the divergence check");
+        assert!(partial.stopped);
+        assert_eq!(partial.served.len(), 1);
+        assert_eq!(partial.served[0], 0..2);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let unserved = Partial::new(rx, Arc::new(AtomicBool::new(false)));
+        let (progress, partial) = reader.partial_fetch(true, Some(unserved));
+        assert!(progress.is_none() && partial.is_none());
     }
 }

@@ -547,7 +547,7 @@ impl Inspector {
                     rules.sample_depth,
                     started,
                     &mut timings,
-                    &[],
+                    &infinidysk_db::repair::Committed::default(),
                 )
                 .await?;
                 // An import stops at an unreadable member before it looks for an NZB file.

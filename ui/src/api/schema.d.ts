@@ -3933,6 +3933,17 @@ export interface components {
              */
             pause_refresh_minutes: number;
             /**
+             * Format: int32
+             * @description Seconds prefetch must stay inactive before restoring original SABnzbd connection counts.
+             * @default 120
+             */
+            prefetch_debounce_seconds: number;
+            /**
+             * @description Dynamically scale matching NNTP server connection counts down during active prefetch.
+             * @default false
+             */
+            rebalance_on_prefetch: boolean;
+            /**
              * @description At most 16 external SABnzbd instances.
              * @default []
              */
@@ -3969,6 +3980,14 @@ export interface components {
             /** Format: int32 */
             priority: number;
         };
+        ExternalSabRebalancedServer: {
+            /** Format: int32 */
+            active_connections: number;
+            host: string;
+            /** Format: int32 */
+            original_connections: number;
+            server_name: string;
+        };
         ExternalSabServer: {
             api_key: components["schemas"]["Secret"];
             enabled?: boolean;
@@ -3976,6 +3995,17 @@ export interface components {
             id?: string;
             name: string;
             pause_on_playback?: boolean;
+            /**
+             * Format: int32
+             * @description Percentage of each matching NNTP server's connections kept by SABnzbd during prefetch
+             *     (`10..=100`; `100` leaves this SABnzbd instance unchanged).
+             */
+            prefetch_connection_percent?: number;
+            /**
+             * Format: int32
+             * @description Lower bound when scaling a matching NNTP server down during prefetch.
+             */
+            prefetch_min_connections?: number;
             url: string;
         };
         ExternalSabServerStatus: {
@@ -3987,11 +4017,13 @@ export interface components {
             last_error?: string | null;
             name: string;
             paused_by_us: boolean;
+            rebalanced: components["schemas"]["ExternalSabRebalancedServer"][];
         };
         /** @enum {string} */
-        ExternalSabState: "idle" | "playing";
+        ExternalSabState: "idle" | "prefetching" | "playing";
         ExternalSabStatus: {
             active_playback: boolean;
+            active_prefetch: boolean;
             enabled: boolean;
             /** Format: int64 */
             last_transition_ms?: number | null;
@@ -4131,15 +4163,15 @@ export interface components {
              */
             par2: components["schemas"]["Par2Settings"];
             /**
-             * @description V1 size-based depth, or an explicit custom percentage.
-             * @default standard
-             */
-            sample_depth: components["schemas"]["HealthSampleDepth"];
-            /**
              * @description Rebuild missing articles from the release's PAR2 data. Applies after a restart.
              * @default false
              */
             par2_repair: boolean;
+            /**
+             * @description V1 size-based depth, or an explicit custom percentage.
+             * @default standard
+             */
+            sample_depth: components["schemas"]["HealthSampleDepth"];
             /**
              * @description What happens to a broken file not imported by an Arr.
              * @default delete
@@ -5942,31 +5974,6 @@ export interface components {
             workloads: components["schemas"]["WorkloadView"][];
             writer_error?: string | null;
         };
-        Par2Attempt: {
-            /** Format: int32 */
-            attempts: number;
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            item: string;
-            /** Format: int64 */
-            next_attempt: number;
-            patch_articles: number;
-            /** Format: int64 */
-            patch_bytes: number;
-            reason?: string | null;
-            /**
-             * Format: int64
-             * @description Earliest new attempt for unchanged damage and settings after a terminal failure.
-             */
-            retry_after?: number | null;
-            state: string;
-            /** Format: int32 */
-            timeouts: number;
-            /** Format: int64 */
-            updated_at: number;
-            urgent: boolean;
-        };
         /**
          * @description What the current PAR2 set of a running repair still needs. It covers that set only;
          *     other sets of the same job can follow.
@@ -5991,6 +5998,31 @@ export interface components {
              *     ends. It does not say how many more rows are available.
              */
             selected_rows: number;
+        };
+        Par2Attempt: {
+            /** Format: int32 */
+            attempts: number;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            item: string;
+            /** Format: int64 */
+            next_attempt: number;
+            patch_articles: number;
+            /** Format: int64 */
+            patch_bytes: number;
+            reason?: string | null;
+            /**
+             * Format: int64
+             * @description Earliest new attempt for unchanged damage and settings after a terminal failure.
+             */
+            retry_after?: number | null;
+            state: string;
+            /** Format: int32 */
+            timeouts: number;
+            /** Format: int64 */
+            updated_at: number;
+            urgent: boolean;
         };
         /**
          * @description One private, writable S3-compatible destination. Everything is off by default, also
@@ -6095,6 +6127,21 @@ export interface components {
              */
             storage_used_bytes?: number | null;
         };
+        /**
+         * @description How far the current step of a running repair got. It covers this step of the current
+         *     PAR2 set only, never the whole job.
+         */
+        Par2Progress: {
+            completed: number;
+            /** @description Always above zero. */
+            total: number;
+            unit: components["schemas"]["Par2ProgressUnit"];
+        };
+        /**
+         * @description What a step of a running repair counts.
+         * @enum {string}
+         */
+        Par2ProgressUnit: "posted_files" | "slices" | "recovery_rows" | "input_slices" | "verified_files";
         Par2Settings: {
             /** @default false */
             enabled: boolean;
@@ -6114,21 +6161,6 @@ export interface components {
              */
             memory_mb: number;
         };
-        /**
-         * @description How far the current step of a running repair got. It covers this step of the current
-         *     PAR2 set only, never the whole job.
-         */
-        Par2Progress: {
-            completed: number;
-            /** @description Always above zero. */
-            total: number;
-            unit: components["schemas"]["Par2ProgressUnit"];
-        };
-        /**
-         * @description What a step of a running repair counts.
-         * @enum {string}
-         */
-        Par2ProgressUnit: "posted_files" | "slices" | "recovery_rows" | "input_slices" | "verified_files";
         Par2Status: {
             coverage?: components["schemas"]["RepairCoverage"] | null;
             enabled: boolean;
@@ -7196,7 +7228,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2b910-a0a7-757a-9e9a-6c2c058ef030
+             * @default 01a2baed-3c12-7358-bc89-4383b3392fea
              */
             id: string;
             /**
@@ -8245,6 +8277,8 @@ export interface components {
              *       "enabled": false,
              *       "pause_duration_minutes": 30,
              *       "pause_refresh_minutes": 25,
+             *       "prefetch_debounce_seconds": 120,
+             *       "rebalance_on_prefetch": false,
              *       "servers": [],
              *       "skip_when_cached": true,
              *       "start_debounce_seconds": 2,

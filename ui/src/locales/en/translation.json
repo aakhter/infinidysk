@@ -734,13 +734,17 @@
   "external_sab": {
     "add": "Add SABnzbd server",
     "badge": {
-      "pause": "Pause on playback"
+      "pause": "Pause on playback",
+      "prefetch_percent": "Prefetch {{percent}}%"
     },
     "coordination": {
       "description": "Temporarily pause external SABnzbd instances with a timed pause during uncached playback so streaming has priority.",
       "enabled": "Enable external SABnzbd coordination",
       "pause_duration": "Timed pause duration (minutes)",
       "pause_refresh": "Pause refresh interval (minutes)",
+      "prefetch_debounce": "Prefetch restore debounce (seconds)",
+      "rebalance_on_prefetch": "Rebalance connections during prefetch",
+      "rebalance_on_prefetch_hint": "Scale matching SABnzbd NNTP servers down while background prefetch runs, saving a write-ahead snapshot to restore afterward and on startup.",
       "skip_cached": "Skip when cached",
       "skip_cached_hint": "Do not pause SABnzbd when open reads are served entirely from the local cache.",
       "start_debounce": "Start debounce (seconds)",
@@ -766,6 +770,8 @@
       "description_locked": "These settings are locked by environment variables.",
       "name": "Name",
       "pause_on_playback": "Pause during playback",
+      "prefetch_min": "Prefetch minimum connections",
+      "prefetch_percent": "Prefetch connection percent (10-100)",
       "submit_add": "Add server",
       "title_add": "Add external SABnzbd server",
       "title_edit": "Edit {{name}}",
@@ -774,12 +780,14 @@
     "state": {
       "idle": "Idle",
       "label": "Coordinator state",
-      "playing": "Playing (SAB paused)"
+      "playing": "Playing (SAB paused)",
+      "prefetching": "Prefetching (rebalanced)"
     },
     "status": {
       "error": "Error",
       "idle": "Ready",
-      "paused": "Paused for playback"
+      "paused": "Paused for playback",
+      "rebalanced": "Rebalanced for prefetch"
     },
     "test": {
       "connected": "Connected (SABnzbd {{version}})"
@@ -3496,7 +3504,7 @@
         "title": "Experiments"
       },
       "external_sab": {
-        "description": "Automatically pause external SABnzbd instances during uncached playback using timed pauses.",
+        "description": "Automatically rebalance connections during prefetch and pause external SABnzbd instances during uncached playback.",
         "discard": "Your unsaved changes to External SABnzbd will be lost.",
         "title": "External SABnzbd"
       },

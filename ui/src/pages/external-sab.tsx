@@ -67,6 +67,8 @@ export function ExternalSabSettings({ title, description }: { title: string; des
       api_key: "",
       enabled: true,
       pause_on_playback: true,
+      prefetch_connection_percent: 70,
+      prefetch_min_connections: 2,
     });
   };
 
@@ -77,11 +79,18 @@ export function ExternalSabSettings({ title, description }: { title: string; des
     </Button>
   );
 
-  const stateTone = status?.state === "playing" ? "warning" : "muted";
+  const stateTone =
+    status?.state === "playing"
+      ? "warning"
+      : status?.state === "prefetching"
+        ? "success"
+        : "muted";
   const stateLabel =
     status?.state === "playing"
       ? t("external_sab.state.playing")
-      : t("external_sab.state.idle");
+      : status?.state === "prefetching"
+        ? t("external_sab.state.prefetching")
+        : t("external_sab.state.idle");
 
   return (
     <SettingsSection title={title} description={description} actions={addButton("default")}>
@@ -160,6 +169,23 @@ export function ExternalSabSettings({ title, description }: { title: string; des
           disabled={locked || save.isPending}
           onCommit={(stop_debounce_seconds) => patchCfg({ stop_debounce_seconds })}
         />
+        <Toggle
+          id="ext-sab-rebalance-prefetch"
+          label={t("external_sab.coordination.rebalance_on_prefetch")}
+          hint={t("external_sab.coordination.rebalance_on_prefetch_hint")}
+          disabled={locked || save.isPending}
+          checked={cfg.rebalance_on_prefetch}
+          onChange={(rebalance_on_prefetch) => patchCfg({ rebalance_on_prefetch })}
+        />
+        <NumberSetting
+          id="ext-sab-prefetch-debounce"
+          label={t("external_sab.coordination.prefetch_debounce")}
+          value={cfg.prefetch_debounce_seconds}
+          min={10}
+          max={1800}
+          disabled={locked || save.isPending}
+          onCommit={(prefetch_debounce_seconds) => patchCfg({ prefetch_debounce_seconds })}
+        />
       </SettingsPanel>
 
       {servers.length === 0 ? (
@@ -176,6 +202,13 @@ export function ExternalSabSettings({ title, description }: { title: string; des
                   {s.enabled === false && <Badge variant="outline">{t("common.disabled")}</Badge>}
                   {s.pause_on_playback !== false && s.enabled !== false && (
                     <Badge variant="secondary">{t("external_sab.badge.pause")}</Badge>
+                  )}
+                  {s.enabled !== false && (s.prefetch_connection_percent ?? 100) < 100 && (
+                    <Badge variant="outline">
+                      {t("external_sab.badge.prefetch_percent", {
+                        percent: s.prefetch_connection_percent,
+                      })}
+                    </Badge>
                   )}
                 </div>
                 <div className="text-muted-foreground truncate font-mono text-xs">{s.url}</div>
@@ -245,6 +278,18 @@ function ServerSummary({ status }: { status?: SabServerStatus }) {
       <Status tone="warning" className="text-xs">
         {t("external_sab.status.paused")}
       </Status>
+    );
+  }
+  if (status.rebalanced.length > 0) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <Status tone="success">{t("external_sab.status.rebalanced")}</Status>
+        <span className="text-muted-foreground font-mono">
+          {status.rebalanced
+            .map((r) => `${r.host}: ${r.active_connections}/${r.original_connections}`)
+            .join(", ")}
+        </span>
+      </div>
     );
   }
   return (
@@ -400,6 +445,42 @@ function SabServerSheet({
               checked={draft.pause_on_playback ?? true}
               onChange={(pause_on_playback) => set({ pause_on_playback })}
             />
+            <Field
+              id="ext-sab-prefetch-percent"
+              label={t("external_sab.sheet.prefetch_percent")}
+              layout="horizontal"
+            >
+              <Input
+                id="ext-sab-prefetch-percent"
+                type="number"
+                min={10}
+                max={100}
+                className="w-28 font-mono"
+                value={draft.prefetch_connection_percent ?? 70}
+                onChange={(e) => {
+                  const v = Number.parseInt(e.target.value, 10);
+                  if (Number.isFinite(v)) set({ prefetch_connection_percent: v });
+                }}
+              />
+            </Field>
+            <Field
+              id="ext-sab-prefetch-min"
+              label={t("external_sab.sheet.prefetch_min")}
+              layout="horizontal"
+            >
+              <Input
+                id="ext-sab-prefetch-min"
+                type="number"
+                min={1}
+                max={100}
+                className="w-28 font-mono"
+                value={draft.prefetch_min_connections ?? 2}
+                onChange={(e) => {
+                  const v = Number.parseInt(e.target.value, 10);
+                  if (Number.isFinite(v)) set({ prefetch_min_connections: v });
+                }}
+              />
+            </Field>
           </fieldset>
           <SabTest key={`${draft.url}|${draft.api_key}`} server={draft} />
         </>

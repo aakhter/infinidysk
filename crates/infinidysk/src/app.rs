@@ -1259,11 +1259,13 @@ async fn serve_inner(
     database.resume().await;
     let external_sab = Arc::new(
         crate::external_sab::Service::new(
+            db.clone(),
             Arc::clone(&config),
             Arc::clone(&client),
             Arc::clone(&vfs),
             Arc::clone(&metrics),
             Arc::clone(&plex),
+            Arc::clone(&prefetch),
         )
         .context("building external SABnzbd coordinator")?,
     );

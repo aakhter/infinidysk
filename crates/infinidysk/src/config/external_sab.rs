@@ -13,6 +13,10 @@ const MAX_SERVERS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent coordination toggles configured separately"
+)]
 pub struct ExternalSab {
     /// Pause configured external SABnzbd instances during uncached playback.
     pub enabled: bool,
@@ -28,6 +32,10 @@ pub struct ExternalSab {
     pub verify_plex_sessions: bool,
     /// Skip pausing when open reads are being served entirely from the local cache.
     pub skip_when_cached: bool,
+    /// Dynamically scale matching NNTP server connection counts down during active prefetch.
+    pub rebalance_on_prefetch: bool,
+    /// Seconds prefetch must stay inactive before restoring original SABnzbd connection counts.
+    pub prefetch_debounce_seconds: u32,
     /// At most 16 external SABnzbd instances.
     pub servers: Vec<ExternalSabServer>,
 }
@@ -42,6 +50,8 @@ impl Default for ExternalSab {
             stop_debounce_seconds: 20,
             verify_plex_sessions: true,
             skip_when_cached: true,
+            rebalance_on_prefetch: false,
+            prefetch_debounce_seconds: 120,
             servers: Vec::new(),
         }
     }
@@ -58,10 +68,25 @@ pub struct ExternalSabServer {
     pub enabled: bool,
     #[serde(default = "enabled")]
     pub pause_on_playback: bool,
+    /// Percentage of each matching NNTP server's connections kept by SABnzbd during prefetch
+    /// (`10..=100`; `100` leaves this SABnzbd instance unchanged).
+    #[serde(default = "default_prefetch_percent")]
+    pub prefetch_connection_percent: u8,
+    /// Lower bound when scaling a matching NNTP server down during prefetch.
+    #[serde(default = "default_prefetch_min_connections")]
+    pub prefetch_min_connections: u32,
 }
 
 const fn enabled() -> bool {
     true
+}
+
+const fn default_prefetch_percent() -> u8 {
+    70
+}
+
+const fn default_prefetch_min_connections() -> u32 {
+    2
 }
 
 impl ExternalSab {
@@ -107,6 +132,12 @@ impl ExternalSab {
             return Err(invalid(
                 "external_sab.stop_debounce_seconds",
                 "Stop debounce must be between 0 and 600 seconds".to_owned(),
+            ));
+        }
+        if !(10..=1800).contains(&self.prefetch_debounce_seconds) {
+            return Err(invalid(
+                "external_sab.prefetch_debounce_seconds",
+                "Prefetch debounce must be between 10 and 1800 seconds".to_owned(),
             ));
         }
         if self.servers.len() > MAX_SERVERS {
@@ -155,6 +186,18 @@ impl ExternalSabServer {
         }
         if self.api_key.0.is_empty() || self.api_key.0 == MASK {
             return Err(invalid(P, format!("{label}: API key is required")));
+        }
+        if !(10..=100).contains(&self.prefetch_connection_percent) {
+            return Err(invalid(
+                P,
+                format!("{label}: prefetch connection percent must be between 10 and 100"),
+            ));
+        }
+        if !(1..=100).contains(&self.prefetch_min_connections) {
+            return Err(invalid(
+                P,
+                format!("{label}: prefetch min connections must be between 1 and 100"),
+            ));
         }
         Ok(())
     }

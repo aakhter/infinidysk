@@ -3663,7 +3663,18 @@
       "public_url_tip": "Used for Arr webhooks and in STRM playback links. When empty, webhooks use the address each Arr already uses for its SABnzbd client.",
       "update_check": "Check for new versions",
       "update_check_hint": "Asks the image registry (<code>ghcr.io</code>) once an hour whether a newer release is out. When off, no request is made and System offers no update.",
-      "updates": "Updates"
+      "updates": "Updates",
+      "vpn_guard": {
+        "enabled": "Require VPN tunnel for providers",
+        "enabled_hint": "Refuses new Usenet provider connections and marks /healthz unhealthy unless default internet routing uses an active matching tunnel interface. Does not call external IP services.",
+        "prefixes": "Allowed VPN interface prefixes",
+        "prefixes_add": "Add prefix",
+        "prefixes_empty": "None. At least one prefix is required when the guard is enabled.",
+        "prefixes_hint": "Linux interface name prefixes accepted as VPN tunnels (for example tun, wg, utun, or ppp).",
+        "prefixes_item": "VPN interface prefix {{index, number}}",
+        "prefixes_remove": "Remove VPN interface prefix {{index, number}}",
+        "title": "VPN tunnel guard"
+      }
     },
     "par2_bucket": {
       "bucket": "Bucket",
@@ -4241,6 +4252,16 @@
       "name": "infinidysk {{version}}",
       "release_notes": "View release notes",
       "whats_new": "What's new in {{version}}"
+    },
+    "vpn": {
+      "check_egress": "Check egress IP",
+      "egress_failed": "Could not look up public egress IP",
+      "guard_on": "Guard on",
+      "protected": "VPN tunnel active",
+      "proxy_on": "Proxy enabled",
+      "split_default": "Split route",
+      "unprotected": "No VPN tunnel",
+      "unsupported": "VPN check unavailable"
     }
   },
   "traces": {

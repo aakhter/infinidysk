@@ -46,7 +46,7 @@ pub use self::maintenance::{
 pub use self::metrics::Metrics;
 pub use self::mount::Mount;
 use self::network::PROXY_DEFAULT_PORT;
-pub use self::network::{Network, ProviderProxy};
+pub use self::network::{Network, ProviderProxy, VpnGuard};
 pub use self::notifications::{NotificationDestination, NotificationEvent};
 pub(crate) use self::par2_bucket::Destination;
 pub use self::par2_bucket::Par2Bucket;
@@ -458,6 +458,7 @@ impl Settings {
         }
         self.rclone_rc.validate()?;
         self.network.provider_proxy.validate()?;
+        self.network.vpn_guard.validate()?;
         self.par2_bucket.validate()?;
         self.performance
             .validate(&self.mount.dir, default_cache_dir)?;
@@ -606,6 +607,7 @@ impl Settings {
         self.auth.oidc.check_values()?;
         self.rclone_rc.check_values()?;
         self.network.provider_proxy.check_values()?;
+        self.network.vpn_guard.check_values()?;
         self.par2_bucket.check_values()?;
         self.imports.scan_dirs.retain(|d| !d.path.trim().is_empty());
         if self.imports.scan_dirs.len() > 64 {

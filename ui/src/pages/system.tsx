@@ -21,6 +21,7 @@ import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
 import { PinList } from "../pins";
 import { Tracing } from "./traces";
+import { VpnStatusContent, VpnStatusIcon } from "./vpn-status";
 
 type Level = Schemas["Level"];
 
@@ -102,12 +103,26 @@ export function System() {
           </>
         )}
         <Resources live={live.data} />
+        <NetworkVpnCard />
         {status.data?.disk_cache && <DiskCache cache={status.data.disk_cache} />}
         <Leftovers />
       </div>
       <Tracing />
       <Logs />
     </>
+  );
+}
+
+function NetworkVpnCard() {
+  return (
+    <Panel className="flex items-center gap-4 p-4">
+      <div className="bg-muted hidden size-9 shrink-0 place-items-center rounded-md sm:grid">
+        <VpnStatusIcon />
+      </div>
+      <div className="min-w-0 flex-1">
+        <VpnStatusContent compact />
+      </div>
+    </Panel>
   );
 }
 

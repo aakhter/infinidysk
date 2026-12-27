@@ -109,8 +109,10 @@ fn proxy_fault(stage: Stage, error: Error) -> Error {
         // A provider slow to accept is the provider's, whoever waits for it.
         (Stage::Tunnel, error @ Error::Timeout)
         | (Stage::Tls | Stage::Greeting | Stage::Auth, error)
-        // A retired route stopped the dial.
-        | (_, error @ (Error::Proxy(_) | Error::Tunnel(_) | Error::Closed)) => return error,
+        // A retired route or pre-dial guard stopped the dial.
+        | (_, error @ (Error::Proxy(_) | Error::Tunnel(_) | Error::Blocked(_) | Error::Closed)) => {
+            return error;
+        }
         (_, Error::Timeout) => "did not answer in time".to_owned(),
         (Stage::Tunnel, error) => {
             format!("closed the connection before the tunnel opened: {}", detail(&error))
@@ -564,11 +566,26 @@ pub struct Endpoint {
     pub(crate) route: ProviderRoute,
 }
 
+/// Pre-dial check invoked before opening any provider connection. Returning `Err`
+/// refuses the dial with [`Error::Blocked`].
+pub type DialGuardFn = dyn Fn() -> Result<(), String> + Send + Sync;
+
 /// The route used to dial providers. Clones share its lifetime across provider edits.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ProviderRoute {
     proxy: Option<Arc<Proxy>>,
+    guard: Option<Arc<DialGuardFn>>,
     pub(crate) retired: CancellationToken,
+}
+
+impl std::fmt::Debug for ProviderRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderRoute")
+            .field("proxy", &self.proxy)
+            .field("guarded", &self.guard.is_some())
+            .field("retired", &self.retired)
+            .finish()
+    }
 }
 
 impl ProviderRoute {
@@ -576,13 +593,27 @@ impl ProviderRoute {
     pub fn new(proxy: Option<Arc<Proxy>>) -> Self {
         Self {
             proxy,
+            guard: None,
             retired: CancellationToken::new(),
         }
     }
 
     #[must_use]
+    pub fn with_guard(mut self, guard: Option<Arc<DialGuardFn>>) -> Self {
+        self.guard = guard;
+        self
+    }
+
+    #[must_use]
     pub const fn proxied(&self) -> bool {
         self.proxy.is_some()
+    }
+
+    pub(crate) fn check_guard(&self) -> Result<(), Error> {
+        if let Some(guard) = &self.guard {
+            guard().map_err(|reason| Error::Blocked(reason.into()))?;
+        }
+        Ok(())
     }
 
     /// Stop outstanding and future dials on this route, including standalone checks.
@@ -856,7 +887,8 @@ impl Connection {
     ) -> Result<Self, Error> {
         let timeout_after = endpoint.timeout;
         let started = Instant::now();
-        // Checked first, so a retired route never dials.
+        // Checked first, so a blocked or retired route never dials.
+        endpoint.route.check_guard()?;
         let (tcp, resolved, connected, peer) = tokio::select! {
             biased;
             () = retired.cancelled() => return Err(Error::Closed),
@@ -3920,5 +3952,25 @@ mod tests {
         drop(conn);
         relay.abort();
         let _ = relay.await;
+    }
+
+    #[tokio::test]
+    async fn dial_guard_blocks_before_tcp_connect() {
+        let route = ProviderRoute::new(None).with_guard(Some(Arc::new(|| {
+            Err("VPN guard blocked provider connection".to_owned())
+        })));
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            1,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .with_route(route);
+        let Err(err) = Connection::connect(&endpoint).await else {
+            panic!("expected dial guard to block connection");
+        };
+        assert!(matches!(err, Error::Blocked(ref msg) if msg.contains("VPN guard")), "{err:?}");
     }
 }

@@ -41,8 +41,8 @@ pub use client::{
     SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };
 pub use connection::{
-    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Silence, Streamed,
-    Timing, TlsMode,
+    Connection, ConnectionStats, DialGuardFn, Endpoint, Phase, Progress, ProviderRoute, Silence,
+    Streamed, Timing, TlsMode,
 };
 pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
 pub use io_runtime::{IoRuntime, IoRuntimeConfig, IoRuntimeStats, PrimaryHooks};
@@ -132,6 +132,9 @@ pub enum Error {
     /// timed out; the proxy's reply code (4, 5 or 6).
     #[error("the SOCKS5 proxy could not reach the server: {}", socks::reply_text(*.0))]
     Tunnel(u8),
+    /// A pre-dial guard refused to open the connection (for example, the VPN tunnel guard).
+    #[error("{0}")]
+    Blocked(Box<str>),
     #[error("article body exceeds {} bytes", article::MAX_DECODED_LEN)]
     TooLarge,
     #[error("invalid yEnc article: {0}")]
@@ -231,6 +234,7 @@ impl Error {
                 "The SOCKS5 proxy could not reach the server: {}.",
                 socks::reply_text(*code)
             ),
+            Self::Blocked(reason) => reason.to_string(),
             Self::Io(error) => match error
                 .get_ref()
                 .and_then(|inner| inner.downcast_ref::<rustls::Error>())

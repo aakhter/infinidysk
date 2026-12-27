@@ -1832,6 +1832,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/network/egress-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Performs an on-demand public egress IP lookup and returns fresh VPN status. */
+        post: operations["post_network_egress_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/network/vpn": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Current VPN tunnel routing status and the most recent on-demand egress IP lookup. */
+        get: operations["get_network_vpn"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications": {
         parameters: {
             query?: never;
@@ -4003,15 +4037,15 @@ export interface components {
              */
             par2: components["schemas"]["Par2Settings"];
             /**
-             * @description V1 size-based depth, or an explicit custom percentage.
-             * @default standard
-             */
-            sample_depth: components["schemas"]["HealthSampleDepth"];
-            /**
              * @description Rebuild missing articles from the release's PAR2 data. Applies after a restart.
              * @default false
              */
             par2_repair: boolean;
+            /**
+             * @description V1 size-based depth, or an explicit custom percentage.
+             * @default standard
+             */
+            sample_depth: components["schemas"]["HealthSampleDepth"];
             /**
              * @description What happens to a broken file not imported by an Arr.
              * @default delete
@@ -5694,6 +5728,47 @@ export interface components {
              *     ]
              */
             trusted_proxies: string[];
+            /**
+             * @description Optional guard that refuses provider connections and marks `/healthz` unhealthy
+             *     when default internet routing is not on an allowed VPN tunnel interface.
+             * @default {
+             *       "enabled": false,
+             *       "interface_prefixes": [
+             *         "tun",
+             *         "wg",
+             *         "utun",
+             *         "ppp"
+             *       ]
+             *     }
+             */
+            vpn_guard: components["schemas"]["VpnGuard"];
+        };
+        /** @description Public egress IP lookup result (informational only; never gates `/healthz` or downloads). */
+        NetworkEgressInfo: {
+            /** Format: int64 */
+            checked_at_ms: number;
+            city?: string | null;
+            country?: string | null;
+            error?: string | null;
+            ip?: string | null;
+            ok: boolean;
+            org?: string | null;
+            region?: string | null;
+            source?: string | null;
+        };
+        /** @description Live VPN tunnel routing status and optional last egress IP check result. */
+        NetworkVpnStatus: {
+            active_tunnel_interfaces: string[];
+            default_interface?: string | null;
+            guard_enabled: boolean;
+            interface_prefixes: string[];
+            last_egress?: components["schemas"]["NetworkEgressInfo"] | null;
+            protected: boolean;
+            provider_proxy_enabled: boolean;
+            reason?: string | null;
+            /** @description `split_default` (`0.0.0.0/1` + `128.0.0.0/1`), `default` (`0.0.0.0/0`), or `none`. */
+            routing_mode: string;
+            supported: boolean;
         };
         NewPassword: {
             current_password: string;
@@ -5814,31 +5889,6 @@ export interface components {
             workloads: components["schemas"]["WorkloadView"][];
             writer_error?: string | null;
         };
-        Par2Attempt: {
-            /** Format: int32 */
-            attempts: number;
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            item: string;
-            /** Format: int64 */
-            next_attempt: number;
-            patch_articles: number;
-            /** Format: int64 */
-            patch_bytes: number;
-            reason?: string | null;
-            /**
-             * Format: int64
-             * @description Earliest new attempt for unchanged damage and settings after a terminal failure.
-             */
-            retry_after?: number | null;
-            state: string;
-            /** Format: int32 */
-            timeouts: number;
-            /** Format: int64 */
-            updated_at: number;
-            urgent: boolean;
-        };
         /**
          * @description What the current PAR2 set of a running repair still needs. It covers that set only;
          *     other sets of the same job can follow.
@@ -5863,6 +5913,31 @@ export interface components {
              *     ends. It does not say how many more rows are available.
              */
             selected_rows: number;
+        };
+        Par2Attempt: {
+            /** Format: int32 */
+            attempts: number;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            item: string;
+            /** Format: int64 */
+            next_attempt: number;
+            patch_articles: number;
+            /** Format: int64 */
+            patch_bytes: number;
+            reason?: string | null;
+            /**
+             * Format: int64
+             * @description Earliest new attempt for unchanged damage and settings after a terminal failure.
+             */
+            retry_after?: number | null;
+            state: string;
+            /** Format: int32 */
+            timeouts: number;
+            /** Format: int64 */
+            updated_at: number;
+            urgent: boolean;
         };
         /**
          * @description One private, writable S3-compatible destination. Everything is off by default, also
@@ -5967,6 +6042,21 @@ export interface components {
              */
             storage_used_bytes?: number | null;
         };
+        /**
+         * @description How far the current step of a running repair got. It covers this step of the current
+         *     PAR2 set only, never the whole job.
+         */
+        Par2Progress: {
+            completed: number;
+            /** @description Always above zero. */
+            total: number;
+            unit: components["schemas"]["Par2ProgressUnit"];
+        };
+        /**
+         * @description What a step of a running repair counts.
+         * @enum {string}
+         */
+        Par2ProgressUnit: "posted_files" | "slices" | "recovery_rows" | "input_slices" | "verified_files";
         Par2Settings: {
             /** @default false */
             enabled: boolean;
@@ -5986,21 +6076,6 @@ export interface components {
              */
             memory_mb: number;
         };
-        /**
-         * @description How far the current step of a running repair got. It covers this step of the current
-         *     PAR2 set only, never the whole job.
-         */
-        Par2Progress: {
-            completed: number;
-            /** @description Always above zero. */
-            total: number;
-            unit: components["schemas"]["Par2ProgressUnit"];
-        };
-        /**
-         * @description What a step of a running repair counts.
-         * @enum {string}
-         */
-        Par2ProgressUnit: "posted_files" | "slices" | "recovery_rows" | "input_slices" | "verified_files";
         Par2Status: {
             coverage?: components["schemas"]["RepairCoverage"] | null;
             enabled: boolean;
@@ -7068,7 +7143,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a28cc3-5443-7341-9038-56510755701b
+             * @default 01a2bb49-0f5f-71d2-b8a3-7600688d1bd3
              */
             id: string;
             /**
@@ -8215,7 +8290,16 @@ export interface components {
              *         "::1/128",
              *         "fc00::/7",
              *         "fe80::/10"
-             *       ]
+             *       ],
+             *       "vpn_guard": {
+             *         "enabled": false,
+             *         "interface_prefixes": [
+             *           "tun",
+             *           "wg",
+             *           "utun",
+             *           "ppp"
+             *         ]
+             *       }
              *     }
              */
             network: components["schemas"]["Network"];
@@ -8947,6 +9031,29 @@ export interface components {
              * @description When it was asked, Unix milliseconds.
              */
             at: number;
+        };
+        /**
+         * @description Guard that requires default internet routing to use an active VPN tunnel interface
+         *     (such as `tun0` or `wg0`) before dialing Usenet providers.
+         */
+        VpnGuard: {
+            /**
+             * @description When enabled, refuses new provider connections and marks `/healthz` unhealthy
+             *     unless default internet routing uses an active interface matching one of
+             *     `interface_prefixes`.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * @description Allowed VPN interface name prefixes (e.g. `tun`, `wg`, `utun`, `ppp`).
+             * @default [
+             *       "tun",
+             *       "wg",
+             *       "utun",
+             *       "ppp"
+             *     ]
+             */
+            interface_prefixes: string[];
         };
         /** @description `WebDAV` login, separate from the UI login. */
         WebDav: {
@@ -12399,6 +12506,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NativeCacheRecoveryResult"];
+                };
+            };
+        };
+    };
+    post_network_egress_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkVpnStatus"];
+                };
+            };
+        };
+    };
+    get_network_vpn: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetworkVpnStatus"];
                 };
             };
         };

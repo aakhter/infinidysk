@@ -212,6 +212,7 @@ pub(crate) fn outcome(error: &Error) -> Outcome {
         | Error::Tls(_)
         | Error::Proxy(_)
         | Error::Tunnel(_)
+        | Error::Blocked(_)
         | Error::ConnectionLimit { .. } => Reason::Network,
         Error::Protocol | Error::WrongArticle | Error::Status { .. } => Reason::Protocol,
         // ponytail: a misplaced copy counts as corrupt; give it its own reason if the

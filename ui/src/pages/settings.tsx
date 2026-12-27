@@ -38,6 +38,7 @@ import { LibraryPanel, PreviewDialog, type PreviewKind, previewKind, type Previe
 import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
 import { DatabasePanel } from "../database";
+import { VpnStatusContent } from "./vpn-status";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -2167,6 +2168,43 @@ export function Settings() {
                       // An address range is the same in every language. i18next-instrument-ignore-next-line
                       placeholder="172.18.0.0/16"
                       empty={t("settings.network.proxies_empty")}
+                    />
+                  </Field>
+                </SettingsPanel>
+                <SettingsPanel title={t("settings.network.vpn_guard.title")}>
+                  <VpnStatusContent />
+                  <Toggle
+                    id="vpn-guard-enabled"
+                    label={label(t("settings.network.vpn_guard.enabled"), "network.vpn_guard.enabled")}
+                    hint={t("settings.network.vpn_guard.enabled_hint")}
+                    disabled={locked("network.vpn_guard.enabled")}
+                    checked={draft.network.vpn_guard.enabled}
+                    onChange={(enabled) =>
+                      patch("network", { vpn_guard: { ...draft.network.vpn_guard, enabled } })
+                    }
+                  />
+                  <Field
+                    label={label(
+                      t("settings.network.vpn_guard.prefixes"),
+                      "network.vpn_guard.interface_prefixes",
+                    )}
+                    hint={t("settings.network.vpn_guard.prefixes_hint")}
+                    error={fieldError("network.vpn_guard.interface_prefixes")}
+                  >
+                    <TextList
+                      value={draft.network.vpn_guard.interface_prefixes}
+                      locked={locked("network.vpn_guard.interface_prefixes")}
+                      onChange={(interface_prefixes) =>
+                        patch("network", {
+                          vpn_guard: { ...draft.network.vpn_guard, interface_prefixes },
+                        })
+                      }
+                      item={(n) => t("settings.network.vpn_guard.prefixes_item", { index: n })}
+                      remove={(n) => t("settings.network.vpn_guard.prefixes_remove", { index: n })}
+                      add={t("settings.network.vpn_guard.prefixes_add")}
+                      // A Linux interface prefix is the same in every language. i18next-instrument-ignore-next-line
+                      placeholder="tun"
+                      empty={t("settings.network.vpn_guard.prefixes_empty")}
                     />
                   </Field>
                 </SettingsPanel>

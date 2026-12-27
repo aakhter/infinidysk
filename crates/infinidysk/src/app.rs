@@ -496,6 +496,9 @@ async fn serve_inner(
     db.resume_par2(infinidysk_db::now_ms())
         .await
         .context("settling interrupted repair jobs")?;
+    let vpn = Arc::new(crate::vpn::VpnGuardState::new(
+        settings.network.vpn_guard.clone(),
+    ));
 
     let Providers {
         quotas,
@@ -505,7 +508,7 @@ async fn serve_inner(
         client,
         repairs,
         warm_task,
-    } = start_providers(&db, &settings, boot, &cancel, primary.as_ref()).await?;
+    } = start_providers(&db, &settings, &vpn, boot, &cancel, primary.as_ref()).await?;
     let optimize_task = spawn_optimize(db.clone(), cancel.clone());
     let now = infinidysk_db::now_ms();
     // `cache_pins` skips expired rows and the pin monitor purges them later.
@@ -936,12 +939,15 @@ async fn serve_inner(
         )
     });
     let maintenance_live = Arc::new(crate::maintenance::Tracker::default());
-    let healthcheck = Arc::new(crate::healthcheck::Healthcheck::new(
-        db.clone(),
-        mount_rx.clone(),
-        fuse.then(|| settings.mount.dir.clone().into()),
-        worker.abort_handle(),
-    ));
+    let healthcheck = Arc::new(
+        crate::healthcheck::Healthcheck::new(
+            db.clone(),
+            mount_rx.clone(),
+            fuse.then(|| settings.mount.dir.clone().into()),
+            worker.abort_handle(),
+        )
+        .with_vpn(Arc::clone(&vpn)),
+    );
     let unread_saver = crate::metrics::unread::UnreadSaver::start(
         db.clone(),
         Arc::clone(&unread),
@@ -994,7 +1000,9 @@ async fn serve_inner(
             proxy,
             limit: download_limit(&settings),
             performance: settings.performance.clone(),
+            vpn_blocked: settings.network.vpn_guard.enabled && vpn.check().is_err(),
         })),
+        vpn: Arc::clone(&vpn),
         quotas,
         bandwidth,
         cleanup,
@@ -1273,6 +1281,7 @@ async fn serve_inner(
         live,
         metrics,
         arr: discovery,
+        vpn,
         tests: crate::provider_test::Tests::load(db.clone())
             .await
             .context("loading provider speeds")?,
@@ -1579,6 +1588,7 @@ struct Providers {
 async fn start_providers(
     db: &Db,
     settings: &Settings,
+    vpn: &Arc<crate::vpn::VpnGuardState>,
     boot: &Boot,
     cancel: &CancellationToken,
     primary: Option<&PrimaryHooks>,
@@ -1596,7 +1606,8 @@ async fn start_providers(
     };
     let bandwidth = Arc::new(Bandwidth::new(download_limit(settings)));
     let proxy = provider_proxy(&settings.network.provider_proxy)
-        .context("configuring the provider proxy")?;
+        .context("configuring the provider proxy")?
+        .with_guard(Some(vpn.dial_guard()));
     let config = IoRuntimeConfig::default();
     let (io_runtime, mode) = match primary {
         Some(hooks) => (
@@ -2003,6 +2014,7 @@ pub struct Live {
     /// Last applied, so saves that leave providers alone keep warm connections. Boxed
     /// to keep `serve`'s future small; `Live` lives in it.
     applied: Mutex<Box<Applied>>,
+    vpn: Arc<crate::vpn::VpnGuardState>,
     quotas: Arc<Quotas>,
     bandwidth: Arc<Bandwidth>,
     /// Wakes the cleanup after a retention change.
@@ -2036,6 +2048,7 @@ struct Applied {
     /// The download limit in bytes per second.
     limit: Option<u64>,
     performance: config::Performance,
+    vpn_blocked: bool,
 }
 
 impl Applied {
@@ -2050,9 +2063,13 @@ impl Applied {
         client: &Client,
         quotas: &Quotas,
         bandwidth: &Arc<Bandwidth>,
+        vpn: &Arc<crate::vpn::VpnGuardState>,
     ) -> anyhow::Result<bool> {
         let route = settings.network.provider_proxy.route();
         let new_route = self.route.as_ref() != route;
+        let vpn_blocked = settings.network.vpn_guard.enabled && vpn.check().is_err();
+        let newly_blocked = vpn_blocked && !self.vpn_blocked;
+        self.vpn_blocked = vpn_blocked;
         let limit = download_limit(settings);
         if new_route || self.providers != settings.providers || self.limit != limit {
             quotas.invalidate();
@@ -2070,13 +2087,14 @@ impl Applied {
                 })
                 .collect()
         };
-        if !new_route && pools(&self.providers) == pools(&settings.providers) {
+        if !new_route && !newly_blocked && pools(&self.providers) == pools(&settings.providers) {
             self.providers.clone_from(&settings.providers);
             return Ok(false);
         }
         let proxy = if new_route {
             provider_proxy(&settings.network.provider_proxy)
                 .context("configuring the provider proxy")?
+                .with_guard(Some(vpn.dial_guard()))
         } else {
             self.proxy.clone()
         };
@@ -2111,11 +2129,18 @@ impl Live {
         self.notifications
             .configure(&settings.notification_destinations);
         self.updates.set_check(settings.update.check);
+        self.vpn.configure(settings.network.vpn_guard.clone());
         let rebuilt = self
             .applied
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .apply(settings, &self.client, &self.quotas, &self.bandwidth)?;
+            .apply(
+                settings,
+                &self.client,
+                &self.quotas,
+                &self.bandwidth,
+                &self.vpn,
+            )?;
         if rebuilt {
             let client = Arc::clone(&self.client);
             tokio::spawn(async move { client.warm_after_retire().await });
@@ -2544,16 +2569,20 @@ mod tests {
             )
             .expect("loopback providers"),
         );
+        let vpn = Arc::new(crate::vpn::VpnGuardState::new(
+            config::VpnGuard::default(),
+        ));
         let mut applied = Applied {
             providers: settings.providers.clone(),
             route: None,
             proxy: ProviderRoute::default(),
             limit: None,
             performance: settings.performance.clone(),
+            vpn_blocked: false,
         };
         let mut apply = |settings: &Settings| {
             applied
-                .apply(settings, &client, &quotas, &bandwidth)
+                .apply(settings, &client, &quotas, &bandwidth, &vpn)
                 .expect("applies")
         };
         let changes = quotas.changes();

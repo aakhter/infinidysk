@@ -101,6 +101,7 @@ pub struct Healthcheck {
     queue: AbortHandle,
     /// A mount check still waits on the kernel.
     asking: Arc<AtomicBool>,
+    vpn: Arc<crate::vpn::VpnGuardState>,
     /// Held while checking, so concurrent probes share one check.
     last: Mutex<Option<(Instant, Report)>>,
 }
@@ -118,8 +119,17 @@ impl Healthcheck {
             mount_dir,
             queue,
             asking: Arc::default(),
+            vpn: Arc::new(crate::vpn::VpnGuardState::new(
+                crate::config::VpnGuard::default(),
+            )),
             last: Mutex::new(None),
         }
+    }
+
+    #[must_use]
+    pub fn with_vpn(mut self, vpn: Arc<crate::vpn::VpnGuardState>) -> Self {
+        self.vpn = vpn;
+        self
     }
 
     pub async fn report(&self) -> Report {
@@ -139,6 +149,7 @@ impl Healthcheck {
             ("database", database),
             ("mount", mount),
             ("queue", self.queue()),
+            ("vpn", self.vpn()),
         ];
         let before = last.as_ref().map(|(_, r)| &r.checks);
         for (name, (check, reason)) in &outcomes {
@@ -178,6 +189,16 @@ impl Healthcheck {
             (Check::Fail, Some("the import worker stopped".to_owned()))
         } else {
             pass()
+        }
+    }
+
+    fn vpn(&self) -> Outcome {
+        if !self.vpn.is_enabled() {
+            return (Check::Off, None);
+        }
+        match self.vpn.check() {
+            Ok(()) => pass(),
+            Err(reason) => (Check::Fail, Some(reason)),
         }
     }
 
@@ -458,5 +479,31 @@ mod tests {
         let report = check.report().await;
         assert_eq!(report.checks["queue"], Check::Fail);
         assert_eq!(report.status, Status::Unhealthy);
+    }
+
+    #[tokio::test]
+    async fn vpn_check_is_off_when_guard_is_disabled() {
+        let worker = tokio::spawn(std::future::pending::<()>());
+        let check = healthcheck_with(worker.abort_handle(), None).await;
+        let report = check.report().await;
+        assert_eq!(report.checks["vpn"], Check::Off);
+        assert_eq!(report.status, Status::Healthy);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn vpn_check_fails_when_enabled_without_matching_prefix() {
+        let worker = tokio::spawn(std::future::pending::<()>());
+        let vpn = Arc::new(crate::vpn::VpnGuardState::new(crate::config::VpnGuard {
+            enabled: true,
+            interface_prefixes: vec!["__no_such_vpn__".to_owned()],
+        }));
+        let check = healthcheck_with(worker.abort_handle(), None)
+            .await
+            .with_vpn(vpn);
+        let report = check.report().await;
+        assert_eq!(report.checks["vpn"], Check::Fail);
+        assert_eq!(report.status, Status::Unhealthy);
+        worker.abort();
     }
 }

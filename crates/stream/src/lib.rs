@@ -2195,9 +2195,10 @@ fn is_transient(error: &io::Error) -> bool {
                     | Error::Timeout
                     | Error::Unavailable
                     | Error::QuotaExhausted
-                    // A SOCKS5 proxy or the provider behind it may answer on a retry.
+                    // A SOCKS5 proxy, the provider behind it, or a blocked VPN route may answer on a retry.
                     | Error::Proxy(_)
                     | Error::Tunnel(_)
+                    | Error::Blocked(_)
                     // Repair storage may be back on the next read; never a gap.
                     | Error::RepairUnavailable
         )

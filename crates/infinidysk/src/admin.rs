@@ -42,6 +42,7 @@ mod events;
 mod health;
 mod history;
 mod inspect;
+mod network;
 mod notifications;
 mod queue;
 mod settings;
@@ -69,6 +70,7 @@ pub struct Admin {
     pub live: Live,
     pub metrics: Arc<Metrics>,
     pub arr: Arc<crate::arr::Discovery>,
+    pub vpn: Arc<crate::vpn::VpnGuardState>,
     pub tests: provider_test::Tests,
     pub plex: Arc<crate::plex::Service>,
     pub prefetch: Arc<infinidysk_prefetch::Queue>,
@@ -226,6 +228,8 @@ pub struct Admin {
         arr::get_reconcile,
         arr::post_reconcile_confirm,
         arr::delete_reconcile,
+        network::get_network_vpn,
+        network::post_network_egress_check,
         settings::get_performance,
         status::get_logs,
         support::post_support_pack,
@@ -636,6 +640,11 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route("/api/v1/arr/discover", post(arr::post_arr_discover))
         .route("/api/v1/arr/test", post(arr::post_arr_test))
         .route("/api/v1/arr/reconcile", get(arr::get_reconcile))
+        .route("/api/v1/network/vpn", get(network::get_network_vpn))
+        .route(
+            "/api/v1/network/egress-check",
+            post(network::post_network_egress_check),
+        )
         .route(
             "/api/v1/arr/reconcile/{instance}/{at}",
             delete(arr::delete_reconcile),

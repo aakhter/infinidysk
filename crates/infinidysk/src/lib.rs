@@ -41,5 +41,6 @@ mod staged_replacement;
 mod ui;
 pub mod update;
 pub mod upgrade;
+pub mod vpn;
 
 pub mod native_cache;

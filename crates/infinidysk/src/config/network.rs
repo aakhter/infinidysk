@@ -18,6 +18,77 @@ pub struct Network {
     pub download_limit_mb_per_s: Option<u32>,
     /// SOCKS5 proxy for every Usenet provider connection.
     pub provider_proxy: ProviderProxy,
+    /// Optional guard that refuses provider connections and marks `/healthz` unhealthy
+    /// when default internet routing is not on an allowed VPN tunnel interface.
+    pub vpn_guard: VpnGuard,
+}
+
+/// Guard that requires default internet routing to use an active VPN tunnel interface
+/// (such as `tun0` or `wg0`) before dialing Usenet providers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct VpnGuard {
+    /// When enabled, refuses new provider connections and marks `/healthz` unhealthy
+    /// unless default internet routing uses an active interface matching one of
+    /// `interface_prefixes`.
+    pub enabled: bool,
+    /// Allowed VPN interface name prefixes (e.g. `tun`, `wg`, `utun`, `ppp`).
+    pub interface_prefixes: Vec<String>,
+}
+
+impl Default for VpnGuard {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interface_prefixes: ["tun", "wg", "utun", "ppp"].map(str::to_owned).into(),
+        }
+    }
+}
+
+impl VpnGuard {
+    /// Trims, removes empties, deduplicates, and checks each interface prefix.
+    pub(crate) fn check_values(&mut self) -> Result<(), Error> {
+        let mut seen = Vec::with_capacity(self.interface_prefixes.len());
+        for raw in std::mem::take(&mut self.interface_prefixes) {
+            let prefix = raw.trim();
+            if prefix.is_empty() {
+                continue;
+            }
+            if prefix.len() > 15
+                || !prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(invalid(
+                    "network.vpn_guard.interface_prefixes",
+                    "Each interface prefix must be 1 to 15 ASCII letters, digits, '.', '_' or '-'"
+                        .to_owned(),
+                ));
+            }
+            if !seen.iter().any(|existing: &String| existing == prefix) {
+                seen.push(prefix.to_owned());
+            }
+        }
+        if seen.len() > 16 {
+            return Err(invalid(
+                "network.vpn_guard.interface_prefixes",
+                "Use at most 16 VPN interface prefixes".to_owned(),
+            ));
+        }
+        self.interface_prefixes = seen;
+        Ok(())
+    }
+
+    /// Requires at least one prefix while the guard is enabled.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.enabled && self.interface_prefixes.is_empty() {
+            return Err(invalid(
+                "network.vpn_guard.interface_prefixes",
+                "Enter at least one VPN interface prefix (for example tun or wg)".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The SOCKS5 proxy every Usenet provider connection goes through while `enabled`, at
@@ -149,6 +220,7 @@ impl Default for Network {
             public_url: String::new(),
             download_limit_mb_per_s: None,
             provider_proxy: ProviderProxy::default(),
+            vpn_guard: VpnGuard::default(),
         }
     }
 }

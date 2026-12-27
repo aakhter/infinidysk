@@ -131,6 +131,7 @@ impl Breaker {
     /// provider was just opened on request.
     pub(crate) fn reset(&self) {
         *self.lock() = State::closed(INITIAL_COOLDOWN);
+        self.changed.notify_waiters();
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -292,6 +293,17 @@ mod tests {
         let _probe = breaker.attempt(false).unwrap();
         assert!(!breaker.probe_due());
         assert!(breaker.speculative().is_none());
+    }
+
+    #[test]
+    fn reset_closes_open_breaker_and_restarts_cooldown() {
+        let breaker = Arc::new(Breaker::new());
+        let attempt = breaker.attempt(false).unwrap();
+        attempt.finish(Outcome::Fatal);
+        assert!(breaker.is_open());
+        breaker.reset();
+        assert!(!breaker.is_open());
+        assert!(breaker.may_attempt(false));
     }
 
     #[test]

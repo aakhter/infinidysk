@@ -312,6 +312,14 @@ pub struct LiveView {
     writer_error: Option<String>,
 }
 
+impl LiveView {
+    /// Bytes per second received from providers across all workloads.
+    #[must_use]
+    pub const fn fetch_bps(&self) -> u64 {
+        self.fetch_bps
+    }
+}
+
 /// A queue job importing now.
 #[derive(Clone, Serialize, ToSchema)]
 struct LiveImport {

@@ -946,6 +946,16 @@ impl Client {
         )
     }
 
+    /// Clears connection-limit throttles, limit pauses, and open circuit breakers on all
+    /// configured provider pools (for example after an external downloader frees slots).
+    pub fn clear_limit_throttles(&self) {
+        let providers = self.snapshot();
+        for entry in providers.iter() {
+            entry.provider.pool.clear_limit_throttle();
+            entry.breaker.reset();
+        }
+    }
+
     /// Opens up to `connections` across the first healthy level, split by connection
     /// limits, so a stream's first reads skip the handshakes.
     pub async fn prewarm(&self, connections: usize) {

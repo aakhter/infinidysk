@@ -204,6 +204,40 @@ fn keep_list_secrets(
             }
         }
     }
+    if let Some(Value::Array(entries)) = changes
+        .get_mut("external_sab")
+        .and_then(Value::as_object_mut)
+        .and_then(|sab| sab.get_mut("servers"))
+    {
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let Value::Object(entry) = entry else {
+                continue;
+            };
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .ok_or_else(|| {
+                    bad(
+                        format!("external_sab.servers[{index}].id"),
+                        "expected a UUID",
+                    )
+                })?;
+            let stays = current.external_sab.servers.iter().any(|s| s.id == id);
+            match entry.get("api_key") {
+                None if stays => {
+                    entry.insert("api_key".to_owned(), Value::String(config::MASK.to_owned()));
+                }
+                Some(Value::String(text)) if text == config::MASK && !stays => {
+                    return Err(bad(
+                        format!("external_sab.servers[{index}].api_key"),
+                        "enter the secret for a new entry",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(())
 }
 

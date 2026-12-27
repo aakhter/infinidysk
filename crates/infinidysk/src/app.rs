@@ -1257,6 +1257,20 @@ async fn serve_inner(
         cutover_error,
     );
     database.resume().await;
+    let external_sab = Arc::new(
+        crate::external_sab::Service::new(
+            Arc::clone(&config),
+            Arc::clone(&client),
+            Arc::clone(&vfs),
+            Arc::clone(&metrics),
+            Arc::clone(&plex),
+        )
+        .context("building external SABnzbd coordinator")?,
+    );
+    let external_sab_task = spawn_named(
+        "external-sab",
+        Arc::clone(&external_sab).run(cancel.clone()),
+    );
     let admin = Arc::new(Admin {
         predictions,
         library_metadata,
@@ -1273,6 +1287,7 @@ async fn serve_inner(
         live,
         metrics,
         arr: discovery,
+        external_sab,
         tests: crate::provider_test::Tests::load(db.clone())
             .await
             .context("loading provider speeds")?,
@@ -1390,6 +1405,9 @@ async fn serve_inner(
     }
     let _ = metrics_task.await;
     let _ = quota_task.await;
+    if tokio::time::timeout(DRAIN, external_sab_task).await.is_err() {
+        warn!("external SABnzbd coordinator did not finish resuming within drain timeout");
+    }
     #[cfg(target_os = "linux")]
     if let Some(mount) = mount {
         let _ = mount.await;

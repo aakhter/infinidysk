@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod arr;
 mod auth;
 mod experiments;
+mod external_sab;
 mod health;
 mod imports;
 mod maintenance;
@@ -38,6 +39,7 @@ pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
 pub use self::experiments::{EXPERIMENTS, Experiment};
 use self::experiments::{PAR2_REPAIR, known_experiments};
+pub use self::external_sab::{ExternalSab, ExternalSabServer};
 pub use self::health::{Health, HealthSampleDepth, UnownedAction};
 pub use self::imports::{ImportStrategy, Imports, LibraryDir};
 pub use self::maintenance::{
@@ -223,6 +225,7 @@ pub struct Settings {
     pub prefetch: infinidysk_prefetch::Settings,
     pub providers: Vec<Provider>,
     pub arr_instances: Vec<ArrInstance>,
+    pub external_sab: ExternalSab,
     /// At most 32 destinations. Each enabled subscription has its own delivery queue.
     pub notification_destinations: Vec<NotificationDestination>,
     pub arr: ArrOptions,
@@ -269,6 +272,7 @@ impl Settings {
         for a in &mut out.arr_instances {
             a.api_key = a.api_key.masked();
         }
+        out.external_sab = out.external_sab.masked();
         out
     }
 
@@ -307,6 +311,7 @@ impl Settings {
                 a.api_key.restore(&c.api_key);
             }
         }
+        self.external_sab.restore(&current.external_sab);
         Ok(())
     }
 
@@ -853,6 +858,7 @@ impl Settings {
             }
             a.validate(&ArrInstance::label(i))?;
         }
+        self.external_sab.validate()?;
         Ok(())
     }
 }

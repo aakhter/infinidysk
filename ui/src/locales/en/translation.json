@@ -731,6 +731,61 @@
       "tree": "Tree"
     }
   },
+  "external_sab": {
+    "add": "Add SABnzbd server",
+    "badge": {
+      "pause": "Pause on playback"
+    },
+    "coordination": {
+      "description": "Temporarily pause external SABnzbd instances with a timed pause during uncached playback so streaming has priority.",
+      "enabled": "Enable external SABnzbd coordination",
+      "pause_duration": "Timed pause duration (minutes)",
+      "pause_refresh": "Pause refresh interval (minutes)",
+      "skip_cached": "Skip when cached",
+      "skip_cached_hint": "Do not pause SABnzbd when open reads are served entirely from the local cache.",
+      "start_debounce": "Start debounce (seconds)",
+      "stop_debounce": "Stop debounce (seconds)",
+      "title": "Playback coordination",
+      "verify_plex": "Verify Plex sessions",
+      "verify_plex_hint": "When Plex servers are configured, only pause when an active playing or paused session exists."
+    },
+    "edit": "Edit {{name}}",
+    "empty": {
+      "description": "Add one or more external SABnzbd instances (for example NAS01 and NAS02) to pause them automatically during uncached playback.",
+      "title": "No external SABnzbd servers configured"
+    },
+    "locked": "External SABnzbd settings are locked by environment variables.",
+    "remove": {
+      "label": "Remove {{name}}",
+      "message": "If this SABnzbd server is currently paused by coordination, it will be resumed automatically.",
+      "title": "Remove {{name}}?"
+    },
+    "sheet": {
+      "api_key": "API key",
+      "description": "Enter the SABnzbd base URL and API key. Requests bypass the Usenet provider proxy.",
+      "description_locked": "These settings are locked by environment variables.",
+      "name": "Name",
+      "pause_on_playback": "Pause during playback",
+      "submit_add": "Add server",
+      "title_add": "Add external SABnzbd server",
+      "title_edit": "Edit {{name}}",
+      "url": "URL"
+    },
+    "state": {
+      "idle": "Idle",
+      "label": "Coordinator state",
+      "playing": "Playing (SAB paused)"
+    },
+    "status": {
+      "error": "Error",
+      "idle": "Ready",
+      "paused": "Paused for playback"
+    },
+    "test": {
+      "connected": "Connected (SABnzbd {{version}})"
+    },
+    "view": "View {{name}}"
+  },
   "file_details_modal": {
     "file_details": "File details",
     "health_check_started": "Health check started.",
@@ -3439,6 +3494,11 @@
         "discard": "Your unsaved changes to Experiments will be lost.",
         "overview": "Unfinished changes you can switch on while they are measured",
         "title": "Experiments"
+      },
+      "external_sab": {
+        "description": "Automatically pause external SABnzbd instances during uncached playback using timed pauses.",
+        "discard": "Your unsaved changes to External SABnzbd will be lost.",
+        "title": "External SABnzbd"
       },
       "health": {
         "description": "Checks that imported files are still complete at your providers, and what happens when they are not",

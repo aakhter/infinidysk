@@ -39,6 +39,7 @@ use crate::upgrade;
 mod arr;
 mod docs;
 mod events;
+mod external_sab;
 mod health;
 mod history;
 mod inspect;
@@ -69,6 +70,7 @@ pub struct Admin {
     pub live: Live,
     pub metrics: Arc<Metrics>,
     pub arr: Arc<crate::arr::Discovery>,
+    pub external_sab: Arc<crate::external_sab::Service>,
     pub tests: provider_test::Tests,
     pub plex: Arc<crate::plex::Service>,
     pub prefetch: Arc<infinidysk_prefetch::Queue>,
@@ -106,6 +108,7 @@ pub struct Admin {
         (name = "backups", description = "Database backups: list, download, upload, verify and restore"),
         (name = "database", description = "Which database runs, and the move from SQLite to PostgreSQL"),
         (name = "events", description = "Server-sent events that say which list changed"),
+        (name = "external-sab", description = "External SABnzbd coordination: playback pause, prefetch rebalancing and connection tests"),
         (name = "files", description = "Files under `/content`: details, health checks, repair, analysis and removal"),
         (name = "health", description = "Files that need action, health check results, the check schedule and rejected releases"),
         (name = "history", description = "Finished import jobs"),
@@ -226,6 +229,8 @@ pub struct Admin {
         arr::get_reconcile,
         arr::post_reconcile_confirm,
         arr::delete_reconcile,
+        external_sab::get_external_sab_status,
+        external_sab::post_external_sab_test,
         settings::get_performance,
         status::get_logs,
         support::post_support_pack,
@@ -636,6 +641,14 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route("/api/v1/arr/discover", post(arr::post_arr_discover))
         .route("/api/v1/arr/test", post(arr::post_arr_test))
         .route("/api/v1/arr/reconcile", get(arr::get_reconcile))
+        .route(
+            "/api/v1/external-sab/status",
+            get(external_sab::get_external_sab_status),
+        )
+        .route(
+            "/api/v1/external-sab/test",
+            post(external_sab::post_external_sab_test),
+        )
         .route(
             "/api/v1/arr/reconcile/{instance}/{at}",
             delete(arr::delete_reconcile),

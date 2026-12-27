@@ -78,6 +78,7 @@ import {
   useDiscardGuard,
 } from "../ui";
 import { ArrInstances } from "./arr";
+import { ExternalSabSettings } from "./external-sab";
 import { bucketGate, bucketShown } from "../par2-bucket";
 import { BucketSettings, bucketOffMessage, tested, useBucketCheck, useBucketEstimate } from "./par2-bucket";
 import { Notifications } from "./notifications";
@@ -152,6 +153,7 @@ const categories = [
   { group: "automation", slug: "plex" },
   { group: "automation", slug: "prefetch" },
   { group: "automation", slug: "arr" },
+  { group: "automation", slug: "external-sab" },
   { group: "automation", slug: "library" },
   { group: "automation", slug: "imports" },
   { group: "automation", slug: "health" },
@@ -177,6 +179,7 @@ const categoryTitles: Record<Slug, MessageKey> = {
   mount: "settings.category.mount.title",
   performance: "settings.category.performance.title",
   arr: "settings.category.arr.title",
+  "external-sab": "settings.category.external_sab.title",
   library: "settings.category.library.title",
   imports: "settings.category.imports.title",
   health: "settings.category.health.title",
@@ -200,6 +203,7 @@ const categoryDescriptions: Record<Slug, MessageKey> = {
   mount: "settings.category.mount.description",
   performance: "settings.category.performance.description",
   arr: "settings.category.arr.description",
+  "external-sab": "settings.category.external_sab.description",
   library: "settings.category.library.description",
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
@@ -223,6 +227,7 @@ const categoryDiscards: Record<Slug, MessageKey> = {
   mount: "settings.category.mount.discard",
   performance: "settings.category.performance.discard",
   arr: "settings.category.arr.discard",
+  "external-sab": "settings.category.external_sab.discard",
   library: "settings.category.library.discard",
   imports: "settings.category.imports.discard",
   health: "settings.category.health.discard",
@@ -1046,6 +1051,7 @@ export function Settings() {
           {category.slug === "prefetch" && <Navigate to="/smart-prefetch?tab=settings" replace/>}
           {category.slug === "providers" && <Providers title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {category.slug === "arr" && <ArrInstances title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
+          {category.slug === "external-sab" && <ExternalSabSettings title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {category.slug === "notifications" && (
             <Notifications
               title={t(categoryTitles[category.slug])}

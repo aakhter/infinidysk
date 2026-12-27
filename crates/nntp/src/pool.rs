@@ -1587,6 +1587,35 @@ impl Pool {
         }
     }
 
+    /// Clears a connection-limit throttle, pause, or refused-recovery pacing and restores
+    /// full admission capacity immediately (for example after an external downloader pauses
+    /// and frees provider slots).
+    #[allow(clippy::significant_drop_tightening)] // Hold `state` across `update_admission` and `throttled` to serialize with concurrent refusals.
+    pub(crate) fn clear_limit_throttle(&self) {
+        {
+            let mut state = self.lock();
+            state.throttle = None;
+            if state
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.kind == PauseKind::Limit)
+            {
+                state.pause = None;
+            }
+            if state.recovery.as_ref().is_some_and(|r| r.refused) {
+                state.recovery = None;
+            }
+            let _ = state.update_admission(
+                &self.admission,
+                self.config.max_connections,
+                self.config.pipeline_depth,
+            );
+            self.throttled.store(false, Ordering::Release);
+        }
+        self.changed.notify_waiters();
+        self.admission.wake_waiters();
+    }
+
     pub(crate) fn host(&self) -> &str {
         self.endpoint.host()
     }
@@ -8538,5 +8567,37 @@ mod tests {
         assert!(matches!(err, Error::Closed), "unexpected error: {err:?}");
         assert_released(&pool);
         assert_eq!(io.stats().shard_connections, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn clear_limit_throttle_restores_capacity_and_clears_limit_pause() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let pool = login_pool(server.addr().port(), 4);
+        {
+            let mut state = pool.lock();
+            let now = Instant::now();
+            state.throttle = Some((1, now));
+            state.pause(PauseKind::Limit, "502 Too many connections", now, now);
+            let _ = state.update_admission(&pool.admission, 1, pool.config.pipeline_depth);
+            drop(state);
+            pool.throttled.store(true, Ordering::Release);
+        }
+        assert_eq!(pool.limit(&pool.lock()), 1);
+
+        pool.clear_limit_throttle();
+
+        let state = pool.lock();
+        let (has_throttle, has_pause, limit) = (
+            state.throttle.is_some(),
+            state.pause.is_some(),
+            pool.limit(&state),
+        );
+        drop(state);
+        assert!(!has_throttle);
+        assert!(!has_pause);
+        assert!(!pool.throttled.load(Ordering::Acquire));
+        assert_eq!(limit, 4);
     }
 }

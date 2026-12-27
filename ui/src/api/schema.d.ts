@@ -480,6 +480,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/external-sab/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Current coordination state and per-SAB status. */
+        get: operations["get_external_sab_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/external-sab/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks that an external SABnzbd instance answers with its API key and returns its
+         *     version and configured NNTP servers. A masked key reuses the saved key for that `id`.
+         */
+        post: operations["post_external_sab_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files": {
         parameters: {
             query?: never;
@@ -3877,6 +3914,97 @@ export interface components {
             name: string;
             title: string;
         };
+        ExternalSab: {
+            /**
+             * @description Pause configured external SABnzbd instances during uncached playback.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @description Timed pause sent to SABnzbd (`set_pause`). SABnzbd auto-resumes if this process stops.
+             * @default 30
+             */
+            pause_duration_minutes: number;
+            /**
+             * Format: int32
+             * @description How often to extend the timed pause while playback continues.
+             * @default 25
+             */
+            pause_refresh_minutes: number;
+            /**
+             * @description At most 16 external SABnzbd instances.
+             * @default []
+             */
+            servers: components["schemas"]["ExternalSabServer"][];
+            /**
+             * @description Skip pausing when open reads are being served entirely from the local cache.
+             * @default true
+             */
+            skip_when_cached: boolean;
+            /**
+             * Format: int32
+             * @description Seconds playback demand must hold before pausing SABnzbd.
+             * @default 2
+             */
+            start_debounce_seconds: number;
+            /**
+             * Format: int32
+             * @description Seconds playback demand must stay idle before resuming SABnzbd.
+             * @default 20
+             */
+            stop_debounce_seconds: number;
+            /**
+             * @description When Plex servers are configured, require an active playing or paused Plex session.
+             * @default true
+             */
+            verify_plex_sessions: boolean;
+        };
+        ExternalSabNntpServer: {
+            /** Format: int32 */
+            connections: number;
+            enabled: boolean;
+            host: string;
+            name: string;
+            /** Format: int32 */
+            priority: number;
+        };
+        ExternalSabServer: {
+            api_key: components["schemas"]["Secret"];
+            enabled?: boolean;
+            /** Format: uuid */
+            id?: string;
+            name: string;
+            pause_on_playback?: boolean;
+            url: string;
+        };
+        ExternalSabServerStatus: {
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            /** Format: int64 */
+            last_checked_ms?: number | null;
+            last_error?: string | null;
+            name: string;
+            paused_by_us: boolean;
+        };
+        /** @enum {string} */
+        ExternalSabState: "idle" | "playing";
+        ExternalSabStatus: {
+            active_playback: boolean;
+            enabled: boolean;
+            /** Format: int64 */
+            last_transition_ms?: number | null;
+            /** Format: int64 */
+            next_refresh_ms?: number | null;
+            servers: components["schemas"]["ExternalSabServerStatus"][];
+            state: components["schemas"]["ExternalSabState"];
+        };
+        ExternalSabTestResult: {
+            error?: string | null;
+            servers: components["schemas"]["ExternalSabNntpServer"][];
+            version?: string | null;
+        };
         FileDetails: {
             cache_available: boolean;
             cache_warning?: string | null;
@@ -7068,7 +7196,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a28cc3-5443-7341-9038-56510755701b
+             * @default 01a2b910-a0a7-757a-9e9a-6c2c058ef030
              */
             id: string;
             /**
@@ -8112,6 +8240,19 @@ export interface components {
              * @default []
              */
             experiments: string[];
+            /**
+             * @default {
+             *       "enabled": false,
+             *       "pause_duration_minutes": 30,
+             *       "pause_refresh_minutes": 25,
+             *       "servers": [],
+             *       "skip_when_cached": true,
+             *       "start_debounce_seconds": 2,
+             *       "stop_debounce_seconds": 20,
+             *       "verify_plex_sessions": true
+             *     }
+             */
+            external_sab: components["schemas"]["ExternalSab"];
             /**
              * @default {
              *       "auto_repair": true,
@@ -9928,6 +10069,56 @@ export interface operations {
                 };
                 content: {
                     "text/event-stream": string;
+                };
+            };
+        };
+    };
+    get_external_sab_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalSabStatus"];
+                };
+            };
+        };
+    };
+    post_external_sab_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExternalSabServer"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalSabTestResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };

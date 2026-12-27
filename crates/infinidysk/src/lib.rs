@@ -11,6 +11,7 @@ pub mod config;
 mod confined;
 mod content_sweep;
 pub mod database;
+pub mod external_sab;
 mod fetch;
 mod files;
 mod handoff;
